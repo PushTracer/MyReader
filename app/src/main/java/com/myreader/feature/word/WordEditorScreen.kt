@@ -1,0 +1,540 @@
+package com.myreader.feature.word
+
+import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.FormatAlignLeft
+import androidx.compose.material.icons.automirrored.rounded.FormatAlignRight
+import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
+import androidx.compose.material.icons.automirrored.rounded.Redo
+import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FormatAlignCenter
+import androidx.compose.material.icons.rounded.FormatBold
+import androidx.compose.material.icons.rounded.FormatItalic
+import androidx.compose.material.icons.rounded.FormatUnderlined
+import androidx.compose.material.icons.rounded.GridOn
+import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.SaveAs
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.myreader.core.effects.SkinBackgroundScaffold
+import com.myreader.core.skin.LocalSkinConfig
+import com.myreader.core.storage.LibraryItemEntity
+import com.myreader.core.storage.LocalLibraryManager
+import com.myreader.core.storage.MediaType
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.UUID
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun WordEditorScreen(
+    item: LibraryItemEntity,
+    resolvedFile: File,
+    isExpandedScreen: Boolean = false,
+    libraryManager: LocalLibraryManager,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val skin = LocalSkinConfig.current
+
+    var loading by remember { mutableStateOf(true) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var blocks by remember { mutableStateOf<List<DocxBlock>>(emptyList()) }
+    var isEditing by remember { mutableStateOf(false) }
+    var selectedBlockIndex by remember { mutableIntStateOf(0) }
+    var hasUnsavedChanges by remember { mutableStateOf(false) }
+
+    val undoStack = remember { mutableStateListOf<List<DocxBlock>>() }
+    val redoStack = remember { mutableStateListOf<List<DocxBlock>>() }
+
+    fun pushBlocks(newBlocks: List<DocxBlock>) {
+        undoStack.add(blocks)
+        if (undoStack.size > 40) undoStack.removeAt(0)
+        redoStack.clear()
+        blocks = newBlocks
+        hasUnsavedChanges = true
+    }
+
+    LaunchedEffect(resolvedFile.absolutePath) {
+        loading = true
+        DocxEngine.parseDocx(resolvedFile)
+            .onSuccess {
+                blocks = it
+                errorMsg = null
+            }
+            .onFailure { errorMsg = it.message }
+        loading = false
+    }
+
+    val activeParagraph = blocks.getOrNull(selectedBlockIndex) as? DocxBlock.Paragraph
+
+    SkinBackgroundScaffold(skin = skin, isReadingSurface = true) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text(
+                            text = item.title + if (hasUnsavedChanges) " *" else "",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (isEditing) "轻量编辑模式 · 支持标题/样式/表格与保真写回" else "重排阅读模式 · 点击右上角进入编辑",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回")
+                    }
+                },
+                actions = {
+                    if (isEditing) {
+                        IconButton(
+                            enabled = undoStack.isNotEmpty(),
+                            onClick = {
+                                if (undoStack.isNotEmpty()) {
+                                    redoStack.add(blocks)
+                                    blocks = undoStack.removeAt(undoStack.lastIndex)
+                                }
+                            }
+                        ) { Icon(Icons.AutoMirrored.Rounded.Undo, "撤销") }
+                        IconButton(
+                            enabled = redoStack.isNotEmpty(),
+                            onClick = {
+                                if (redoStack.isNotEmpty()) {
+                                    undoStack.add(blocks)
+                                    blocks = redoStack.removeAt(redoStack.lastIndex)
+                                }
+                            }
+                        ) { Icon(Icons.AutoMirrored.Rounded.Redo, "重做") }
+                        IconButton(onClick = {
+                            scope.launch {
+                                DocxEngine.saveDocx(blocks, resolvedFile, resolvedFile)
+                                    .onSuccess {
+                                        hasUnsavedChanges = false
+                                        Toast.makeText(context, "已保存 Word 文档", Toast.LENGTH_SHORT).show()
+                                    }
+                                    .onFailure {
+                                        Toast.makeText(context, "保存失败：${it.message}", Toast.LENGTH_SHORT).show()
+                                    }
+                            }
+                        }) { Icon(Icons.Rounded.Save, "保存") }
+                        IconButton(onClick = {
+                            scope.launch {
+                                val newId = UUID.randomUUID().toString()
+                                val copyFile = File(libraryManager.libraryDir, "$newId.docx")
+                                DocxEngine.saveDocx(blocks, resolvedFile, copyFile)
+                                    .onSuccess {
+                                        libraryManager.registerLocalFile(
+                                            file = copyFile,
+                                            title = "${item.title}_副本",
+                                            mediaType = MediaType.WORD,
+                                            folderTag = "Word 文档",
+                                            id = newId
+                                        )
+                                        hasUnsavedChanges = false
+                                        Toast.makeText(context, "已另存为副本并加入书架", Toast.LENGTH_SHORT).show()
+                                    }
+                            }
+                        }) { Icon(Icons.Rounded.SaveAs, "另存为") }
+                    }
+                    IconButton(onClick = { isEditing = !isEditing }) {
+                        Icon(
+                            if (isEditing) Icons.Rounded.Visibility else Icons.Rounded.Edit,
+                            if (isEditing) "切换阅读模式" else "进入编辑模式"
+                        )
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
+            )
+
+            if (loading) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+                return@Column
+            }
+
+            if (errorMsg != null) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text("解析失败：$errorMsg", color = MaterialTheme.colorScheme.error)
+                }
+                return@Column
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                Surface(
+                    shape = if (isExpandedScreen) RoundedCornerShape(16.dp) else RoundedCornerShape(0.dp),
+                    color = if (isExpandedScreen) MaterialTheme.colorScheme.surface.copy(alpha = 0.94f) else Color.Transparent,
+                    border = if (isExpandedScreen) BorderStroke(0.7.dp, MaterialTheme.colorScheme.outline) else null,
+                    shadowElevation = if (isExpandedScreen) 4.dp else 0.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 820.dp)
+                        .padding(horizontal = if (isExpandedScreen) 24.dp else 0.dp, vertical = if (isExpandedScreen) 8.dp else 0.dp)
+                ) {
+                    LazyColumn(
+                        contentPadding = PaddingValues(
+                            horizontal = if (isExpandedScreen) 36.dp else 20.dp,
+                            vertical = if (isExpandedScreen) 24.dp else 14.dp
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                itemsIndexed(blocks, key = { _, b -> b.id }) { idx, block ->
+                    val isSelected = isEditing && idx == selectedBlockIndex
+                    when (block) {
+                        is DocxBlock.Paragraph -> {
+                            val fontSize = when (block.headingLevel) {
+                                1 -> 24.sp
+                                2 -> 20.sp
+                                3 -> 17.5.sp
+                                else -> 16.sp
+                            }
+                            val textAlign = when (block.alignment) {
+                                DocxAlignment.CENTER -> TextAlign.Center
+                                DocxAlignment.RIGHT -> TextAlign.End
+                                DocxAlignment.LEFT -> TextAlign.Start
+                            }
+                            val style = TextStyle(
+                                fontSize = fontSize,
+                                lineHeight = (fontSize.value * 1.58f).sp,
+                                fontWeight = if (block.isBold || block.headingLevel in 1..3) FontWeight.Bold else FontWeight.Normal,
+                                fontStyle = if (block.isItalic) FontStyle.Italic else FontStyle.Normal,
+                                textDecoration = if (block.isUnderline) TextDecoration.Underline else TextDecoration.None,
+                                textAlign = textAlign,
+                                color = MaterialTheme.colorScheme.onBackground
+                            )
+
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isSelected) MaterialTheme.colorScheme.surface.copy(alpha = 0.85f) else Color.Transparent,
+                                border = if (isSelected) BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)) else null,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = isEditing) { selectedBlockIndex = idx }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(if (isEditing) 10.dp else 2.dp),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    if (block.isBullet) {
+                                        Text(
+                                            text = "• ",
+                                            style = style,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    if (isEditing) {
+                                        BasicTextField(
+                                            value = block.text,
+                                            onValueChange = { updated ->
+                                                selectedBlockIndex = idx
+                                                pushBlocks(blocks.mapIndexed { i, b ->
+                                                    if (i == idx && b is DocxBlock.Paragraph) b.copy(text = updated) else b
+                                                })
+                                            },
+                                            textStyle = style,
+                                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (isSelected && blocks.size > 1) {
+                                            IconButton(
+                                                onClick = {
+                                                    pushBlocks(blocks.filterIndexed { i, _ -> i != idx })
+                                                    selectedBlockIndex = (idx - 1).coerceAtLeast(0)
+                                                },
+                                                modifier = Modifier.size(28.dp)
+                                            ) {
+                                                Icon(Icons.Rounded.DeleteOutline, "删除段落", Modifier.size(16.dp))
+                                            }
+                                        }
+                                    } else {
+                                        Text(
+                                            text = block.text.ifEmpty { " " },
+                                            style = style,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        is DocxBlock.Table -> {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column {
+                                    block.rows.forEachIndexed { rIdx, row ->
+                                        Row(modifier = Modifier.fillMaxWidth()) {
+                                            row.forEachIndexed { cIdx, cellText ->
+                                                Box(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .border(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                                                        .background(
+                                                            if (rIdx == 0) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                                            else Color.Transparent
+                                                        )
+                                                        .padding(8.dp)
+                                                ) {
+                                                    if (isEditing) {
+                                                        BasicTextField(
+                                                            value = cellText,
+                                                            onValueChange = { newVal ->
+                                                                val updatedRows = block.rows.mapIndexed { ri, r ->
+                                                                    if (ri != rIdx) r else r.mapIndexed { ci, c ->
+                                                                        if (ci == cIdx) newVal else c
+                                                                    }
+                                                                }
+                                                                pushBlocks(blocks.mapIndexed { i, b ->
+                                                                    if (i == idx) block.copy(rows = updatedRows) else b
+                                                                })
+                                                            },
+                                                            textStyle = TextStyle(
+                                                                fontSize = 13.5.sp,
+                                                                fontWeight = if (rIdx == 0) FontWeight.SemiBold else FontWeight.Normal,
+                                                                color = MaterialTheme.colorScheme.onSurface
+                                                            ),
+                                                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                                            modifier = Modifier.fillMaxWidth()
+                                                        )
+                                                    } else {
+                                                        Text(
+                                                            text = cellText,
+                                                            style = MaterialTheme.typography.bodyMedium,
+                                                            fontWeight = if (rIdx == 0) FontWeight.SemiBold else FontWeight.Normal
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                item { Spacer(Modifier.height(48.dp)) }
+                    }
+                }
+            }
+
+            // Rich Formatting Toolbar when in Edit Mode
+            if (isEditing) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline),
+                    shadowElevation = 8.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .navigationBarsPadding()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            listOf(0 to "正文", 1 to "H1", 2 to "H2", 3 to "H3").forEach { (lvl, lbl) ->
+                                FilterChip(
+                                    selected = activeParagraph?.headingLevel == lvl,
+                                    onClick = {
+                                        activeParagraph?.let { p ->
+                                            pushBlocks(blocks.mapIndexed { i, b ->
+                                                if (i == selectedBlockIndex) p.copy(headingLevel = lvl) else b
+                                            })
+                                        }
+                                    },
+                                    label = { Text(lbl) }
+                                )
+                            }
+                            Spacer(Modifier.weight(1f))
+                            IconButton(onClick = {
+                                val insertAt = (selectedBlockIndex + 1).coerceIn(0, blocks.size)
+                                val next = blocks.toMutableList().apply {
+                                    add(insertAt, DocxBlock.Paragraph(text = ""))
+                                }
+                                pushBlocks(next)
+                                selectedBlockIndex = insertAt
+                            }) { Icon(Icons.Rounded.Add, "新增段落") }
+                            IconButton(onClick = {
+                                val insertAt = (selectedBlockIndex + 1).coerceIn(0, blocks.size)
+                                val next = blocks.toMutableList().apply {
+                                    add(
+                                        insertAt,
+                                        DocxBlock.Table(rows = listOf(listOf("列 1", "列 2"), listOf("", "")))
+                                    )
+                                }
+                                pushBlocks(next)
+                                selectedBlockIndex = insertAt
+                            }) { Icon(Icons.Rounded.GridOn, "插入表格") }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly
+                        ) {
+                            FormatIconToggle(
+                                icon = Icons.Rounded.FormatBold,
+                                active = activeParagraph?.isBold == true
+                            ) {
+                                activeParagraph?.let { p ->
+                                    pushBlocks(blocks.mapIndexed { i, b ->
+                                        if (i == selectedBlockIndex) p.copy(isBold = !p.isBold) else b
+                                    })
+                                }
+                            }
+                            FormatIconToggle(
+                                icon = Icons.Rounded.FormatItalic,
+                                active = activeParagraph?.isItalic == true
+                            ) {
+                                activeParagraph?.let { p ->
+                                    pushBlocks(blocks.mapIndexed { i, b ->
+                                        if (i == selectedBlockIndex) p.copy(isItalic = !p.isItalic) else b
+                                    })
+                                }
+                            }
+                            FormatIconToggle(
+                                icon = Icons.Rounded.FormatUnderlined,
+                                active = activeParagraph?.isUnderline == true
+                            ) {
+                                activeParagraph?.let { p ->
+                                    pushBlocks(blocks.mapIndexed { i, b ->
+                                        if (i == selectedBlockIndex) p.copy(isUnderline = !p.isUnderline) else b
+                                    })
+                                }
+                            }
+                            FormatIconToggle(
+                                icon = Icons.AutoMirrored.Rounded.FormatListBulleted,
+                                active = activeParagraph?.isBullet == true
+                            ) {
+                                activeParagraph?.let { p ->
+                                    pushBlocks(blocks.mapIndexed { i, b ->
+                                        if (i == selectedBlockIndex) p.copy(isBullet = !p.isBullet) else b
+                                    })
+                                }
+                            }
+                            FormatIconToggle(
+                                icon = Icons.AutoMirrored.Rounded.FormatAlignLeft,
+                                active = activeParagraph?.alignment == DocxAlignment.LEFT
+                            ) {
+                                activeParagraph?.let { p ->
+                                    pushBlocks(blocks.mapIndexed { i, b ->
+                                        if (i == selectedBlockIndex) p.copy(alignment = DocxAlignment.LEFT) else b
+                                    })
+                                }
+                            }
+                            FormatIconToggle(
+                                icon = Icons.Rounded.FormatAlignCenter,
+                                active = activeParagraph?.alignment == DocxAlignment.CENTER
+                            ) {
+                                activeParagraph?.let { p ->
+                                    pushBlocks(blocks.mapIndexed { i, b ->
+                                        if (i == selectedBlockIndex) p.copy(alignment = DocxAlignment.CENTER) else b
+                                    })
+                                }
+                            }
+                            FormatIconToggle(
+                                icon = Icons.AutoMirrored.Rounded.FormatAlignRight,
+                                active = activeParagraph?.alignment == DocxAlignment.RIGHT
+                            ) {
+                                activeParagraph?.let { p ->
+                                    pushBlocks(blocks.mapIndexed { i, b ->
+                                        if (i == selectedBlockIndex) p.copy(alignment = DocxAlignment.RIGHT) else b
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FormatIconToggle(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    IconButton(onClick = onClick) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp)
+        )
+    }
+}

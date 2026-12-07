@@ -1,0 +1,26 @@
+*.iml
+.gradle
+.kotlin
+/local.properties
+/.idea
+.DS_Store
+Thumbs.db
+/build
+/app/build
+/captures
+.externalNativeBuild
+.cxx
+
+# Python & PC Companion build artifacts
+__pycache__/
+*.py[cod]
+pc-companion/dist/
+pc-companion/build/
+*.apk
+*.aab
+*.log
+*.tmp
+
+# Multica runtime auto-managed directories
+/.agents/
+/.multica/

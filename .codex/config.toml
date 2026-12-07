@@ -1,0 +1,4 @@
+# WinFsp / SSHFS-Win (Z:\) maps remote Linux owner permissions only to the current Windows user.
+# Codex's Windows elevated sandbox account is evaluated as "Everyone" (read-only) on SSHFS drives.
+# Use the current user token inside this trusted SSHFS workspace so Codex can edit files directly.
+sandbox_mode = "danger-full-access"
