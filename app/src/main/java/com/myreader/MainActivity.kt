@@ -1,5 +1,6 @@
 package com.myreader
 
+import android.app.PictureInPictureParams
 import android.content.Intent
 import android.content.res.Configuration
 import android.os.Build
@@ -23,6 +24,7 @@ class MainActivity : FragmentActivity() {
 
     private val externalOpenedItem = mutableStateOf<LibraryItemEntity?>(null)
     private val inPiPModeState = mutableStateOf(false)
+    var autoPipParamsProvider: (() -> PictureInPictureParams?)? = null
 
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -43,6 +45,12 @@ class MainActivity : FragmentActivity() {
                 )
             }
         }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        val params = autoPipParamsProvider?.invoke() ?: return
+        runCatching { enterPictureInPictureMode(params) }
     }
 
     override fun onPictureInPictureModeChanged(

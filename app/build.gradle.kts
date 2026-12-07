@@ -1,3 +1,6 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -15,8 +18,8 @@ android {
         applicationId = "com.myreader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 202612071
-        versionName = "3.0.0"
+        versionCode = 202612075
+        versionName = "3.4.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -24,11 +27,43 @@ android {
         }
     }
 
+    signingConfigs {
+        val localProps = Properties().apply {
+            val f = rootProject.file("local.properties")
+            if (f.isFile) FileInputStream(f).use { load(it) }
+        }
+        val ksPath = System.getenv("MYREADER_KEYSTORE_PATH")
+            ?.takeIf { it.isNotBlank() }
+            ?: localProps.getProperty("myreader.keystore.path")?.takeIf { it.isNotBlank() }
+        val ksPassword = System.getenv("MYREADER_KEYSTORE_PASSWORD")
+            ?.takeIf { it.isNotBlank() }
+            ?: localProps.getProperty("myreader.keystore.password")?.takeIf { it.isNotBlank() }
+        val keyAliasVal = System.getenv("MYREADER_KEY_ALIAS")
+            ?.takeIf { it.isNotBlank() }
+            ?: localProps.getProperty("myreader.key.alias")?.takeIf { it.isNotBlank() }
+        val keyPasswordVal = System.getenv("MYREADER_KEY_PASSWORD")
+            ?.takeIf { it.isNotBlank() }
+            ?: localProps.getProperty("myreader.key.password")?.takeIf { it.isNotBlank() }
+        val ksFile = ksPath?.let { rootProject.file(it) }?.takeIf { it.isFile }
+        if (ksFile != null && ksPassword != null && keyAliasVal != null && keyPasswordVal != null) {
+            create("release") {
+                storeFile = ksFile
+                storePassword = ksPassword
+                keyAlias = keyAliasVal
+                keyPassword = keyPasswordVal
+            }
+        } else {
+            logger.lifecycle(
+                "MyReader Release signing: MYREADER_KEYSTORE_* or local.properties myreader.keystore.* not configured; falling back to debug signing."
+            )
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -63,6 +98,7 @@ android {
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(libs.androidx.lifecycle.process)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.activity.compose)
@@ -91,6 +127,7 @@ dependencies {
     implementation(libs.androidx.media3.common)
 
     implementation(libs.okhttp)
+    implementation("com.google.zxing:core:3.5.3")
     implementation(libs.jsoup)
     implementation(libs.coil.compose)
     implementation(libs.kotlinx.serialization.json)
@@ -98,5 +135,10 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.sqlite.jdbc)
     debugImplementation(libs.androidx.ui.tooling)
+}
+
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
 }

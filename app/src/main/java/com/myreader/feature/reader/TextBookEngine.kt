@@ -1,14 +1,43 @@
 package com.myreader.feature.reader
 
+import com.myreader.core.storage.ReaderArchive
+import com.myreader.core.storage.ReaderDocument
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Element
+import org.jsoup.nodes.Node
+import org.jsoup.nodes.TextNode
 import java.io.File
-import java.io.RandomAccessFile
+import java.io.DataInputStream
+import java.io.EOFException
+import java.io.IOException
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
-import java.util.zip.ZipFile
+
+data class TocEntry(
+    val title: String,
+    val chapterIndex: Int,
+    val depth: Int = 0
+)
+
+sealed interface EpubRichBlock {
+    data class Paragraph(
+        val text: String,
+        val isHeading: Boolean = false,
+        val isBold: Boolean = false,
+        val isItalic: Boolean = false,
+        val isQuote: Boolean = false,
+        val headingLevel: Int = 0
+    ) : EpubRichBlock
+
+    data class Image(
+        val entryName: String,
+        val alt: String = ""
+    ) : EpubRichBlock
+}
 
 data class BookChapterRef(
     val index: Int,
@@ -36,7 +65,11 @@ data class PurificationRule(
  * - Indexes 50MB+ TXT files by byte offset without loading the entire file into RAM.
  * - Parses EPUB 2/3 container -> OPF spine -> clean chapter text.
  */
-class TextBookEngine(private val file: File, private val isEpub: Boolean) {
+class TextBookEngine(
+    private val file: File,
+    private val isEpub: Boolean,
+    private val document: ReaderDocument? = null
+) {
 
     var detectedCharset: Charset = Charsets.UTF_8
         private set
@@ -44,13 +77,29 @@ class TextBookEngine(private val file: File, private val isEpub: Boolean) {
     var chapters: List<BookChapterRef> = emptyList()
         private set
 
-    private val chapterRegex = Regex(
+    var tocEntries: List<TocEntry> = emptyList()
+        private set
+
+    private val defaultChapterRegex = Regex(
         """^\s*(第[零一二三四五六七八九十百千万两0-9]{1,8}[章节回卷集部篇节][^\n]{0,40}|Chapter\s+\d+[^\n]{0,40}|序章[^\n]{0,30}|楔子[^\n]{0,30}|尾声[^\n]{0,30}|番外[^\n]{0,30})\s*$""",
         RegexOption.IGNORE_CASE
     )
 
-    suspend fun openAndIndex(overrideCharset: Charset? = null): List<BookChapterRef> = withContext(Dispatchers.IO) {
-        chapters = if (isEpub) indexEpub() else indexTxt(overrideCharset)
+    suspend fun openAndIndex(
+        overrideCharset: Charset? = null,
+        customChapterRegex: String? = null
+    ): List<BookChapterRef> = withContext(Dispatchers.IO) {
+        if (isEpub) {
+            val (spine, toc) = indexEpubWithToc()
+            chapters = spine
+            tocEntries = toc
+        } else {
+            val custom = customChapterRegex?.trim()?.takeIf { it.isNotEmpty() }?.let { pat ->
+                runCatching { Regex(pat, RegexOption.IGNORE_CASE) }.getOrNull()
+            }
+            chapters = indexTxt(overrideCharset, custom ?: defaultChapterRegex)
+            tocEntries = chapters.map { TocEntry(it.title, it.index, 0) }
+        }
         chapters
     }
 
@@ -65,6 +114,41 @@ class TextBookEngine(private val file: File, private val isEpub: Boolean) {
             readTxtSlice(ref.startByteOffset, ref.endByteOffset)
         }
         applyPurification(raw, purifyRules)
+    }
+
+    suspend fun loadEpubRichBlocks(
+        chapterIndex: Int,
+        purifyRules: List<PurificationRule> = emptyList()
+    ): List<EpubRichBlock> = withContext(Dispatchers.IO) {
+        val ref = chapters.getOrNull(chapterIndex) ?: return@withContext emptyList()
+        val entryName = ref.epubEntryName ?: return@withContext emptyList()
+        runCatching {
+            ReaderArchive.open(file, document).use { zip ->
+                val entry = zip.getEntry(entryName) ?: return@use emptyList()
+                val html = zip.getInputStream(entry).bufferedReader().use { it.readText() }
+                val baseDir = entryName.substringBeforeLast('/', "")
+                extractEpubRichBlocks(html, baseDir).mapNotNull { block ->
+                    when (block) {
+                        is EpubRichBlock.Image -> block
+                        is EpubRichBlock.Paragraph -> {
+                            val purified = applyPurification(block.text, purifyRules).trim()
+                            if (purified.isEmpty()) null else block.copy(text = purified)
+                        }
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun loadEpubImageBytes(entryName: String): ByteArray? = withContext(Dispatchers.IO) {
+        if (entryName.isBlank() || entryName.contains("..")) return@withContext null
+        runCatching {
+            ReaderArchive.open(file, document).use { zip ->
+                val entry = zip.getEntry(entryName) ?: return@use null
+                if (entry.isDirectory || entry.size > 12L * 1024 * 1024) return@use null
+                zip.getInputStream(entry).use { it.readBytes() }
+            }
+        }.getOrNull()
     }
 
     suspend fun searchText(query: String, maxHits: Int = 50): List<TextSearchHit> = withContext(Dispatchers.IO) {
@@ -84,30 +168,32 @@ class TextBookEngine(private val file: File, private val isEpub: Boolean) {
         hits
     }
 
-    private fun indexTxt(overrideCharset: Charset? = null): List<BookChapterRef> {
-        if (!file.exists() || file.length() == 0L) {
+    private fun indexTxt(
+        overrideCharset: Charset? = null,
+        activeRegex: Regex = defaultChapterRegex
+    ): List<BookChapterRef> {
+        if (document == null && (!file.exists() || file.length() == 0L)) {
             return listOf(BookChapterRef(0, "正文", 0L, 0L))
         }
-        detectedCharset = overrideCharset ?: detectCharset(file)
-        val totalLen = file.length()
+        detectedCharset = overrideCharset ?: openText().use(::detectCharset)
         val found = mutableListOf<Pair<String, Long>>()
 
         // Stream line-by-line tracking exact byte positions
-        RandomAccessFile(file, "r").use { raf ->
+        val totalLen = openText().use { input ->
             val buf = ByteArray(64 * 1024)
             var fileOffset = 0L
             val lineBytes = java.io.ByteArrayOutputStream(256)
             var lineStartOffset = 0L
 
             while (true) {
-                val read = raf.read(buf)
+                val read = input.read(buf)
                 if (read <= 0) break
                 for (i in 0 until read) {
                     val b = buf[i]
                     if (b == '\n'.code.toByte()) {
                         if (lineBytes.size() in 2..140) {
                             val lineStr = lineBytes.toByteArray().toString(detectedCharset).trim()
-                            if (chapterRegex.matches(lineStr)) {
+                            if (activeRegex.matches(lineStr)) {
                                 found.add(lineStr to lineStartOffset)
                             }
                         }
@@ -119,22 +205,24 @@ class TextBookEngine(private val file: File, private val isEpub: Boolean) {
                 }
                 fileOffset += read
             }
+            fileOffset
         }
+        if (totalLen == 0L) return listOf(BookChapterRef(0, "正文", 0L, 0L))
 
         if (found.isEmpty()) {
             // Slice cleanly on newline boundaries (~28KB each) so multi-byte characters are NEVER split!
             val chunkSize = 28 * 1024L
             val refs = mutableListOf<BookChapterRef>()
-            RandomAccessFile(file, "r").use { raf ->
+            openText().use { input ->
                 var pos = 0L
                 var idx = 0
                 while (pos < totalLen) {
                     var end = (pos + chunkSize).coerceAtMost(totalLen)
                     if (end < totalLen) {
-                        raf.seek(end)
+                        input.skipExactly(end - pos)
                         var scanned = 0
                         while (scanned < 2048 && end < totalLen) {
-                            val ch = raf.read()
+                            val ch = input.read()
                             if (ch < 0) break
                             end++
                             scanned++
@@ -165,9 +253,9 @@ class TextBookEngine(private val file: File, private val isEpub: Boolean) {
         val len = (endOffset - startOffset).coerceIn(0L, 2L * 1024 * 1024).toInt()
         if (len <= 0) return ""
         val bytes = ByteArray(len)
-        RandomAccessFile(file, "r").use { raf ->
-            raf.seek(startOffset)
-            raf.readFully(bytes)
+        DataInputStream(openText()).use { input ->
+            input.skipExactly(startOffset)
+            input.readFully(bytes)
         }
         return bytes.toString(detectedCharset)
             .replace("\uFEFF", "")
@@ -175,9 +263,27 @@ class TextBookEngine(private val file: File, private val isEpub: Boolean) {
             .replace("\r", "\n")
     }
 
-    private fun indexEpub(): List<BookChapterRef> {
+    private fun openText(): InputStream = (document?.openStream() ?: file.inputStream()).buffered()
+
+    private fun InputStream.skipExactly(count: Long) {
+        var remaining = count
+        var buffer: ByteArray? = null
+        while (remaining > 0) {
+            val skipped = try { skip(remaining) } catch (_: IOException) { 0L }
+            if (skipped > 0) {
+                remaining -= skipped
+            } else {
+                val scratch = buffer ?: ByteArray(16 * 1024).also { buffer = it }
+                val read = read(scratch, 0, minOf(remaining, scratch.size.toLong()).toInt())
+                if (read < 0) throw EOFException("文件在阅读期间发生变化")
+                remaining -= read
+            }
+        }
+    }
+
+    private fun indexEpubWithToc(): Pair<List<BookChapterRef>, List<TocEntry>> {
         return runCatching {
-            ZipFile(file).use { zip ->
+            ReaderArchive.open(file, document).use { zip ->
                 val containerEntry = zip.getEntry("META-INF/container.xml")
                 val opfPath = if (containerEntry != null) {
                     val xml = zip.getInputStream(containerEntry).bufferedReader().use { it.readText() }
@@ -193,40 +299,89 @@ class TextBookEngine(private val file: File, private val isEpub: Boolean) {
                     val opfXml = zip.getInputStream(opfEntry).bufferedReader().use { it.readText() }
                     val doc = Jsoup.parse(opfXml, "", org.jsoup.parser.Parser.xmlParser())
 
-                    val manifest = mutableMapOf<String, String>()
+                    val manifestHref = mutableMapOf<String, String>()
+                    val manifestMedia = mutableMapOf<String, String>()
+                    var navHref: String? = null
+                    var ncxHref: String? = null
                     doc.select("manifest > item").forEach { item ->
-                        manifest[item.attr("id")] = item.attr("href")
+                        val id = item.attr("id")
+                        val href = item.attr("href")
+                        val media = item.attr("media-type")
+                        val props = item.attr("properties")
+                        manifestHref[id] = href
+                        manifestMedia[id] = media
+                        if ("nav" in props.split(Regex("""\s+"""))) navHref = href
+                        if (media.equals("application/x-dtbncx+xml", ignoreCase = true)) ncxHref = href
+                    }
+                    val spineTocId = doc.selectFirst("spine")?.attr("toc").orEmpty()
+                    if (ncxHref == null && spineTocId.isNotBlank()) {
+                        ncxHref = manifestHref[spineTocId]
                     }
 
                     val spineHrefs = doc.select("spine > itemref").mapNotNull { ref ->
-                        manifest[ref.attr("idref")]
+                        manifestHref[ref.attr("idref")]
                     }
 
                     if (spineHrefs.isNotEmpty()) {
-                        return@use spineHrefs.mapIndexed { idx, href ->
-                            val fullEntry = if (baseDir.isBlank()) href else "$baseDir/$href"
-                            val cleanEntry = fullEntry.substringBefore('#')
-                            val title = extractHtmlTitle(zip, cleanEntry) ?: "第 ${idx + 1} 章"
+                        val spineEntries = spineHrefs.map { href ->
+                            resolveZipPath(baseDir, href.substringBefore('#'))
+                        }
+                        val spineIndexByPath = HashMap<String, Int>(spineEntries.size)
+                        spineEntries.forEachIndexed { idx, p -> spineIndexByPath.putIfAbsent(p, idx) }
+
+                        val parsedToc = buildList {
+                            // Prefer EPUB 3 nav.xhtml first, then fallback to EPUB 2 toc.ncx
+                            val navEntryPath = navHref?.let { resolveZipPath(baseDir, it.substringBefore('#')) }
+                            val navEntry = navEntryPath?.let { zip.getEntry(it) }
+                            if (navEntry != null) {
+                                val navHtml = zip.getInputStream(navEntry).bufferedReader().use { it.readText() }
+                                val navBase = navEntry.name.substringBeforeLast('/', "")
+                                addAll(parseNavXhtmlToc(navHtml, navBase, spineIndexByPath))
+                            }
+                            if (isEmpty() && ncxHref != null) {
+                                val ncxEntryPath = resolveZipPath(baseDir, ncxHref!!.substringBefore('#'))
+                                val ncxEntry = zip.getEntry(ncxEntryPath)
+                                if (ncxEntry != null) {
+                                    val ncxXml = zip.getInputStream(ncxEntry).bufferedReader().use { it.readText() }
+                                    val ncxBase = ncxEntry.name.substringBeforeLast('/', "")
+                                    addAll(parseNcxToc(ncxXml, ncxBase, spineIndexByPath))
+                                }
+                            }
+                        }
+
+                        val titleByChapter = parsedToc.groupBy { it.chapterIndex }
+                            .mapValues { (_, list) -> list.first().title }
+
+                        val refs = spineEntries.mapIndexed { idx, cleanEntry ->
+                            val title = titleByChapter[idx] ?: chapterTitle(zip, cleanEntry, idx)
                             BookChapterRef(idx, title, epubEntryName = cleanEntry)
                         }
+                        val finalToc = if (parsedToc.isNotEmpty()) parsedToc else refs.map { TocEntry(it.title, it.index, 0) }
+                        return@use refs to finalToc
                     }
                 }
 
                 // Fallback: collect all xhtml/html entries in alphabetical order
-                zip.entries().asSequence()
+                val refs = zip.entries().asSequence()
                     .filter { !it.isDirectory && (it.name.endsWith(".xhtml") || it.name.endsWith(".html") || it.name.endsWith(".htm")) }
                     .sortedBy { it.name }
                     .mapIndexed { idx, entry ->
-                        val title = extractHtmlTitle(zip, entry.name) ?: "第 ${idx + 1} 章"
+                        val title = chapterTitle(zip, entry.name, idx)
                         BookChapterRef(idx, title, epubEntryName = entry.name)
                     }.toList()
+                refs to refs.map { TocEntry(it.title, it.index, 0) }
             }
-        }.getOrElse { emptyList() }.ifEmpty {
-            listOf(BookChapterRef(0, "EPUB 正文"))
+        }.getOrElse { emptyList<BookChapterRef>() to emptyList() }.let { (refs, toc) ->
+            val safeRefs = refs.ifEmpty { listOf(BookChapterRef(0, "EPUB 正文")) }
+            val safeToc = toc.ifEmpty { safeRefs.map { TocEntry(it.title, it.index, 0) } }
+            safeRefs to safeToc
         }
     }
 
-    private fun extractHtmlTitle(zip: ZipFile, entryName: String): String? {
+    private fun chapterTitle(zip: ReaderArchive, entryName: String, index: Int): String =
+        (if (document == null) extractHtmlTitle(zip, entryName) else null) ?: "第 ${index + 1} 章"
+
+    private fun extractHtmlTitle(zip: ReaderArchive, entryName: String): String? {
         val entry = zip.getEntry(entryName) ?: return null
         val html = zip.getInputStream(entry).bufferedReader().use { it.readText() }
         val doc = Jsoup.parse(html)
@@ -236,19 +391,10 @@ class TextBookEngine(private val file: File, private val isEpub: Boolean) {
 
     private fun readEpubChapter(entryName: String): String {
         return runCatching {
-            ZipFile(file).use { zip ->
+            ReaderArchive.open(file, document).use { zip ->
                 val entry = zip.getEntry(entryName) ?: return@use ""
                 val html = zip.getInputStream(entry).bufferedReader().use { it.readText() }
-                val doc = Jsoup.parse(html)
-                doc.select("script, style").remove()
-                val paragraphs = doc.select("p, h1, h2, h3, h4, div")
-                    .filter { it.ownText().isNotBlank() }
-                    .map { it.text().trim() }
-                if (paragraphs.isNotEmpty()) {
-                    paragraphs.joinToString("\n\n")
-                } else {
-                    doc.body()?.text().orEmpty()
-                }
+                extractEpubParagraphs(html)
             }
         }.getOrDefault("")
     }
@@ -267,6 +413,226 @@ class TextBookEngine(private val file: File, private val isEpub: Boolean) {
     }
 
     companion object {
+        private val EPUB_BLOCK_TAGS = setOf(
+            "p", "h1", "h2", "h3", "h4", "h5", "h6",
+            "div", "li", "blockquote", "pre", "section", "article", "tr", "dt", "dd"
+        )
+
+        fun extractEpubParagraphs(html: String): String {
+            val doc = Jsoup.parse(html)
+            doc.select("script, style, nav, svg").remove()
+            val body = doc.body() ?: return doc.text().trim()
+            val out = mutableListOf<String>()
+
+            fun hasDescendantBlock(el: Element): Boolean {
+                for (child in el.children()) {
+                    val tag = child.tagName().lowercase()
+                    if (tag in EPUB_BLOCK_TAGS || hasDescendantBlock(child)) return true
+                }
+                return false
+            }
+
+            fun collectFromContainer(container: Element) {
+                val inlineBuf = StringBuilder()
+                fun flushInline() {
+                    val text = inlineBuf.toString().replace(Regex("\\s+"), " ").trim()
+                    inlineBuf.clear()
+                    if (text.isNotEmpty()) out.add(text)
+                }
+                for (node: Node in container.childNodes()) {
+                    when (node) {
+                        is TextNode -> inlineBuf.append(node.text())
+                        is Element -> {
+                            val tag = node.tagName().lowercase()
+                            when {
+                                tag == "br" -> flushInline()
+                                tag in EPUB_BLOCK_TAGS -> {
+                                    flushInline()
+                                    if (hasDescendantBlock(node)) {
+                                        collectFromContainer(node)
+                                    } else {
+                                        val blockText = node.text().trim()
+                                        if (blockText.isNotEmpty()) out.add(blockText)
+                                    }
+                                }
+                                hasDescendantBlock(node) -> {
+                                    flushInline()
+                                    collectFromContainer(node)
+                                }
+                                else -> {
+                                    val t = node.text()
+                                    if (t.isNotBlank()) {
+                                        if (inlineBuf.isNotEmpty() && !inlineBuf.last().isWhitespace() && !t.first().isWhitespace()) {
+                                            inlineBuf.append(' ')
+                                        }
+                                        inlineBuf.append(t)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                flushInline()
+            }
+
+            collectFromContainer(body)
+            return if (out.isNotEmpty()) out.joinToString("\n\n") else body.text().trim()
+        }
+
+        fun resolveZipPath(baseDir: String, rawRef: String): String {
+            val cleaned = rawRef.substringBefore('#').substringBefore('?').replace('\\', '/').trim()
+            val combined = if (baseDir.isBlank() || cleaned.startsWith('/')) cleaned.trimStart('/') else "$baseDir/$cleaned"
+            val parts = ArrayList<String>()
+            for (seg in combined.split('/')) {
+                when (seg) {
+                    "", "." -> {}
+                    ".." -> if (parts.isNotEmpty()) parts.removeAt(parts.lastIndex)
+                    else -> parts.add(seg)
+                }
+            }
+            return parts.joinToString("/")
+        }
+
+        fun parseNcxToc(
+            ncxXml: String,
+            baseDir: String,
+            spineIndexByPath: Map<String, Int>
+        ): List<TocEntry> {
+            val doc = Jsoup.parse(ncxXml, "", org.jsoup.parser.Parser.xmlParser())
+            val out = mutableListOf<TocEntry>()
+
+            fun walk(points: List<Element>, depth: Int) {
+                for (pt in points) {
+                    if (out.size >= 1500) break
+                    val label = pt.select("> navLabel > text").text().trim()
+                    val src = pt.selectFirst("> content")?.attr("src").orEmpty()
+                    val resolved = resolveZipPath(baseDir, src)
+                    val chIdx = spineIndexByPath[resolved]
+                        ?: spineIndexByPath.entries.firstOrNull { it.key.endsWith("/$resolved") || resolved.endsWith("/${it.key}") }?.value
+                    if (label.isNotEmpty() && chIdx != null) {
+                        out.add(TocEntry(title = label, chapterIndex = chIdx, depth = depth))
+                    }
+                    val children = pt.children().filter { it.tagName().equals("navPoint", ignoreCase = true) }
+                    if (children.isNotEmpty() && depth < 6) {
+                        walk(children, depth + 1)
+                    }
+                }
+            }
+
+            val topPoints = doc.select("navMap > navPoint")
+            walk(topPoints, 0)
+            return out
+        }
+
+        fun parseNavXhtmlToc(
+            navHtml: String,
+            baseDir: String,
+            spineIndexByPath: Map<String, Int>
+        ): List<TocEntry> {
+            val doc = Jsoup.parse(navHtml)
+            val nav = doc.select("nav").firstOrNull { el ->
+                val epubType = el.attr("epub:type") + " " + el.attr("type") + " " + el.attr("role")
+                epubType.contains("toc", ignoreCase = true)
+            } ?: doc.selectFirst("nav") ?: return emptyList()
+
+            val out = mutableListOf<TocEntry>()
+
+            fun walkOl(ol: Element, depth: Int) {
+                for (li in ol.children()) {
+                    if (!li.tagName().equals("li", ignoreCase = true) || out.size >= 1500) continue
+                    val anchor = li.children().firstOrNull { it.tagName().equals("a", ignoreCase = true) }
+                        ?: li.selectFirst("a")
+                    val label = anchor?.text()?.trim().orEmpty()
+                    val href = anchor?.attr("href").orEmpty()
+                    if (label.isNotEmpty() && href.isNotEmpty()) {
+                        val resolved = resolveZipPath(baseDir, href)
+                        val chIdx = spineIndexByPath[resolved]
+                            ?: spineIndexByPath.entries.firstOrNull { it.key.endsWith("/$resolved") || resolved.endsWith("/${it.key}") }?.value
+                        if (chIdx != null) {
+                            out.add(TocEntry(title = label, chapterIndex = chIdx, depth = depth))
+                        }
+                    }
+                    for (sub in li.children()) {
+                        if (sub.tagName().equals("ol", ignoreCase = true) && depth < 6) {
+                            walkOl(sub, depth + 1)
+                        }
+                    }
+                }
+            }
+
+            nav.children().filter { it.tagName().equals("ol", ignoreCase = true) }.forEach { walkOl(it, 0) }
+            return out
+        }
+
+        fun extractEpubRichBlocks(html: String, baseDir: String): List<EpubRichBlock> {
+            val doc = Jsoup.parse(html)
+            doc.select("script, style, nav").remove()
+            val body = doc.body() ?: return emptyList()
+            val blocks = mutableListOf<EpubRichBlock>()
+
+            fun walk(node: Node) {
+                if (node is Element) {
+                    val tag = node.tagName().lowercase()
+                    when {
+                        tag == "img" || tag == "image" -> {
+                            val rawSrc = node.attr("src").ifBlank { node.attr("xlink:href") }.ifBlank { node.attr("href") }
+                            if (rawSrc.isNotBlank() && !rawSrc.startsWith("data:") && !rawSrc.startsWith("http")) {
+                                blocks.add(EpubRichBlock.Image(resolveZipPath(baseDir, rawSrc), node.attr("alt")))
+                            }
+                        }
+                        tag in setOf("h1", "h2", "h3", "h4", "h5", "h6") -> {
+                            val t = node.text().trim()
+                            if (t.isNotEmpty()) {
+                                val lvl = tag.substring(1).toIntOrNull() ?: 1
+                                blocks.add(EpubRichBlock.Paragraph(t, isHeading = true, isBold = true, headingLevel = lvl))
+                            }
+                        }
+                        tag == "blockquote" -> {
+                            val t = node.text().trim()
+                            if (t.isNotEmpty()) {
+                                blocks.add(EpubRichBlock.Paragraph(t, isQuote = true))
+                            }
+                        }
+                        tag == "table" -> {
+                            val rowsText = node.select("tr").joinToString("\n") { tr ->
+                                tr.select("th, td").joinToString(" | ") { it.text().trim() }
+                            }.trim()
+                            if (rowsText.isNotEmpty()) {
+                                blocks.add(EpubRichBlock.Paragraph(rowsText))
+                            }
+                        }
+                        tag in setOf("p", "li", "pre", "dt", "dd") -> {
+                            // Emit inner images if present alongside text
+                            node.select("img, image").forEach { imgEl ->
+                                val rawSrc = imgEl.attr("src").ifBlank { imgEl.attr("xlink:href") }
+                                if (rawSrc.isNotBlank() && !rawSrc.startsWith("data:") && !rawSrc.startsWith("http")) {
+                                    blocks.add(EpubRichBlock.Image(resolveZipPath(baseDir, rawSrc), imgEl.attr("alt")))
+                                }
+                            }
+                            val t = node.text().trim()
+                            if (t.isNotEmpty()) {
+                                val styleAttr = node.attr("style").lowercase()
+                                val hasBold = node.selectFirst("b, strong") != null || styleAttr.contains("font-weight:bold") || styleAttr.contains("font-weight: 700")
+                                val hasItalic = node.selectFirst("i, em") != null || styleAttr.contains("font-style:italic")
+                                blocks.add(EpubRichBlock.Paragraph(t, isBold = hasBold, isItalic = hasItalic))
+                            }
+                        }
+                        else -> {
+                            for (child in node.childNodes()) walk(child)
+                        }
+                    }
+                } else if (node is TextNode) {
+                    val t = node.text().trim()
+                    if (t.isNotEmpty() && node.parent() == body) {
+                        blocks.add(EpubRichBlock.Paragraph(t))
+                    }
+                }
+            }
+
+            walk(body)
+            return blocks
+        }
+
         val SupportedManualCharsets: List<Pair<String, Charset?>> = listOf(
             "自动识别" to null,
             "UTF-8" to Charsets.UTF_8,
@@ -283,11 +649,19 @@ class TextBookEngine(private val file: File, private val isEpub: Boolean) {
          * 3. Validates strict UTF-8 on the trimmed slice, and falls back to statistical CJK scoring
          *    across UTF-8, GB18030, and Big5 to handle even slightly dirty scraped TXT files.
          */
-        fun detectCharset(file: File): Charset {
-            val sampleLen = minOf(file.length(), 32 * 1024L).toInt()
-            if (sampleLen <= 0) return Charsets.UTF_8
-            val sample = ByteArray(sampleLen)
-            RandomAccessFile(file, "r").use { it.readFully(sample) }
+        fun detectCharset(file: File): Charset =
+            if (file.length() <= 0) Charsets.UTF_8 else file.inputStream().use(::detectCharset)
+
+        private fun detectCharset(input: InputStream): Charset {
+            val bytes = ByteArray(32 * 1024)
+            var filled = 0
+            while (filled < bytes.size) {
+                val read = input.read(bytes, filled, bytes.size - filled)
+                if (read < 0) break
+                filled += read
+            }
+            if (filled == 0) return Charsets.UTF_8
+            val sample = bytes.copyOf(filled)
 
             // 1. Explicit BOM detection
             if (sample.size >= 3 &&

@@ -14,12 +14,17 @@ description: MyReader 双端默认开发规范：默认与本地 Codex CLI 协�
 - **严格零冲突文件所有权**：并行开发时禁止同时编辑同一文件，默认分工为：
   - **Antigravity (Gemini)**：负责 Android 端（`app/`）及远程 Linux Gradle 构建验证；
   - **Codex CLI**：负责 PC 桌面端（`pc-companion/`、静态前端、Python 引擎与 Windows EXE 打包），或在纯 Android 疑难排查时执行只读深度审计。
-- **Codex CLI 调用方式（SSHFS `Z:\` 环境）**：
-  - 项目内 `.codex/config.toml` 已配置 `sandbox_mode = "danger-full-access"`（WinFsp SSHFS 映射权限会导致 `workspace-write` 沙箱只读，勿改回）。
-  - 本目录非 Git 仓库，调用时必须带 `--skip-git-repo-check`：
+- **Codex CLI 调用方式与提速规范（SSHFS `Z:\` 环境）**：
+  - 项目内 `.codex/config.toml` 已配置 `sandbox_mode = "danger-full-access"`（WinFsp SSHFS 映射权限会导致 `workspace-write` 沙箱只读，勿改回）、`model_reasoning_effort = "medium"`，并关闭了本代码仓库不需要的 10 个桌面/Office/Browser/CUA 重型插件（不影响用户全局 `~/.codex/config.toml`）。
+  - 本目录为 SSHFS 映射的 Git 仓库（`origin` → `https://github.com/PushTracer/MyReader.git`），因 Windows SSHFS 存在 `dubious ownership` 校验，调用 Codex CLI 时仍保留 `--skip-git-repo-check`，并附加 `-c mcp_servers.node_repl.enabled=false` 避免冷启动拉起无用 `node_repl` MCP：
     ```powershell
-    cmd /c "codex exec -C z:\workspace\myreader --skip-git-repo-check -c approval_policy=never -o <report.md> - < <prompt.txt>"
+    cmd /c "codex exec -C z:\workspace\myreader --skip-git-repo-check -c approval_policy=never -c mcp_servers.node_repl.enabled=false -o <report.md> - < <prompt.txt>"
     ```
+  - **按需分级推理与控制轮次**：
+    - 日常功能开发默认使用项目配置 `medium`；
+    - 小改动 / 样式微调 / 快速只读审查附加 `-c model_reasoning_effort=low`；
+    - 仅在极端疑难崩溃或大型架构重构时临时附加 `-c model_reasoning_effort=high`；
+    - 单次委托尽量聚焦 1～2 个独立模块（避免单次塞入过大需求导致 50+ 轮串行等待），并在 Prompt 中要求合并只读探查命令、非必要不内部 `spawn_agent`。
   - 每次 Codex 完成后，主代理必须独立核验关键测试结果、跨端接口字段契约以及最终产物时间戳。
 
 ---
@@ -42,6 +47,13 @@ description: MyReader 双端默认开发规范：默认与本地 Codex CLI 协�
   2. `node --check pc-companion/static/app.js` 与 `readers.js` 零语法错误；
   3. 校验 EXE 内嵌 `static/*` 与磁盘文件逐字节一致；
   4. `MyReaderDesktop.exe --smoke-test` 退出码为 `0` 且输出 `DESKTOP_EXE_SMOKE_OK`。
+
+### Git 版本控制与任务完成自动上传 GitHub
+- **远端仓库**：`origin` → `https://github.com/PushTracer/MyReader.git`（私有仓库，默认分支 `main`）。
+- **Windows SSHFS Git 命令规范**：在 `Z:\workspace\myreader` 运行 Git 命令须带 `-c safe.directory='*'`（例如 `git -c safe.directory='*' status -sb`），避免 `dubious ownership` 报错，且禁止篡改全局 git 身份配置。
+- **任务完成上传 GitHub 双重保障**：
+  1. 智能体完成开发与验证、准备交付进入 `in_review` 前，须检查安全与 `.gitignore` 边界（严禁提交密钥、临时评论文件或未忽略的大体积构建产物），使用带任务编号的 commit message 提交并推送 `origin/main`（禁止 `--force` 强推），在交付评论中注明 commit SHA；
+  2. MyReader 专用工作流在 `in_review` 与 `done` 之间配置了「`待上传 GitHub`」自动交接列（交接给 Mika）：验收移入该列后会自动复核/补推最新改动到 `origin/main`，核验一致后自动流转至 `done`。
 
 ---
 

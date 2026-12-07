@@ -2,3 +2,40 @@
 # Codex's Windows elevated sandbox account is evaluated as "Everyone" (read-only) on SSHFS drives.
 # Use the current user token inside this trusted SSHFS workspace so Codex can edit files directly.
 sandbox_mode = "danger-full-access"
+
+# Speed optimization for coding & co-development inside MyReader (does not alter global ~/.codex/config.toml):
+# - Use `medium` reasoning by default (override with `-c model_reasoning_effort=low` for quick edits/audits,
+#   or `-c model_reasoning_effort=high` only for deep crash/architecture investigations).
+model_reasoning_effort = "medium"
+
+# Disable heavy desktop/Office/browser/CUA plugins inside this pure-code workspace
+# to cut cold-start latency and avoid bloating every turn's system prompt with unrelated tool schemas.
+[plugins."documents@openai-primary-runtime"]
+enabled = false
+
+[plugins."pdf@openai-primary-runtime"]
+enabled = false
+
+[plugins."spreadsheets@openai-primary-runtime"]
+enabled = false
+
+[plugins."presentations@openai-primary-runtime"]
+enabled = false
+
+[plugins."template-creator@openai-primary-runtime"]
+enabled = false
+
+[plugins."codex-app-tools@openai-bundled"]
+enabled = false
+
+[plugins."browser@openai-bundled"]
+enabled = false
+
+[plugins."unified-computer-use@openai-bundled"]
+enabled = false
+
+[plugins."computer-use@openai-bundled"]
+enabled = false
+
+[plugins."visualize@openai-bundled"]
+enabled = false

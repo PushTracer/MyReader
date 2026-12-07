@@ -11,7 +11,10 @@ data class LanDeviceInfo(
     val deviceId: String = "",
     val isPcHost: Boolean = false,
     val freeSpaceBytes: Long = -1L,
-    val totalSpaceBytes: Long = -1L
+    val totalSpaceBytes: Long = -1L,
+    val authRequired: Boolean = true,
+    val metadataSyncVersion: Int = 0,
+    val libraryStateVersion: Int = 0
 )
 
 @Serializable
@@ -39,7 +42,9 @@ data class LanCatalogItem(
     val folderTag: String,
     val createdAt: Long,
     val lastOpenedAt: Long,
-    val bookmarkCount: Int = 0
+    val bookmarkCount: Int = 0,
+    val contentFingerprint: String = "",
+    val metadataUpdatedAt: Long = 0L
 )
 
 @Serializable
@@ -52,6 +57,16 @@ data class LanBookmarkDto(
 )
 
 @Serializable
+internal data class LanItemMetadata(
+    val itemId: String,
+    val metadataUpdatedAt: Long,
+    val contentFingerprint: String = "",
+    val title: String? = null,
+    val folderTag: String? = null,
+    val bookmarks: List<LanBookmarkDto>? = null
+)
+
+@Serializable
 data class LanProgressUpdate(
     val itemId: String,
     val title: String,
@@ -60,7 +75,11 @@ data class LanProgressUpdate(
     val lastPosition: Long,
     val totalUnits: Long,
     val progress: Float,
-    val lastOpenedAt: Long = System.currentTimeMillis()
+    val lastOpenedAt: Long = System.currentTimeMillis(),
+    val contentFingerprint: String = "",
+    val bookmarks: List<LanBookmarkDto> = emptyList(),
+    val folderTag: String? = null,
+    val preferFurthest: Boolean = false
 )
 
 @Serializable
@@ -84,7 +103,8 @@ data class LanHandoffItem(
     val lastOpenedAt: Long = 0L,
     val folderTag: String = "默认书架",
     val deviceId: String = "",
-    val deviceName: String = ""
+    val deviceName: String = "",
+    val contentFingerprint: String = ""
 )
 
 @Serializable
@@ -118,7 +138,9 @@ data class LanHandshakeRequest(
     val freeSpaceBytes: Long = -1L,
     val totalSpaceBytes: Long = -1L,
     val itemCount: Int = 0,
-    val candidateUrls: List<String> = emptyList()
+    val candidateUrls: List<String> = emptyList(),
+    val pairingCode: String = "",
+    val peerToken: String = ""
 )
 
 @Serializable
@@ -126,7 +148,9 @@ data class LanHandshakeResponse(
     val ok: Boolean,
     val directReachable: Boolean,
     val reachableUrl: String? = null,
-    val bridgeSupported: Boolean = true
+    val bridgeSupported: Boolean = true,
+    val authToken: String = "",
+    val deviceId: String = ""
 )
 
 @Serializable

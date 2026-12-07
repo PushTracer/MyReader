@@ -1,17 +1,27 @@
 package com.myreader.feature.word
 
+import com.myreader.core.storage.ReaderArchive
+import com.myreader.core.storage.ReaderDocument
+
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.w3c.dom.Document
 import org.w3c.dom.Element
 import org.w3c.dom.Node
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
+import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.transform.OutputKeys
+import javax.xml.transform.TransformerFactory
+import javax.xml.transform.dom.DOMSource
+import javax.xml.transform.stream.StreamResult
 
 enum class DocxAlignment(val ooxmlVal: String, val label: String) {
     LEFT("left", "左对齐"),
@@ -30,7 +40,14 @@ sealed class DocxBlock {
         val isItalic: Boolean = false,
         val isUnderline: Boolean = false,
         val isBullet: Boolean = false,
-        val alignment: DocxAlignment = DocxAlignment.LEFT
+        val alignment: DocxAlignment = DocxAlignment.LEFT,
+        val originalParagraphIndex: Int? = null
+    ) : DocxBlock()
+
+    data class Image(
+        override val id: String = UUID.randomUUID().toString(),
+        val mediaName: String,
+        val description: String = ""
     ) : DocxBlock()
 
     data class Table(
@@ -48,26 +65,42 @@ sealed class DocxBlock {
 object DocxEngine {
 
     private const val W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    private const val R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    private const val XML_NS = "http://www.w3.org/XML/1998/namespace"
 
-    suspend fun parseDocx(file: File): Result<List<DocxBlock>> = withContext(Dispatchers.IO) {
+    private fun safeFactory(): DocumentBuilderFactory = DocumentBuilderFactory.newInstance().apply {
+        isNamespaceAware = true
+        runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+        runCatching { setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true) }
+    }
+
+    suspend fun parseDocx(file: File, document: ReaderDocument? = null): Result<List<DocxBlock>> = withContext(Dispatchers.IO) {
         runCatching {
             val blocks = mutableListOf<DocxBlock>()
-            ZipFile(file).use { zip ->
+            ReaderArchive.open(file, document).use { zip ->
                 val docEntry = zip.getEntry("word/document.xml")
                     ?: error("不是有效的 .docx 文件（缺少 word/document.xml）")
+                val rels = parseRelationships(zip)
                 val xmlBytes = zip.getInputStream(docEntry).use { it.readBytes() }
-                val factory = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
-                val doc = factory.newDocumentBuilder().parse(ByteArrayInputStream(xmlBytes))
+                val doc = safeFactory().newDocumentBuilder().parse(ByteArrayInputStream(xmlBytes))
                 val bodyList = doc.getElementsByTagNameNS(W_NS, "body")
                 val body = if (bodyList.length > 0) bodyList.item(0) else doc.documentElement
 
                 val children = body.childNodes
+                var paragraphIndex = 0
                 for (i in 0 until children.length) {
                     val node = children.item(i)
                     if (node.nodeType != Node.ELEMENT_NODE) continue
                     val el = node as Element
                     when (el.localName) {
-                        "p" -> blocks.add(parseParagraph(el))
+                        "p" -> {
+                            val parsed = parseParagraph(el, paragraphIndex++)
+                            val imgs = extractParagraphImages(el, rels, zip)
+                            if (parsed.text.isNotEmpty() || imgs.isEmpty()) {
+                                blocks.add(parsed)
+                            }
+                            blocks.addAll(imgs)
+                        }
                         "tbl" -> {
                             val rows = parseTable(el)
                             if (rows.isNotEmpty()) blocks.add(DocxBlock.Table(rows = rows))
@@ -79,17 +112,41 @@ object DocxEngine {
         }
     }
 
+    suspend fun loadEmbeddedImageBytes(
+        file: File,
+        mediaName: String,
+        document: ReaderDocument? = null
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        val clean = mediaName.removePrefix("word/media/").replace('\\', '/')
+        if (clean.isBlank() || clean.contains("..")) return@withContext null
+        runCatching {
+            ReaderArchive.open(file, document).use { zip ->
+                val entry = zip.getEntry("word/media/$clean") ?: return@use null
+                if (entry.isDirectory || entry.size > 32L * 1024 * 1024) return@use null
+                zip.getInputStream(entry).use { it.readBytes() }
+            }
+        }.getOrNull()
+    }
+
     suspend fun saveDocx(
         blocks: List<DocxBlock>,
         sourceFile: File?,
         targetFile: File
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
-            val newDocXml = buildDocumentXml(blocks).toByteArray(Charsets.UTF_8)
             val tempOut = File(targetFile.parentFile ?: File("."), "${targetFile.name}.tmp")
             tempOut.parentFile?.mkdirs()
 
             if (sourceFile != null && sourceFile.exists() && isValidZip(sourceFile)) {
+                val patchedXml = ZipFile(sourceFile).use { srcZip ->
+                    val existingDocEntry = srcZip.getEntry("word/document.xml")
+                    if (existingDocEntry != null && blocks.any { it is DocxBlock.Paragraph && it.originalParagraphIndex != null }) {
+                        val rawBytes = srcZip.getInputStream(existingDocEntry).use { it.readBytes() }
+                        patchDocumentXmlIncrementally(rawBytes, blocks)
+                    } else {
+                        buildDocumentXml(blocks).toByteArray(Charsets.UTF_8)
+                    }
+                }
                 ZipFile(sourceFile).use { srcZip ->
                     ZipOutputStream(FileOutputStream(tempOut)).use { zos ->
                         val entries = srcZip.entries()
@@ -101,11 +158,12 @@ object DocxEngine {
                             zos.closeEntry()
                         }
                         zos.putNextEntry(ZipEntry("word/document.xml"))
-                        zos.write(newDocXml)
+                        zos.write(patchedXml)
                         zos.closeEntry()
                     }
                 }
             } else {
+                val newDocXml = buildDocumentXml(blocks).toByteArray(Charsets.UTF_8)
                 writeMinimalStandaloneDocx(tempOut, newDocXml)
             }
 
@@ -118,7 +176,184 @@ object DocxEngine {
         }
     }
 
-    private fun parseParagraph(pEl: Element): DocxBlock.Paragraph {
+    private fun parseRelationships(zip: ReaderArchive): Map<String, String> {
+        val entry = zip.getEntry("word/_rels/document.xml.rels") ?: return emptyMap()
+        val rels = HashMap<String, String>()
+        runCatching {
+            val bytes = zip.getInputStream(entry).use { it.readBytes() }
+            val doc = safeFactory().newDocumentBuilder().parse(ByteArrayInputStream(bytes))
+            val list = doc.getElementsByTagNameNS("*", "Relationship")
+            val fallback = if (list.length == 0) doc.getElementsByTagName("Relationship") else list
+            for (i in 0 until fallback.length) {
+                val el = fallback.item(i) as? Element ?: continue
+                val id = el.getAttribute("Id")
+                val target = el.getAttribute("Target").trimStart('/')
+                if (id.isNotBlank() && target.isNotBlank()) {
+                    rels[id] = if (target.startsWith("word/")) target else "word/$target"
+                }
+            }
+        }
+        return rels
+    }
+
+    private fun extractParagraphImages(
+        pEl: Element,
+        rels: Map<String, String>,
+        zip: ReaderArchive
+    ): List<DocxBlock.Image> {
+        val images = mutableListOf<DocxBlock.Image>()
+        val blips = pEl.getElementsByTagNameNS("*", "blip")
+        for (i in 0 until blips.length) {
+            val el = blips.item(i) as? Element ?: continue
+            val rid = el.getAttributeNS(R_NS, "embed").ifBlank { el.getAttribute("r:embed") }.ifBlank { el.getAttribute("embed") }
+            val target = rels[rid] ?: continue
+            if (target.startsWith("word/media/") && zip.getEntry(target) != null) {
+                images.add(DocxBlock.Image(mediaName = target.removePrefix("word/media/")))
+            }
+        }
+        val imageDataNodes = pEl.getElementsByTagNameNS("*", "imagedata")
+        for (i in 0 until imageDataNodes.length) {
+            val el = imageDataNodes.item(i) as? Element ?: continue
+            val rid = el.getAttributeNS(R_NS, "id").ifBlank { el.getAttribute("r:id") }.ifBlank { el.getAttribute("id") }
+            val target = rels[rid] ?: continue
+            if (target.startsWith("word/media/") && zip.getEntry(target) != null) {
+                images.add(DocxBlock.Image(mediaName = target.removePrefix("word/media/")))
+            }
+        }
+        return images
+    }
+
+    private fun patchDocumentXmlIncrementally(rawXmlBytes: ByteArray, blocks: List<DocxBlock>): ByteArray {
+        val doc = safeFactory().newDocumentBuilder().parse(ByteArrayInputStream(rawXmlBytes))
+        val bodyList = doc.getElementsByTagNameNS(W_NS, "body")
+        val body = (if (bodyList.length > 0) bodyList.item(0) else doc.documentElement) as Element
+        val ns = body.namespaceURI ?: W_NS
+        val prefix = body.prefix?.let { "$it:" } ?: "w:"
+
+        val origParas = mutableListOf<Element>()
+        val sectPr = findFirstChild(body, "sectPr")
+        val children = body.childNodes
+        for (i in 0 until children.length) {
+            val el = children.item(i) as? Element ?: continue
+            if (el.localName == "p") origParas.add(el)
+        }
+
+        val editsByIndex = blocks.filterIsInstance<DocxBlock.Paragraph>()
+            .mapNotNull { p -> p.originalParagraphIndex?.let { idx -> idx to p } }
+            .toMap()
+
+        for ((idx, origP) in origParas.withIndex()) {
+            val edited = editsByIndex[idx] ?: continue
+            val parsedOrig = parseParagraph(origP, idx)
+            if (edited.text == parsedOrig.text &&
+                edited.headingLevel == parsedOrig.headingLevel &&
+                edited.isBold == parsedOrig.isBold &&
+                edited.isItalic == parsedOrig.isItalic &&
+                edited.isUnderline == parsedOrig.isUnderline &&
+                edited.alignment == parsedOrig.alignment
+            ) {
+                continue // Leave untouched paragraph & all nested formatting completely intact!
+            }
+            applyParagraphEditDom(doc, origP, edited, ns, prefix)
+        }
+
+        // Append newly added paragraphs or tables cleanly before <w:sectPr>
+        for (block in blocks) {
+            if (block is DocxBlock.Paragraph && block.originalParagraphIndex == null) {
+                val newP = createParagraphElement(doc, block, ns, prefix)
+                if (sectPr != null) body.insertBefore(newP, sectPr) else body.appendChild(newP)
+            }
+        }
+
+        val out = ByteArrayOutputStream(rawXmlBytes.size + 512)
+        val transformer = TransformerFactory.newInstance().newTransformer().apply {
+            setOutputProperty(OutputKeys.ENCODING, "UTF-8")
+            setOutputProperty(OutputKeys.STANDALONE, "yes")
+        }
+        transformer.transform(DOMSource(doc), StreamResult(out))
+        return out.toByteArray()
+    }
+
+    private fun applyParagraphEditDom(
+        doc: Document,
+        pEl: Element,
+        edited: DocxBlock.Paragraph,
+        ns: String,
+        prefix: String
+    ) {
+        // Preserve existing <w:rPr> template from the first text run if present
+        var templateRPr: Node? = null
+        val toRemoveRuns = mutableListOf<Element>()
+        val kids = pEl.childNodes
+        for (i in 0 until kids.length) {
+            val el = kids.item(i) as? Element ?: continue
+            if (el.localName == "r") {
+                val hasDrawing = el.getElementsByTagNameNS("*", "drawing").length > 0 ||
+                    el.getElementsByTagNameNS("*", "pict").length > 0
+                if (templateRPr == null) {
+                    templateRPr = findFirstChild(el, "rPr")?.cloneNode(true)
+                }
+                if (!hasDrawing) {
+                    toRemoveRuns.add(el)
+                }
+            }
+        }
+        toRemoveRuns.forEach { pEl.removeChild(it) }
+
+        val newRun = doc.createElementNS(ns, "${prefix}r")
+        val rPr = (templateRPr as? Element) ?: doc.createElementNS(ns, "${prefix}rPr")
+        fun setBoolTag(local: String, enabled: Boolean) {
+            val existing = findFirstChild(rPr, local)
+            if (enabled && existing == null) {
+                rPr.appendChild(doc.createElementNS(ns, "$prefix$local"))
+            } else if (!enabled && existing != null) {
+                rPr.removeChild(existing)
+            }
+        }
+        setBoolTag("b", edited.isBold || edited.headingLevel in 1..3)
+        setBoolTag("i", edited.isItalic)
+        if (rPr.hasChildNodes()) newRun.appendChild(rPr)
+
+        val tEl = doc.createElementNS(ns, "${prefix}t")
+        tEl.setAttributeNS(XML_NS, "xml:space", "preserve")
+        tEl.textContent = edited.text
+        newRun.appendChild(tEl)
+        pEl.appendChild(newRun)
+    }
+
+    private fun createParagraphElement(
+        doc: Document,
+        block: DocxBlock.Paragraph,
+        ns: String,
+        prefix: String
+    ): Element {
+        val p = doc.createElementNS(ns, "${prefix}p")
+        val pPr = doc.createElementNS(ns, "${prefix}pPr")
+        if (block.headingLevel in 1..3) {
+            val ps = doc.createElementNS(ns, "${prefix}pStyle")
+            ps.setAttributeNS(ns, "${prefix}val", "Heading${block.headingLevel}")
+            pPr.appendChild(ps)
+        }
+        if (block.alignment != DocxAlignment.LEFT) {
+            val jc = doc.createElementNS(ns, "${prefix}jc")
+            jc.setAttributeNS(ns, "${prefix}val", block.alignment.ooxmlVal)
+            pPr.appendChild(jc)
+        }
+        if (pPr.hasChildNodes()) p.appendChild(pPr)
+        val r = doc.createElementNS(ns, "${prefix}r")
+        val rPr = doc.createElementNS(ns, "${prefix}rPr")
+        if (block.isBold || block.headingLevel in 1..3) rPr.appendChild(doc.createElementNS(ns, "${prefix}b"))
+        if (block.isItalic) rPr.appendChild(doc.createElementNS(ns, "${prefix}i"))
+        if (rPr.hasChildNodes()) r.appendChild(rPr)
+        val t = doc.createElementNS(ns, "${prefix}t")
+        t.setAttributeNS(XML_NS, "xml:space", "preserve")
+        t.textContent = block.text
+        r.appendChild(t)
+        p.appendChild(r)
+        return p
+    }
+
+    private fun parseParagraph(pEl: Element, originalIndex: Int? = null): DocxBlock.Paragraph {
         var headingLevel = 0
         var isBullet = false
         var alignment = DocxAlignment.LEFT
@@ -176,7 +411,8 @@ object DocxEngine {
             isItalic = anyItalic,
             isUnderline = anyUnderline,
             isBullet = isBullet,
-            alignment = alignment
+            alignment = alignment,
+            originalParagraphIndex = originalIndex
         )
     }
 
@@ -245,6 +481,7 @@ object DocxEngine {
                     append("</w:r>")
                     append("</w:p>")
                 }
+                is DocxBlock.Image -> {}
                 is DocxBlock.Table -> {
                     append("<w:tbl><w:tblPr><w:tblBorders>")
                     append("""<w:top w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/>""")

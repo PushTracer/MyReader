@@ -1,9 +1,7 @@
 package com.myreader.core.privacy
 
-import android.app.Activity
 import android.graphics.Bitmap
 import android.net.Uri
-import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -123,21 +121,14 @@ fun PrivacyVaultScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
-    val activity = context as? Activity
     val scope = rememberCoroutineScope()
     val skin = LocalSkinConfig.current
-
-    // Enforce FLAG_SECURE while inside Privacy Vault (blocks screenshots & recents thumbnails)
-    DisposableEffect(Unit) {
-        activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        onDispose {
-            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        }
-    }
 
     var pinConfigured by remember { mutableStateOf(vaultManager.isPinConfigured()) }
     // Session state is hosted inside PrivacyVaultManager so returning from private video/PDF stays unlocked!
     val unlockState by vaultManager.unlockState.collectAsState()
+    val secureStorageError by vaultManager.secureStorageError.collectAsState()
+    val autoLockTimeoutSec by vaultManager.autoLockTimeoutSec.collectAsState()
 
     var selectedCategory by remember { mutableStateOf(VaultCategoryFilter.ALL) }
     var showSecurityNote by remember { mutableStateOf(false) }
@@ -257,18 +248,39 @@ fun PrivacyVaultScreen(
             )
 
             when {
-                !pinConfigured -> {
-                    SetupVaultPinCard(
-                        onConfigured = { realPin, decoyPin ->
-                            vaultManager.configurePins(realPin, decoyPin)
-                            pinConfigured = true
+                secureStorageError != null -> {
+                    SecureStorageRecoveryCard(
+                        errorMessage = secureStorageError.orEmpty(),
+                        onReset = {
+                            vaultManager.resetSecureStorage()
+                                .onSuccess {
+                                    pinConfigured = vaultManager.isPinConfigured()
+                                    Toast.makeText(context, "已重建硬件加密存储，请重新设置 PIN", Toast.LENGTH_SHORT).show()
+                                }
+                                .onFailure { err ->
+                                    Toast.makeText(context, "重置失败：${err.message}", Toast.LENGTH_LONG).show()
+                                }
                         }
                     )
                 }
 
-                unlockState == null || unlockState == UnlockResult.INVALID_PIN -> {
+                !pinConfigured -> {
+                    SetupVaultPinCard(
+                        onConfigured = { realPin, decoyPin ->
+                            runCatching {
+                                vaultManager.configurePins(realPin, decoyPin)
+                                pinConfigured = true
+                            }.onFailure { err ->
+                                Toast.makeText(context, "初始化失败：${err.message}", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    )
+                }
+
+                unlockState == null || unlockState == UnlockResult.INVALID_PIN || unlockState == UnlockResult.LOCKED_OUT -> {
                     UnlockVaultCard(
-                        showError = unlockState == UnlockResult.INVALID_PIN,
+                        unlockState = unlockState,
+                        vaultManager = vaultManager,
                         onUnlockWithPin = { pin -> vaultManager.verifyPin(pin) },
                         onBiometric = { triggerBiometricUnlock() }
                     )
@@ -348,12 +360,35 @@ fun PrivacyVaultScreen(
                                         border = BorderStroke(0.7.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Text(
-                                            text = "所有导入文件与视频/图片预览图均采用 64KB 分块 AES-256-GCM 加密存入应用私有目录（含 .nomedia 隔离），视频播放边读边解密零明文落盘；离开隐私空间或切到桌面时自动上锁并清空内存缓存。",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.padding(12.dp)
-                                        )
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                text = "所有导入文件与视频/图片预览图均采用 64KB 分块 AES-256-GCM 加密（含文件头 AAD 完整性校验）存入应用私有目录（含 .nomedia 隔离），全部私密阅读器均强制防截屏；离开隐私空间或切后台超时后自动上锁并清空内存缓存。",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            Text(
+                                                text = "切后台自动上锁时间",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                listOf(
+                                                    0 to "立即",
+                                                    30 to "30秒",
+                                                    120 to "2分钟",
+                                                    -1 to "关闭"
+                                                ).forEach { (sec, label) ->
+                                                    FilterChip(
+                                                        selected = autoLockTimeoutSec == sec,
+                                                        onClick = { vaultManager.setAutoLockTimeoutSec(sec) },
+                                                        label = { Text(label) }
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                 }
 
@@ -770,12 +805,74 @@ private fun SetupVaultPinCard(onConfigured: (realPin: String, decoyPin: String?)
 }
 
 @Composable
+private fun SecureStorageRecoveryCard(
+    errorMessage: String,
+    onReset: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Surface(
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(0.9.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(22.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(Icons.Rounded.Shield, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(36.dp))
+                Text("硬件密钥库不可用", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    text = errorMessage,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "出于安全策略，MyReader 已禁止回退到明文存储。你可以尝试重启设备，或重置加密配置后重新设置 PIN。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Button(
+                    onClick = onReset,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("重置硬件加密存储")
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun UnlockVaultCard(
-    showError: Boolean,
-    onUnlockWithPin: (String) -> Unit,
+    unlockState: UnlockResult?,
+    vaultManager: PrivacyVaultManager,
+    onUnlockWithPin: (String) -> UnlockResult,
     onBiometric: () -> Unit
 ) {
     var pin by remember { mutableStateOf("") }
+    var remainingSec by remember { mutableStateOf(vaultManager.remainingLockoutSeconds()) }
+    val showError = unlockState == UnlockResult.INVALID_PIN
+    val isLockedOut = unlockState == UnlockResult.LOCKED_OUT || remainingSec > 0L
+
+    LaunchedEffect(unlockState, remainingSec) {
+        if (isLockedOut) {
+            while (true) {
+                val sec = vaultManager.remainingLockoutSeconds()
+                remainingSec = sec
+                if (sec <= 0L) break
+                kotlinx.coroutines.delay(1000L)
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -796,26 +893,38 @@ private fun UnlockVaultCard(
             ) {
                 Icon(Icons.Rounded.Lock, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(40.dp))
                 Text("验证身份进入隐私空间", style = MaterialTheme.typography.titleLarge)
+                val remainingAttempts = (5 - vaultManager.failedAttemptCount()).coerceAtLeast(1)
                 OutlinedTextField(
                     value = pin,
                     onValueChange = { pin = it },
+                    enabled = !isLockedOut,
                     label = { Text("输入 PIN 码") },
-                    isError = showError,
-                    supportingText = if (showError) {{ Text("密码错误，请重试") }} else null,
+                    isError = showError || isLockedOut,
+                    supportingText = when {
+                        isLockedOut -> {{ Text("连续输错过多，请在 ${remainingSec.coerceAtLeast(1L)} 秒后重试") }}
+                        showError -> {{ Text("密码错误，还可尝试 $remainingAttempts 次") }}
+                        else -> null
+                    },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     Button(
-                        enabled = pin.length >= 4,
-                        onClick = { onUnlockWithPin(pin) },
+                        enabled = !isLockedOut && pin.length >= 4,
+                        onClick = {
+                            val res = onUnlockWithPin(pin)
+                            if (res == UnlockResult.LOCKED_OUT) {
+                                remainingSec = vaultManager.remainingLockoutSeconds()
+                            }
+                        },
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.weight(1f).height(48.dp)
                     ) {
-                        Text("解锁")
+                        Text(if (isLockedOut) "已锁定 (${remainingSec}s)" else "解锁")
                     }
                     OutlinedButton(
+                        enabled = !isLockedOut,
                         onClick = onBiometric,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.height(48.dp)

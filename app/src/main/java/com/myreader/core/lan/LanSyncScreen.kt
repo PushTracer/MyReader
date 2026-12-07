@@ -4,6 +4,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -75,6 +78,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.myreader.core.effects.SkinBackgroundScaffold
 import com.myreader.core.skin.LocalSkinConfig
 import com.myreader.core.storage.LocalLibraryManager
@@ -85,6 +89,8 @@ import com.myreader.core.tasks.TaskKind
 import com.myreader.feature.bookshelf.coverGradientFor
 import com.myreader.feature.bookshelf.typeIconFor
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -103,6 +109,7 @@ fun LanSyncScreen(
 
     val serverRunning by server.isRunning.collectAsState()
     val vaultSharingEnabled by server.vaultSharingEnabled.collectAsState()
+    val pairingCode by server.pairingCode.collectAsState()
     val serverPort by server.listeningPort.collectAsState()
     val localIps by server.localAddresses.collectAsState()
     val discoveredPeers by client.discoveredPeers.collectAsState()
@@ -119,6 +126,7 @@ fun LanSyncScreen(
     }
 
     var manualAddress by remember { mutableStateOf("") }
+    var peerPairingCode by remember { mutableStateOf("") }
     var connectedBaseUrl by remember { mutableStateOf<String?>(null) }
     var connectedDeviceInfo by remember { mutableStateOf<LanDeviceInfo?>(null) }
     var connectedDeviceName by remember { mutableStateOf("") }
@@ -130,32 +138,64 @@ fun LanSyncScreen(
 
     var transferLabel by remember { mutableStateOf<String?>(null) }
 
-    fun connectToPeer(rawUrl: String) {
-        val baseUrl = client.normalizeBaseUrl(rawUrl)
+    fun connectToPeer(rawUrl: String, code: String = peerPairingCode) {
+        val qrPayload = rawUrl.trim().takeIf { it.startsWith("{") }
+        val baseUrl = if (qrPayload == null) client.normalizeBaseUrl(rawUrl) else ""
         connecting = true
-        statusText = "正在连接 $baseUrl …"
+        statusText = "正在连接并验证配对…"
         scope.launch {
-            val infoRes = client.fetchDeviceInfo(baseUrl)
-            val catRes = client.fetchCatalog(baseUrl)
+            val connectRes = if (qrPayload != null) client.connectWithPairingCode(qrPayload, serverPort)
+                else client.connectAndSaveRepository(baseUrl, serverPort, code)
+            if (connectRes.isFailure) {
+                val err = connectRes.exceptionOrNull()?.message ?: "连接失败"
+                statusText = "连接失败：$err"
+                Toast.makeText(context, statusText, Toast.LENGTH_SHORT).show()
+                connecting = false
+                return@launch
+            }
+            val saved = connectRes.getOrThrow()
+            val infoRes = client.fetchDeviceInfo(saved.baseUrl)
+            val catRes = client.fetchCatalog(saved.baseUrl)
             if (infoRes.isSuccess && catRes.isSuccess) {
                 val info = infoRes.getOrThrow()
-                client.saveConnectedRepository(baseUrl, info)
-                connectedBaseUrl = baseUrl
+                connectedBaseUrl = saved.baseUrl
                 connectedDeviceInfo = info
                 connectedDeviceName = info.deviceName
                 remoteCatalog = catRes.getOrThrow()
-                manualAddress = baseUrl.removePrefix("http://")
+                manualAddress = saved.baseUrl.removePrefix("http://")
                 val spaceNote = if (info.isPcHost && info.freeSpaceBytes > 0L) {
                     " · 电脑剩余 ${LocalLibraryManager.formatBytes(info.freeSpaceBytes)}"
                 } else ""
-                statusText = "已连接「${info.deviceName}」$spaceNote，共 ${remoteCatalog.size} 项内容"
+                statusText = "已配对连接「${info.deviceName}」$spaceNote，共 ${remoteCatalog.size} 项内容"
             } else {
                 val err = infoRes.exceptionOrNull()?.message ?: catRes.exceptionOrNull()?.message ?: "连接超时"
-                statusText = "连接失败：$err（请确认两台设备在同一 Wi-Fi 且对端已开启局域网共享或 PC Companion 服务）"
+                statusText = "连接失败：$err"
             }
             connecting = false
         }
     }
+
+    val qrImage = remember {
+        java.io.File(context.cacheDir, "pairing_qr").apply { mkdirs() }.resolve("pairing.jpg")
+    }
+    val qrUri = remember(qrImage) {
+        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", qrImage)
+    }
+    val qrCamera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { captured ->
+        if (captured) scope.launch {
+            val code = withContext(Dispatchers.IO) {
+                try {
+                    runCatching { decodePairingQr(context, qrUri) }
+                } finally {
+                    qrImage.delete()
+                }
+            }
+            code.onSuccess { connectToPeer(it) }.onFailure { statusText = "未识别到配对二维码，请重新拍摄或粘贴配对码" }
+        } else {
+            qrImage.delete()
+        }
+    }
+    var preferFurthest by remember { mutableStateOf(client.preferFurthestProgress) }
 
     val displayedCatalog = remember(remoteCatalog, filterType) {
         if (filterType == null) remoteCatalog
@@ -284,8 +324,49 @@ fun LanSyncScreen(
                                             }
                                         }
                                     }
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.10f),
+                                        border = BorderStroke(0.7.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("本机 6 位配对码（新设备连接需验证）", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                Text(
+                                                    text = pairingCode,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    style = MaterialTheme.typography.titleLarge,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                    cm.setPrimaryClip(ClipData.newPlainText("pairing_code", pairingCode))
+                                                    Toast.makeText(context, "已复制配对码", Toast.LENGTH_SHORT).show()
+                                                },
+                                                modifier = Modifier.size(32.dp)
+                                            ) {
+                                                Icon(Icons.Rounded.ContentCopy, "复制配对码", Modifier.size(16.dp))
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    server.rotatePairingCode()
+                                                    Toast.makeText(context, "已刷新配对码", Toast.LENGTH_SHORT).show()
+                                                },
+                                                modifier = Modifier.size(32.dp)
+                                            ) {
+                                                Icon(Icons.Rounded.Refresh, "刷新配对码", Modifier.size(17.dp))
+                                            }
+                                        }
+                                    }
                                     Text(
-                                        text = "默认仅共享公开书架；如需跨设备实时观看加密内容，可下方手动开启口令鉴权共享。",
+                                        text = "默认仅共享公开书架（需配对令牌鉴权）；如需跨设备实时观看加密内容，可下方手动开启口令鉴权密文共享。",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -369,6 +450,15 @@ fun LanSyncScreen(
                                 )
                             }
 
+                            OutlinedTextField(
+                                value = peerPairingCode,
+                                onValueChange = { if (it.length <= 6) peerPairingCode = it },
+                                label = { Text("对端 6 位配对码（首次配对必填，已配对可留空）") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -376,7 +466,7 @@ fun LanSyncScreen(
                                 OutlinedTextField(
                                     value = manualAddress,
                                     onValueChange = { manualAddress = it },
-                                    label = { Text("对端 IP 或地址（如 192.168.1.8）") },
+                                    label = { Text("对端 IP、地址或完整配对码") },
                                     singleLine = true,
                                     shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier.weight(1f)
@@ -390,6 +480,27 @@ fun LanSyncScreen(
                                     if (connecting) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                                     else Text("连接")
                                 }
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    enabled = !connecting,
+                                    onClick = {
+                                        runCatching { qrCamera.launch(qrUri) }.onFailure {
+                                            statusText = "无法打开相机，请粘贴电脑端配对码"
+                                        }
+                                    }
+                                ) { Text("拍摄配对二维码") }
+                                OutlinedButton(
+                                    onClick = {
+                                        preferFurthest = !preferFurthest
+                                        client.preferFurthestProgress = preferFurthest
+                                    }
+                                ) { Text(if (preferFurthest) "同步较远进度" else "同步最新进度") }
+                            }
+                            val lastConflict = client.lastSyncConflict
+                            if (lastConflict.isNotBlank()) {
+                                Text(lastConflict, style = MaterialTheme.typography.labelSmall)
                             }
 
                             Text(
@@ -630,9 +741,11 @@ fun LanSyncScreen(
                         }
                     } else {
                         items(displayedCatalog, key = { it.id }) { remoteItem ->
+                            val peerAuthHeaders = remember(activeUrl, remoteItem.id) { client.authHeadersFor(activeUrl) }
                             RemoteLanBookCard(
                                 remote = remoteItem,
                                 coverUrl = if (remoteItem.hasCover) client.buildCoverUrl(activeUrl, remoteItem.id) else null,
+                                authHeaders = peerAuthHeaders,
                                 busy = transferLabel != null,
                                 onLivePreview = { onLivePreviewRemoteItem(activeUrl, remoteItem) },
                                 onSaveLocal = {
@@ -750,10 +863,12 @@ fun LanSyncScreen(
 private fun RemoteLanBookCard(
     remote: LanCatalogItem,
     coverUrl: String?,
+    authHeaders: Map<String, String> = emptyMap(),
     busy: Boolean,
     onLivePreview: () -> Unit,
     onSaveLocal: () -> Unit
 ) {
+    val context = LocalContext.current
     val type = runCatching { MediaType.valueOf(remote.mediaType) }.getOrDefault(MediaType.PDF)
     Surface(
         shape = MaterialTheme.shapes.medium,
@@ -772,8 +887,14 @@ private fun RemoteLanBookCard(
                     contentAlignment = Alignment.Center
                 ) {
                     if (coverUrl != null) {
+                        val model = remember(coverUrl, authHeaders) {
+                            ImageRequest.Builder(context)
+                                .data(coverUrl)
+                                .apply { authHeaders.forEach { (k, v) -> addHeader(k, v) } }
+                                .build()
+                        }
                         AsyncImage(
-                            model = coverUrl,
+                            model = model,
                             contentDescription = remote.title,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()

@@ -388,7 +388,7 @@ class LocalLibraryManager(
             title = title,
             filePath = file.absolutePath,
             mediaType = mediaType.name,
-            fileSizeBytes = file.length(),
+            fileSizeBytes = computeSize(file),
             coverPath = coverPath,
             totalUnits = totalUnits,
             folderTag = folderTag,
@@ -400,9 +400,28 @@ class LocalLibraryManager(
         entity
     }
 
+    suspend fun registerComicFolder(
+        directory: File,
+        folderTag: String = "默认书架"
+    ): LibraryItemEntity = registerLocalFile(
+        file = directory,
+        title = directory.name.ifBlank { "漫画文件夹" },
+        mediaType = MediaType.COMIC,
+        folderTag = folderTag
+    )
+
+    private fun computeSize(file: File): Long {
+        if (!file.isDirectory) return file.length()
+        return file.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    }
+
     suspend fun deleteItem(item: LibraryItemEntity) = withContext(Dispatchers.IO) {
-        runCatching { File(item.filePath).delete() }
+        runCatching {
+            val target = File(item.filePath)
+            if (target.isDirectory) target.deleteRecursively() else target.delete()
+        }
         item.coverPath?.let { runCatching { File(it).delete() } }
+        database.bookmarkDao().deleteForItem(item.id)
         database.libraryDao().delete(item)
     }
 
@@ -493,7 +512,7 @@ class LocalLibraryManager(
                         .toLong()
                 }
                 MediaType.COMIC -> ComicArchiveEngine.countPages(file).toLong()
-                MediaType.VIDEO -> {
+                MediaType.VIDEO, MediaType.AUDIO -> {
                     val retriever = MediaMetadataRetriever()
                     try {
                         retriever.setDataSource(file.absolutePath)
@@ -502,7 +521,7 @@ class LocalLibraryManager(
                         retriever.release()
                     }
                 }
-                else -> file.length()
+                else -> computeSize(file)
             }
         }.getOrDefault(0L)
     }
@@ -518,9 +537,14 @@ class LocalLibraryManager(
                 lower.endsWith(".epub") || mime.contains("epub") -> MediaType.EPUB
                 lower.endsWith(".docx") || mime.contains("wordprocessingml") -> MediaType.WORD
                 lower.endsWith(".pptx") || mime.contains("presentationml") -> MediaType.PPT
-                lower.endsWith(".cbz") || lower.endsWith(".zip") || mime.contains("comicbook") -> MediaType.COMIC
+                lower.endsWith(".cbz") || lower.endsWith(".cbr") || lower.endsWith(".cb7") ||
+                    lower.endsWith(".zip") || mime.contains("comicbook") || mime.contains("rar") ||
+                    mime.contains("7z") -> MediaType.COMIC
                 lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm") ||
                     lower.endsWith(".mov") || lower.endsWith(".avi") || mime.startsWith("video/") -> MediaType.VIDEO
+                lower.endsWith(".mp3") || lower.endsWith(".m4b") || lower.endsWith(".m4a") ||
+                    lower.endsWith(".ogg") || lower.endsWith(".wav") || lower.endsWith(".flac") ||
+                    lower.endsWith(".aac") || mime.startsWith("audio/") -> MediaType.AUDIO
                 else -> MediaType.TEXT
             }
         }
@@ -534,6 +558,7 @@ class LocalLibraryManager(
             MediaType.PPT -> "pptx"
             MediaType.COMIC -> "cbz"
             MediaType.VIDEO -> "mp4"
+            MediaType.AUDIO -> "mp3"
         }
 
         fun formatBytes(bytes: Long): String {
@@ -543,24 +568,6 @@ class LocalLibraryManager(
             val mb = kb / 1024.0
             if (mb < 1024) return "${"%.1f".format(mb)} MB"
             return "${"%.2f".format(mb / 1024.0)} GB"
-        }
-
-        /**
-         * Resolves a SAF document-tree URI (from OpenDocumentTree) to a real filesystem directory on primary or SD storage.
-         */
-        fun resolveTreeUriToFile(uri: Uri): File? {
-            val docId = runCatching { android.provider.DocumentsContract.getTreeDocumentId(uri) }.getOrNull() ?: return null
-            val parts = docId.split(":", limit = 2)
-            if (parts.isEmpty()) return null
-            val volume = parts[0]
-            val relPath = parts.getOrNull(1)?.trim('/') ?: ""
-            return if (volume.equals("primary", ignoreCase = true)) {
-                val root = android.os.Environment.getExternalStorageDirectory()
-                if (relPath.isEmpty()) root else File(root, relPath)
-            } else {
-                val root = File("/storage/$volume")
-                if (relPath.isEmpty()) root else File(root, relPath)
-            }
         }
 
         /**

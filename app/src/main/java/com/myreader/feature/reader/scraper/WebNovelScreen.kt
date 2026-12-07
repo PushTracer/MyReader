@@ -138,7 +138,7 @@ fun WebNovelScreen(
     val scope = rememberCoroutineScope()
     val skin = LocalSkinConfig.current
     val scraper = remember { NovelScraperEngine() }
-    val readingStore = remember(context) { OnlineReadingStore(context) }
+    val readingStore = remember(context) { OnlineReadingStore.shared(context) }
     val discoveryPrefs = remember(context) {
         context.applicationContext.getSharedPreferences("myreader_discovery_prefs", Context.MODE_PRIVATE)
     }

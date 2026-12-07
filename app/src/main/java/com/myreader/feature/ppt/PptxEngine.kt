@@ -2,6 +2,8 @@ package com.myreader.feature.ppt
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import com.myreader.core.storage.ReaderArchive
+import com.myreader.core.storage.ReaderDocument
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.w3c.dom.Element
@@ -9,7 +11,6 @@ import org.w3c.dom.Node
 import java.io.ByteArrayInputStream
 import java.io.Closeable
 import java.io.File
-import java.util.zip.ZipFile
 import javax.xml.parsers.DocumentBuilderFactory
 
 data class SlideRect(
@@ -67,9 +68,9 @@ data class PptxPresentation(
  * Parses slide order, dimensions, positioned text shapes, embedded images, tables,
  * background fills, and speaker notes without bloated third-party office jars.
  */
-class PptxEngine(private val file: File) : Closeable {
+class PptxEngine(private val file: File, private val document: ReaderDocument? = null) : Closeable {
 
-    private var zipFile: ZipFile? = null
+    private var zipFile: ReaderArchive? = null
     private val imageCache = LinkedHashMap<String, Bitmap>(16, 0.75f, true)
     private var cachedBytes: Long = 0L
     private val maxCacheBytes: Long = 24L * 1024L * 1024L
@@ -92,7 +93,7 @@ class PptxEngine(private val file: File) : Closeable {
 
     suspend fun parsePresentation(): Result<PptxPresentation> = withContext(Dispatchers.IO) {
         runCatching {
-            val zip = ZipFile(file).also { zipFile = it }
+            val zip = ReaderArchive.open(file, document).also { zipFile = it }
             val factory = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
 
             // 1. Determine slide canvas EMU dimensions & ordered slide paths
@@ -163,7 +164,7 @@ class PptxEngine(private val file: File) : Closeable {
 
     private fun parseSingleSlide(
         factory: DocumentBuilderFactory,
-        zip: ZipFile,
+        zip: ReaderArchive,
         index: Int,
         slidePath: String,
         slideW: Long,
@@ -325,7 +326,7 @@ class PptxEngine(private val file: File) : Closeable {
         )
     }
 
-    private fun extractNotesText(factory: DocumentBuilderFactory, zip: ZipFile, notesPath: String): String {
+    private fun extractNotesText(factory: DocumentBuilderFactory, zip: ReaderArchive, notesPath: String): String {
         val entry = zip.getEntry(notesPath) ?: return ""
         return runCatching {
             val doc = parseXml(factory, zip.getInputStream(entry).use { it.readBytes() })
@@ -339,7 +340,7 @@ class PptxEngine(private val file: File) : Closeable {
 
     private fun parseRelationships(
         factory: DocumentBuilderFactory,
-        zip: ZipFile,
+        zip: ReaderArchive,
         relsPath: String
     ): Map<String, String> {
         val entry = zip.getEntry(relsPath) ?: return emptyMap()

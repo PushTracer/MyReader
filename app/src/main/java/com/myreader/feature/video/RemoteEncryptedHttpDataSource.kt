@@ -18,7 +18,8 @@ import javax.crypto.SecretKey
 class RemoteEncryptedHttpDataSource(
     private val remoteUrl: String,
     private val secretKey: SecretKey,
-    private val headers: Map<String, String> = emptyMap()
+    private val headers: Map<String, String> = emptyMap(),
+    private val dynamicHeadersProvider: (() -> Map<String, String>)? = null
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     private var reader: RemoteEncryptedChunkReader? = null
@@ -29,7 +30,12 @@ class RemoteEncryptedHttpDataSource(
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
         currentUri = dataSpec.uri
-        val r = RemoteEncryptedChunkReader(remoteUrl, secretKey, headers)
+        val r = RemoteEncryptedChunkReader(
+            url = remoteUrl,
+            secretKey = secretKey,
+            headers = headers,
+            dynamicHeadersProvider = dynamicHeadersProvider
+        )
         val totalPlain = r.open()
         reader = r
 
@@ -72,8 +78,14 @@ class RemoteEncryptedHttpDataSource(
     class Factory(
         private val remoteUrl: String,
         private val secretKey: SecretKey,
-        private val headers: Map<String, String> = emptyMap()
+        private val headers: Map<String, String> = emptyMap(),
+        private val dynamicHeadersProvider: (() -> Map<String, String>)? = null
     ) : DataSource.Factory {
-        override fun createDataSource(): DataSource = RemoteEncryptedHttpDataSource(remoteUrl, secretKey, headers)
+        override fun createDataSource(): DataSource = RemoteEncryptedHttpDataSource(
+            remoteUrl = remoteUrl,
+            secretKey = secretKey,
+            headers = headers,
+            dynamicHeadersProvider = dynamicHeadersProvider
+        )
     }
 }

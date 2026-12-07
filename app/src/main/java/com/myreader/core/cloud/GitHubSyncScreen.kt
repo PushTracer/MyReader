@@ -1,8 +1,6 @@
 package com.myreader.core.cloud
 
-import android.app.Activity
 import android.graphics.Bitmap
-import android.view.WindowManager
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -47,6 +45,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -83,11 +82,11 @@ fun GitHubSyncScreen(
     libraryManager: LocalLibraryManager,
     vaultManager: PrivacyVaultManager,
     initialEncryptedTab: Boolean = false,
+    onEncryptedTabChanged: (Boolean) -> Unit = {},
     onCloudViewEncryptedItem: (item: CloudEncryptedVaultItem, cloudPassphrase: String) -> Unit,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
-    val activity = context as? Activity
     val scope = rememberCoroutineScope()
     val skin = LocalSkinConfig.current
 
@@ -96,19 +95,32 @@ fun GitHubSyncScreen(
     var statusText by remember { mutableStateOf("支持公开书架同步，以及零知识 AES-256-GCM 加密云端直看") }
     var busy by remember { mutableStateOf(false) }
     var remoteFiles by remember { mutableStateOf<List<RemoteCloudFile>>(emptyList()) }
+    val secureStorageError by syncManager.secureStorageError.collectAsState()
 
     // Encrypted Cloud Vault state
     var cloudPassphrase by remember { mutableStateOf(syncManager.loadCloudVaultPassphrase()) }
     var encryptedItems by remember { mutableStateOf<List<CloudEncryptedVaultItem>>(emptyList()) }
     var vaultLoaded by remember { mutableStateOf(false) }
 
-    // Enable screenshot protection when browsing the Encrypted Cloud Vault tab
-    DisposableEffect(activeSection) {
-        if (activeSection == 1) {
-            activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        }
+    fun saveConfig(): Boolean {
+        val previous = syncManager.loadConfig()
+        return syncManager.saveConfig(config).onSuccess {
+            config = syncManager.loadConfig()
+            if (config != previous) {
+                remoteFiles = emptyList()
+                encryptedItems = emptyList()
+                vaultLoaded = false
+            }
+        }.onFailure { statusText = it.message ?: "无法保存 GitHub 配置" }.isSuccess
+    }
+
+    LaunchedEffect(activeSection) {
+        onEncryptedTabChanged(activeSection == 1)
+    }
+
+    DisposableEffect(Unit) {
         onDispose {
-            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            onEncryptedTabChanged(false)
             syncManager.clearCloudThumbCache()
         }
     }
@@ -153,6 +165,46 @@ fun GitHubSyncScreen(
                     leadingIcon = { Icon(Icons.Rounded.Shield, null, Modifier.size(16.dp)) },
                     label = { Text("加密云端查看") }
                 )
+            }
+
+            if (secureStorageError != null) {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
+                    border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 6.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = secureStorageError.orEmpty(),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                syncManager.resetSecureStorage()
+                                    .onSuccess {
+                                        config = syncManager.loadConfig()
+                                        cloudPassphrase = syncManager.loadCloudVaultPassphrase()
+                                        remoteFiles = emptyList()
+                                        encryptedItems = emptyList()
+                                        vaultLoaded = false
+                                        Toast.makeText(context, "已重建加密凭证存储", Toast.LENGTH_SHORT).show()
+                                    }
+                                    .onFailure { err ->
+                                        Toast.makeText(context, "重置失败：${err.message}", Toast.LENGTH_LONG).show()
+                                    }
+                            }
+                        ) {
+                            Text("重置加密凭证存储")
+                        }
+                    }
+                }
             }
 
             if (activeSection == 0) {
@@ -205,11 +257,22 @@ fun GitHubSyncScreen(
                                     modifier = Modifier.fillMaxWidth()
                                 )
 
+                                OutlinedTextField(
+                                    value = config.proxyEndpoint,
+                                    onValueChange = { config = config.copy(proxyEndpoint = it) },
+                                    label = { Text("HTTP CONNECT 代理（可选）") },
+                                    placeholder = { Text("127.0.0.1:7890") },
+                                    supportingText = { Text("留空使用系统网络设置") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Button(
+                                        enabled = !busy,
                                         onClick = {
-                                            syncManager.saveConfig(config)
-                                            Toast.makeText(context, "已安全保存 GitHub 配置", Toast.LENGTH_SHORT).show()
+                                            if (saveConfig()) {
+                                                Toast.makeText(context, "已安全保存 GitHub 配置", Toast.LENGTH_SHORT).show()
+                                            }
                                         },
                                         shape = RoundedCornerShape(12.dp)
                                     ) {
@@ -217,8 +280,8 @@ fun GitHubSyncScreen(
                                     }
                                     OutlinedButton(
                                         enabled = !busy,
-                                        onClick = {
-                                            syncManager.saveConfig(config)
+                                        onClick = sync@ {
+                                            if (!saveConfig()) return@sync
                                             busy = true
                                             scope.launch {
                                                 syncManager.syncReadingProgress()
@@ -231,7 +294,7 @@ fun GitHubSyncScreen(
                                     ) {
                                         Icon(Icons.Rounded.CloudSync, contentDescription = null)
                                         Spacer(modifier = Modifier.width(6.dp))
-                                        Text("同步阅读进度")
+                                        Text("同步进度和书签")
                                     }
                                 }
 
@@ -253,8 +316,8 @@ fun GitHubSyncScreen(
                             Text("云端 books/ 公开文件", style = MaterialTheme.typography.titleMedium)
                             OutlinedButton(
                                 enabled = !busy,
-                                onClick = {
-                                    syncManager.saveConfig(config)
+                                onClick = refresh@ {
+                                    if (!saveConfig()) return@refresh
                                     busy = true
                                     scope.launch {
                                         syncManager.listRemoteBooks()
@@ -299,14 +362,17 @@ fun GitHubSyncScreen(
                                     onClick = {
                                         busy = true
                                         scope.launch {
-                                            val ext = remote.name.substringAfterLast('.', "pdf")
+                                            val type = remote.mediaType?.let { MediaType.fromWireName(it) }
+                                                ?: LocalLibraryManager.detectMediaType(remote.name, "")
+                                            val ext = remote.name.substringAfterLast('.', "")
+                                                .takeIf { it.matches(Regex("[A-Za-z0-9]{1,12}")) }
+                                                ?: LocalLibraryManager.defaultExtension(type)
                                             val dest = File(libraryManager.libraryDir, "${UUID.randomUUID()}.$ext")
                                             syncManager.downloadRemoteFile(remote, dest)
                                                 .onSuccess { file ->
-                                                    val type = LocalLibraryManager.detectMediaType(remote.name, "")
                                                     libraryManager.registerLocalFile(
                                                         file = file,
-                                                        title = remote.name.substringBeforeLast('.'),
+                                                        title = remote.title ?: remote.name.substringBeforeLast('.'),
                                                         mediaType = type,
                                                         folderTag = "GitHub 云端"
                                                     )
@@ -349,7 +415,7 @@ fun GitHubSyncScreen(
                                     Text("零知识云端隐私空间", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                                 }
                                 Text(
-                                    text = "文件与缩略图均经 PBKDF2 + 64KB 分块 AES-256-GCM 加密存放于 GitHub `vault/` 目录；输入正确口令后可云端流式直看（视频零明文落盘），或同步到本地隐私空间。",
+                                    text = "文件和封面以分块 AES-256-GCM 加密后上传，大文件使用 GitHub Release 资产。可凭口令查看内容或存入本地私密空间。",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -363,8 +429,8 @@ fun GitHubSyncScreen(
                                 )
                                 Button(
                                     enabled = !busy && cloudPassphrase.length >= 4,
-                                    onClick = {
-                                        syncManager.saveConfig(config)
+                                    onClick = load@ {
+                                        if (!saveConfig()) return@load
                                         busy = true
                                         scope.launch {
                                             syncManager.listCloudEncryptedVault(cloudPassphrase)
@@ -410,7 +476,22 @@ fun GitHubSyncScreen(
                             syncManager = syncManager,
                             cloudPassphrase = cloudPassphrase,
                             busy = busy,
-                            onCloudView = { onCloudViewEncryptedItem(item, cloudPassphrase) },
+                            onCloudView = {
+                                if (item.assetId != null && MediaType.fromWireName(item.mediaType) == MediaType.VIDEO) {
+                                    busy = true
+                                    val passphrase = cloudPassphrase
+                                    scope.launch {
+                                        val result = syncManager.checkCloudVideoRange(item)
+                                        busy = false
+                                        result.onSuccess { onCloudViewEncryptedItem(item, passphrase) }
+                                            .onFailure { error ->
+                                                Toast.makeText(context, error.message ?: "无法播放云端视频", Toast.LENGTH_LONG).show()
+                                            }
+                                    }
+                                } else {
+                                    onCloudViewEncryptedItem(item, cloudPassphrase)
+                                }
+                            },
                             onDownloadToLocalVault = {
                                 busy = true
                                 scope.launch {
@@ -441,10 +522,10 @@ private fun CloudEncryptedItemCard(
     onCloudView: () -> Unit,
     onDownloadToLocalVault: () -> Unit
 ) {
-    val type = runCatching { MediaType.valueOf(item.mediaType) }.getOrDefault(MediaType.PDF)
-    var thumbBmp by remember(item.id, cloudPassphrase) { mutableStateOf<Bitmap?>(null) }
+    val type = MediaType.fromWireName(item.mediaType)
+    var thumbBmp by remember(item, cloudPassphrase) { mutableStateOf<Bitmap?>(null) }
 
-    LaunchedEffect(item.id, cloudPassphrase) {
+    LaunchedEffect(item, cloudPassphrase) {
         if (item.hasThumb) {
             thumbBmp = syncManager.loadCloudDecryptedThumbnail(item, cloudPassphrase)
         }

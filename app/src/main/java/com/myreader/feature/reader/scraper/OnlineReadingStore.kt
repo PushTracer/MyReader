@@ -189,7 +189,28 @@ class OnlineReadingStore(private val storageFile: File) {
         }
     }
 
+    internal fun mergeFromLan(incoming: List<OnlineReadingRecord>) {
+        synchronized(lock) {
+            val local = _records.value.associateBy { it.bookUrl }.toMutableMap()
+            var changed = false
+            for (record in incoming) {
+                val previous = local[record.bookUrl]
+                if (previous == null || record.updatedAt > previous.updatedAt) {
+                    local[record.bookUrl] = record
+                    changed = true
+                }
+            }
+            if (changed) persistLocked(local.values.toList())
+        }
+    }
+
     companion object {
+        @Volatile private var instance: OnlineReadingStore? = null
+
+        internal fun shared(context: Context): OnlineReadingStore = instance ?: synchronized(this) {
+            instance ?: OnlineReadingStore(context.applicationContext).also { instance = it }
+        }
+
         fun buildKey(sourceId: String, bookUrl: String): String = "${sourceId.trim()}|${bookUrl.trim()}"
     }
 }

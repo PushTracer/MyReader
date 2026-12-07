@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import android.graphics.pdf.PdfRenderer
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Base64
 import androidx.security.crypto.EncryptedSharedPreferences
@@ -15,10 +16,15 @@ import com.myreader.core.storage.LibraryItemEntity
 import com.myreader.core.storage.LocalLibraryManager
 import com.myreader.core.storage.MediaType
 import com.myreader.core.storage.MyReaderDatabase
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -28,12 +34,62 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
 import javax.crypto.SecretKey
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
 enum class UnlockResult {
     UNLOCKED_REAL,
     UNLOCKED_DECOY,
-    INVALID_PIN
+    INVALID_PIN,
+    LOCKED_OUT
+}
+
+object VaultPinPolicy {
+    const val PBKDF2_ITERATIONS = 120_000
+    const val PBKDF2_PREFIX = "pbkdf2_v2:"
+
+    fun hashPinPbkdf2(pin: String, saltB64: String): String {
+        val saltBytes = runCatching { java.util.Base64.getDecoder().decode(saltB64) }
+            .getOrElse { saltB64.toByteArray(Charsets.UTF_8) }
+        val spec = PBEKeySpec(pin.toCharArray(), saltBytes, PBKDF2_ITERATIONS, 256)
+        val encoded = try {
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+        }
+        return PBKDF2_PREFIX + java.util.Base64.getEncoder().encodeToString(encoded)
+    }
+
+    fun hashPinLegacySha256(pin: String, saltB64: String): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val digest = md.digest("$saltB64:$pin:myreader_v1".toByteArray(Charsets.UTF_8))
+        return java.util.Base64.getEncoder().encodeToString(digest)
+    }
+
+    fun constantTimeEquals(a: String, b: String): Boolean {
+        return MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
+    }
+
+    /**
+     * Verifies [pin] against [storedHash], returning `(matched, needsUpgradeToPbkdf2)`.
+     */
+    fun verifyHash(pin: String, saltB64: String, storedHash: String): Pair<Boolean, Boolean> {
+        return if (storedHash.startsWith(PBKDF2_PREFIX)) {
+            constantTimeEquals(hashPinPbkdf2(pin, saltB64), storedHash) to false
+        } else {
+            val matched = constantTimeEquals(hashPinLegacySha256(pin, saltB64), storedHash)
+            matched to matched
+        }
+    }
+
+    fun lockoutDurationMs(failedAttempts: Int): Long = when {
+        failedAttempts < 5 -> 0L
+        failedAttempts == 5 -> 30_000L
+        failedAttempts == 6 -> 60_000L
+        failedAttempts == 7 -> 300_000L
+        else -> 900_000L
+    }
 }
 
 /**
@@ -59,64 +115,194 @@ class PrivacyVaultManager(
     private val _unlockState = MutableStateFlow<UnlockResult?>(null)
     val unlockState: StateFlow<UnlockResult?> = _unlockState.asStateFlow()
 
+    private val _secureStorageError = MutableStateFlow<String?>(null)
+    val secureStorageError: StateFlow<String?> = _secureStorageError.asStateFlow()
+
+    private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var autoLockJob: Job? = null
+    @Volatile
+    private var backgroundedAtElapsedMs: Long = -1L
+
     // In-memory only cache for decrypted thumbnails (cleared completely when vault locks)
     private val decryptedThumbCache = LinkedHashMap<String, Bitmap>(32, 0.75f, true)
 
-    private val prefs: SharedPreferences = runCatching {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        EncryptedSharedPreferences.create(
-            context,
-            "myreader_vault_keystore_prefs",
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-        )
-    }.getOrElse {
-        context.getSharedPreferences("myreader_vault_prefs", Context.MODE_PRIVATE)
+    @Volatile
+    private var securePrefs: SharedPreferences? = openEncryptedPrefs()
+
+    private val _autoLockTimeoutSec = MutableStateFlow(loadAutoLockTimeoutSec())
+    val autoLockTimeoutSec: StateFlow<Int> = _autoLockTimeoutSec.asStateFlow()
+
+    private fun openEncryptedPrefs(): SharedPreferences? {
+        return runCatching {
+            val masterKey = MasterKey.Builder(context)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            EncryptedSharedPreferences.create(
+                context,
+                KEYSTORE_PREFS_NAME,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+        }.onSuccess {
+            _secureStorageError.value = null
+        }.onFailure { err ->
+            _secureStorageError.value = "硬件加密密钥库异常（已禁止降级为明文存储）：${err.message ?: err.javaClass.simpleName}"
+        }.getOrNull()
     }
 
-    fun isPinConfigured(): Boolean = runCatching { !prefs.getString("vault_pin_hash", null).isNullOrBlank() }.getOrDefault(false)
+    fun resetSecureStorage(): Result<Unit> = runCatching {
+        context.deleteSharedPreferences(KEYSTORE_PREFS_NAME)
+        val reopened = openEncryptedPrefs()
+            ?: error(_secureStorageError.value ?: "无法重建硬件加密存储")
+        securePrefs = reopened
+        _unlockState.value = null
+    }
+
+    private fun requireSecurePrefs(): SharedPreferences {
+        return securePrefs ?: error(_secureStorageError.value ?: "硬件加密存储不可用，请先重置加密存储或重启设备")
+    }
+
+    private fun loadAutoLockTimeoutSec(): Int {
+        return runCatching {
+            securePrefs?.getInt(KEY_AUTO_LOCK_SEC, DEFAULT_AUTO_LOCK_SEC) ?: DEFAULT_AUTO_LOCK_SEC
+        }.getOrDefault(DEFAULT_AUTO_LOCK_SEC)
+    }
+
+    fun setAutoLockTimeoutSec(seconds: Int) {
+        _autoLockTimeoutSec.value = seconds
+        runCatching {
+            securePrefs?.edit()?.putInt(KEY_AUTO_LOCK_SEC, seconds)?.apply()
+        }
+    }
+
+    fun onAppBackgrounded() {
+        val state = _unlockState.value
+        if (state != UnlockResult.UNLOCKED_REAL && state != UnlockResult.UNLOCKED_DECOY) return
+        val timeoutSec = _autoLockTimeoutSec.value
+        if (timeoutSec < 0) return
+        autoLockJob?.cancel()
+        backgroundedAtElapsedMs = SystemClock.elapsedRealtime()
+        if (timeoutSec == 0) {
+            lockVault()
+            return
+        }
+        autoLockJob = lifecycleScope.launch {
+            delay(timeoutSec * 1000L)
+            lockVault()
+        }
+    }
+
+    fun onAppForegrounded() {
+        autoLockJob?.cancel()
+        autoLockJob = null
+        val bgAt = backgroundedAtElapsedMs
+        backgroundedAtElapsedMs = -1L
+        val timeoutSec = _autoLockTimeoutSec.value
+        if (bgAt > 0L && timeoutSec >= 0) {
+            val elapsed = SystemClock.elapsedRealtime() - bgAt
+            if (elapsed >= timeoutSec * 1000L) {
+                lockVault()
+            }
+        }
+    }
+
+    fun isPinConfigured(): Boolean = runCatching {
+        !securePrefs?.getString("vault_pin_hash", null).isNullOrBlank()
+    }.getOrDefault(false)
 
     fun configurePins(realPin: String, decoyPin: String? = null) {
         require(realPin.length >= 4) { "密码至少需要 4 位数字" }
+        val prefs = requireSecurePrefs()
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val saltB64 = Base64.encodeToString(salt, Base64.NO_WRAP)
         prefs.edit()
             .putString("vault_salt", saltB64)
-            .putString("vault_pin_hash", hashPin(realPin, saltB64))
-            .putString("vault_decoy_hash", decoyPin?.takeIf { it.length >= 4 && it != realPin }?.let { hashPin(it, saltB64) })
+            .putString("vault_pin_hash", VaultPinPolicy.hashPinPbkdf2(realPin, saltB64))
+            .putString("vault_decoy_hash", decoyPin?.takeIf { it.length >= 4 && it != realPin }?.let { VaultPinPolicy.hashPinPbkdf2(it, saltB64) })
+            .putInt(KEY_FAILED_ATTEMPTS, 0)
+            .putLong(KEY_LOCKOUT_UNTIL, 0L)
             .apply()
         getOrCreateMasterKey()
         _unlockState.value = UnlockResult.UNLOCKED_REAL
     }
 
+    fun remainingLockoutSeconds(): Long {
+        val until = runCatching { securePrefs?.getLong(KEY_LOCKOUT_UNTIL, 0L) ?: 0L }.getOrDefault(0L)
+        val rem = until - System.currentTimeMillis()
+        return if (rem > 0L) (rem + 999L) / 1000L else 0L
+    }
+
+    fun failedAttemptCount(): Int {
+        return runCatching { securePrefs?.getInt(KEY_FAILED_ATTEMPTS, 0) ?: 0 }.getOrDefault(0)
+    }
+
     fun verifyPin(pin: String): UnlockResult {
+        val prefs = securePrefs ?: return UnlockResult.INVALID_PIN
+        val now = System.currentTimeMillis()
+        val lockoutUntil = runCatching { prefs.getLong(KEY_LOCKOUT_UNTIL, 0L) }.getOrDefault(0L)
+        if (now < lockoutUntil) {
+            _unlockState.value = UnlockResult.LOCKED_OUT
+            return UnlockResult.LOCKED_OUT
+        }
         val salt = prefs.getString("vault_salt", null) ?: return UnlockResult.INVALID_PIN
         val realHash = prefs.getString("vault_pin_hash", null) ?: return UnlockResult.INVALID_PIN
         val decoyHash = prefs.getString("vault_decoy_hash", null)
-        val inputHash = hashPin(pin, salt)
-        val result = when {
-            inputHash == realHash -> UnlockResult.UNLOCKED_REAL
-            decoyHash != null && inputHash == decoyHash -> UnlockResult.UNLOCKED_DECOY
-            else -> UnlockResult.INVALID_PIN
+
+        val (realMatch, realNeedsUpgrade) = VaultPinPolicy.verifyHash(pin, salt, realHash)
+        val (decoyMatch, decoyNeedsUpgrade) = if (decoyHash != null) {
+            VaultPinPolicy.verifyHash(pin, salt, decoyHash)
+        } else {
+            false to false
         }
+
+        val result = when {
+            realMatch -> UnlockResult.UNLOCKED_REAL
+            decoyMatch -> UnlockResult.UNLOCKED_DECOY
+            else -> {
+                val attempts = runCatching { prefs.getInt(KEY_FAILED_ATTEMPTS, 0) }.getOrDefault(0) + 1
+                val lockoutMs = VaultPinPolicy.lockoutDurationMs(attempts)
+                val editor = prefs.edit().putInt(KEY_FAILED_ATTEMPTS, attempts)
+                if (lockoutMs > 0L) {
+                    editor.putLong(KEY_LOCKOUT_UNTIL, now + lockoutMs)
+                }
+                editor.apply()
+                val res = if (lockoutMs > 0L) UnlockResult.LOCKED_OUT else UnlockResult.INVALID_PIN
+                _unlockState.value = res
+                return res
+            }
+        }
+
+        val editor = prefs.edit()
+            .putInt(KEY_FAILED_ATTEMPTS, 0)
+            .putLong(KEY_LOCKOUT_UNTIL, 0L)
+        if (realMatch && realNeedsUpgrade) {
+            editor.putString("vault_pin_hash", VaultPinPolicy.hashPinPbkdf2(pin, salt))
+        }
+        if (decoyMatch && decoyNeedsUpgrade) {
+            editor.putString("vault_decoy_hash", VaultPinPolicy.hashPinPbkdf2(pin, salt))
+        }
+        editor.apply()
         _unlockState.value = result
         return result
     }
 
     fun unlockViaBiometric() {
+        if (securePrefs == null || remainingLockoutSeconds() > 0L) return
         _unlockState.value = UnlockResult.UNLOCKED_REAL
     }
 
     fun lockVault() {
+        autoLockJob?.cancel()
+        autoLockJob = null
+        backgroundedAtElapsedMs = -1L
         _unlockState.value = null
         clearDecryptedThumbCache()
         wipeEphemeralCache()
     }
 
     fun getOrCreateMasterKey(): SecretKey {
+        val prefs = requireSecurePrefs()
         val existing = prefs.getString("vault_aes_key", null)
         if (existing != null) {
             return SecretKeySpec(Base64.decode(existing, Base64.NO_WRAP), "AES")
@@ -268,6 +454,7 @@ class PrivacyVaultManager(
         runCatching { File(item.filePath).delete() }
         item.coverPath?.let { runCatching { File(it).delete() } }
         synchronized(decryptedThumbCache) { decryptedThumbCache.remove(item.id) }
+        database.bookmarkDao().deleteForItem(item.id)
         database.libraryDao().delete(item)
     }
 
@@ -303,6 +490,17 @@ class PrivacyVaultManager(
                         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
                         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
                     } else null
+                }
+                MediaType.AUDIO -> {
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(context, uri)
+                        totalUnits = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                            ?.toLongOrNull() ?: 0L
+                    } finally {
+                        retriever.release()
+                    }
+                    null
                 }
                 MediaType.PDF -> {
                     context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
@@ -362,9 +560,11 @@ class PrivacyVaultManager(
         return name to size
     }
 
-    private fun hashPin(pin: String, salt: String): String {
-        val md = MessageDigest.getInstance("SHA-256")
-        val digest = md.digest("$salt:$pin:myreader_v1".toByteArray(Charsets.UTF_8))
-        return Base64.encodeToString(digest, Base64.NO_WRAP)
+    companion object {
+        private const val KEYSTORE_PREFS_NAME = "myreader_vault_keystore_prefs"
+        private const val KEY_FAILED_ATTEMPTS = "vault_failed_attempts"
+        private const val KEY_LOCKOUT_UNTIL = "vault_lockout_until_ms"
+        private const val KEY_AUTO_LOCK_SEC = "vault_auto_lock_sec"
+        const val DEFAULT_AUTO_LOCK_SEC = 30
     }
 }

@@ -4,10 +4,13 @@ import android.app.Activity
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 import android.media.AudioManager
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.util.Rational
-import android.view.WindowManager
+import android.util.TypedValue
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -15,8 +18,14 @@ import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -32,26 +41,38 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -61,40 +82,62 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import com.myreader.LocalIsInPiPMode
+import com.myreader.MainActivity
 import com.myreader.core.cloud.RemoteEncryptedStreamSpec
 import com.myreader.core.privacy.PrivacyVaultManager
 import com.myreader.core.storage.LibraryItemEntity
 import com.myreader.core.storage.MyReaderDatabase
+import com.myreader.feature.reader.AudioNotificationState
+import com.myreader.feature.reader.AudioPlaybackBridge
+import com.myreader.feature.reader.AudioPlaybackCallbacks
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
 
@@ -110,6 +153,8 @@ fun VideoPlayerScreen(
     remoteStreamHeaders: Map<String, String> = emptyMap(),
     remoteEncryptedStreamSpec: RemoteEncryptedStreamSpec? = null,
     onRemoteProgressUpdate: ((position: Long, total: Long, progress: Float) -> Unit)? = null,
+    documentUri: Uri? = null,
+    persistLocalProgress: Boolean = true,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -135,7 +180,18 @@ fun VideoPlayerScreen(
     var gestureBanner by remember { mutableStateOf<String?>(null) }
     var longPressBoost by remember { mutableStateOf(false) }
     var subtitleUri by remember { mutableStateOf<Uri?>(null) }
+    var rawSubtitleVtt by remember { mutableStateOf<String?>(null) }
+    var subtitleStyle by remember { mutableStateOf(SubtitleStyleConfig()) }
     var isLandscape by remember { mutableStateOf(false) }
+    var videoZoom by remember { mutableFloatStateOf(1f) }
+    var videoPan by remember { mutableStateOf(Offset.Zero) }
+    var abLoop by remember { mutableStateOf(AbLoopState()) }
+    var backgroundAudioEnabled by remember { mutableStateOf(false) }
+    var showTracksSheet by remember { mutableStateOf(false) }
+    var currentTracks by remember { mutableStateOf(Tracks.EMPTY) }
+    var previewThumbBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var scrubPreviewPosMs by remember { mutableLongStateOf(-1L) }
+    val scope = rememberCoroutineScope()
 
     LaunchedEffect(isMiniWindow) {
         if (isMiniWindow) {
@@ -157,101 +213,189 @@ fun VideoPlayerScreen(
         runCatching { focusRequester.requestFocus() }
     }
 
-    // Protect private / cloud-encrypted videos from screenshots / screen recording
-    val protectScreen = item.isPrivate || remoteEncryptedStreamSpec != null || remoteStreamHeaders.isNotEmpty()
-    DisposableEffect(protectScreen) {
-        if (protectScreen) {
-            activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        }
+    // Top-level MyReaderApp enforces FLAG_SECURE for all private/encrypted readers; only restore orientation here
+    DisposableEffect(Unit) {
         onDispose {
-            if (protectScreen) {
-                activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            }
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
 
-    val exoPlayer = remember(item.id, subtitleUri, remoteStreamUrl, remoteEncryptedStreamSpec) {
+    fun applyMediaSource(player: ExoPlayer, subUri: Uri?) {
+        val subtitleConfig = subUri?.let { sub ->
+            val mime = if (sub.toString().endsWith(".vtt", true)) MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP
+            MediaItem.SubtitleConfiguration.Builder(sub)
+                .setMimeType(mime)
+                .setSelectionFlags(androidx.media3.common.C.SELECTION_FLAG_DEFAULT)
+                .build()
+        }
+        when {
+            remoteEncryptedStreamSpec != null -> {
+                // Zero-plaintext HTTPS Range streaming of AES-256-GCM encrypted cloud/LAN videos!
+                val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse("cloudmrv://${item.id}"))
+                if (subtitleConfig != null) {
+                    mediaItemBuilder.setSubtitleConfigurations(listOf(subtitleConfig))
+                }
+                val factory = RemoteEncryptedHttpDataSource.Factory(
+                    remoteUrl = remoteEncryptedStreamSpec.url,
+                    secretKey = remoteEncryptedStreamSpec.secretKey,
+                    headers = remoteEncryptedStreamSpec.headers,
+                    dynamicHeadersProvider = remoteEncryptedStreamSpec.dynamicHeadersProvider
+                )
+                val source = ProgressiveMediaSource.Factory(factory).createMediaSource(mediaItemBuilder.build())
+                player.setMediaSource(source)
+            }
+            !remoteStreamUrl.isNullOrBlank() -> {
+                // Direct LAN HTTP Range streaming (with auth headers) — ZERO local file written!
+                val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(remoteStreamUrl))
+                if (subtitleConfig != null) {
+                    mediaItemBuilder.setSubtitleConfigurations(listOf(subtitleConfig))
+                }
+                if (remoteStreamHeaders.isNotEmpty()) {
+                    val factory = DefaultHttpDataSource.Factory().setDefaultRequestProperties(remoteStreamHeaders)
+                    val source = ProgressiveMediaSource.Factory(factory).createMediaSource(mediaItemBuilder.build())
+                    player.setMediaSource(source)
+                } else {
+                    player.setMediaItem(mediaItemBuilder.build())
+                }
+            }
+            item.isPrivate -> {
+                // Zero-temp-file AES-256-GCM streaming decryption straight to MediaCodec!
+                val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse("mrv://${item.id}"))
+                if (subtitleConfig != null) {
+                    mediaItemBuilder.setSubtitleConfigurations(listOf(subtitleConfig))
+                }
+                val factory = EncryptedVaultDataSource.Factory(
+                    encryptedFile = File(item.filePath),
+                    secretKey = vaultManager.getOrCreateMasterKey()
+                )
+                val source = ProgressiveMediaSource.Factory(factory).createMediaSource(mediaItemBuilder.build())
+                player.setMediaSource(source)
+            }
+            else -> {
+                val mediaItemBuilder = MediaItem.Builder().setUri(documentUri ?: Uri.fromFile(File(item.filePath)))
+                if (subtitleConfig != null) {
+                    mediaItemBuilder.setSubtitleConfigurations(listOf(subtitleConfig))
+                }
+                player.setMediaItem(mediaItemBuilder.build())
+            }
+        }
+    }
+
+    fun flushProgressAsync(pos: Long, dur: Long) {
+        if (dur <= 1000L) return
+        val prog = (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+        if (persistLocalProgress) CoroutineScope(Dispatchers.IO).launch {
+            runCatching {
+                database.libraryDao().updateProgress(
+                    id = item.id,
+                    position = pos,
+                    total = dur,
+                    progress = prog
+                )
+            }
+        }
+        onRemoteProgressUpdate?.invoke(pos, dur, prog)
+    }
+
+    val exoPlayer = remember(item.id, remoteStreamUrl, remoteEncryptedStreamSpec, documentUri) {
         ExoPlayer.Builder(context).build().apply {
-            val subtitleConfig = subtitleUri?.let { sub ->
-                val mime = if (sub.toString().endsWith(".vtt", true)) MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP
-                MediaItem.SubtitleConfiguration.Builder(sub)
-                    .setMimeType(mime)
-                    .setSelectionFlags(androidx.media3.common.C.SELECTION_FLAG_DEFAULT)
-                    .build()
-            }
-
-            when {
-                remoteEncryptedStreamSpec != null -> {
-                    // Zero-plaintext HTTPS Range streaming of AES-256-GCM encrypted cloud videos!
-                    val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse("cloudmrv://${item.id}"))
-                    if (subtitleConfig != null) {
-                        mediaItemBuilder.setSubtitleConfigurations(listOf(subtitleConfig))
-                    }
-                    val factory = RemoteEncryptedHttpDataSource.Factory(
-                        remoteUrl = remoteEncryptedStreamSpec.url,
-                        secretKey = remoteEncryptedStreamSpec.secretKey,
-                        headers = remoteEncryptedStreamSpec.headers
-                    )
-                    val source = ProgressiveMediaSource.Factory(factory).createMediaSource(mediaItemBuilder.build())
-                    setMediaSource(source)
-                }
-                !remoteStreamUrl.isNullOrBlank() -> {
-                    // Direct LAN HTTP Range streaming (with optional passphrase auth header) — ZERO local file written!
-                    val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(remoteStreamUrl))
-                    if (subtitleConfig != null) {
-                        mediaItemBuilder.setSubtitleConfigurations(listOf(subtitleConfig))
-                    }
-                    if (remoteStreamHeaders.isNotEmpty()) {
-                        val factory = DefaultHttpDataSource.Factory().setDefaultRequestProperties(remoteStreamHeaders)
-                        val source = ProgressiveMediaSource.Factory(factory).createMediaSource(mediaItemBuilder.build())
-                        setMediaSource(source)
-                    } else {
-                        setMediaItem(mediaItemBuilder.build())
-                    }
-                }
-                item.isPrivate -> {
-                    // Zero-temp-file AES-256-GCM streaming decryption straight to MediaCodec!
-                    val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse("mrv://${item.id}"))
-                    if (subtitleConfig != null) {
-                        mediaItemBuilder.setSubtitleConfigurations(listOf(subtitleConfig))
-                    }
-                    val factory = EncryptedVaultDataSource.Factory(
-                        encryptedFile = File(item.filePath),
-                        secretKey = vaultManager.getOrCreateMasterKey()
-                    )
-                    val source = ProgressiveMediaSource.Factory(factory).createMediaSource(mediaItemBuilder.build())
-                    setMediaSource(source)
-                }
-                else -> {
-                    val mediaItemBuilder = MediaItem.Builder().setUri(Uri.fromFile(File(item.filePath)))
-                    if (subtitleConfig != null) {
-                        mediaItemBuilder.setSubtitleConfigurations(listOf(subtitleConfig))
-                    }
-                    setMediaItem(mediaItemBuilder.build())
-                }
-            }
-
+            applyMediaSource(this, subtitleUri)
             prepare()
             setPlaybackSpeed(SpeedOptions[speedIndex])
-            if (item.lastPosition > 2000L) {
+            val minimumResumePosition = if (persistLocalProgress) 2000L else 0L
+            if (item.lastPosition > minimumResumePosition) {
                 seekTo(item.lastPosition)
             }
             playWhenReady = true
         }
     }
 
+    var appliedSubtitleUri by remember(exoPlayer) { mutableStateOf(subtitleUri) }
+    LaunchedEffect(exoPlayer, subtitleUri) {
+        if (subtitleUri == appliedSubtitleUri) return@LaunchedEffect
+        appliedSubtitleUri = subtitleUri
+        val savedPos = exoPlayer.currentPosition.coerceAtLeast(currentPosMs)
+        val wasPlaying = exoPlayer.playWhenReady
+        applyMediaSource(exoPlayer, subtitleUri)
+        exoPlayer.prepare()
+        if (savedPos > 0L) {
+            exoPlayer.seekTo(savedPos)
+        }
+        exoPlayer.setPlaybackSpeed(SpeedOptions[speedIndex])
+        exoPlayer.playWhenReady = wasPlaying
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, exoPlayer, activity) {
+        (activity as? MainActivity)?.autoPipParamsProvider = {
+            if (!exoPlayer.isPlaying) null
+            else {
+                val vs = exoPlayer.videoSize
+                val ratio = if (vs.width > 0 && vs.height > 0) {
+                    val r = vs.width.toFloat() / vs.height.toFloat()
+                    when {
+                        r < 0.45f -> Rational(9, 19)
+                        r > 2.35f -> Rational(21, 9)
+                        else -> Rational(vs.width, vs.height)
+                    }
+                } else Rational(16, 9)
+                PictureInPictureParams.Builder().setAspectRatio(ratio).build()
+            }
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    val dur = exoPlayer.duration.takeIf { it > 1000L } ?: durationMs
+                    flushProgressAsync(pos, dur)
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    val inPip = (activity as? MainActivity)?.isInPictureInPictureMode == true
+                    if (!inPip && !backgroundAudioEnabled && exoPlayer.isPlaying) {
+                        exoPlayer.pause()
+                    } else if (!inPip && backgroundAudioEnabled) {
+                        AudioPlaybackBridge.startOrUpdate(
+                            context,
+                            AudioNotificationState(
+                                title = item.title,
+                                subtitle = "视频后台听音中",
+                                isPlaying = exoPlayer.isPlaying,
+                                positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                                durationMs = durationMs
+                            ),
+                            object : AudioPlaybackCallbacks {
+                                override fun onPlay() { exoPlayer.play() }
+                                override fun onPause() { exoPlayer.pause() }
+                                override fun onSkipPrevious() { exoPlayer.seekTo((exoPlayer.currentPosition - 15_000L).coerceAtLeast(0L)) }
+                                override fun onSkipNext() { exoPlayer.seekTo((exoPlayer.currentPosition + 15_000L).coerceAtMost(durationMs)) }
+                                override fun onStop() { exoPlayer.pause(); AudioPlaybackBridge.stop(context) }
+                            }
+                        )
+                    }
+                }
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            (activity as? MainActivity)?.autoPipParamsProvider = null
+            AudioPlaybackBridge.stop(context)
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
+            override fun onTracksChanged(tracks: Tracks) {
+                currentTracks = tracks
+            }
+
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
                 if (!playing) {
                     val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
                     val dur = exoPlayer.duration.takeIf { it > 1000L } ?: durationMs
-                    if (dur > 1000L) {
-                        val prog = (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                        onRemoteProgressUpdate?.invoke(pos, dur, prog)
-                    }
+                    flushProgressAsync(pos, dur)
                 }
             }
         }
@@ -259,10 +403,7 @@ fun VideoPlayerScreen(
         onDispose {
             val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
             val dur = exoPlayer.duration.takeIf { it > 1000L } ?: durationMs.coerceAtLeast(1L)
-            if (dur > 1000L) {
-                val prog = (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                onRemoteProgressUpdate?.invoke(pos, dur, prog)
-            }
+            flushProgressAsync(pos, dur)
             exoPlayer.removeListener(listener)
             exoPlayer.release()
             currentPosMs = pos
@@ -270,23 +411,35 @@ fun VideoPlayerScreen(
         }
     }
 
-    // Periodic UI scrubber sync + DB progress checkpoint + 5s throttled remote progress push
-    LaunchedEffect(exoPlayer) {
+    // Periodic UI scrubber sync + AB loop check + throttled DB checkpoint
+    LaunchedEffect(exoPlayer, abLoop) {
+        var lastDbSavedAt = 0L
+        var lastDbSavedPos = -1L
         var lastRemotePushAt = 0L
         var lastRemotePos = -1L
         while (true) {
             currentPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val loopTarget = abLoop.shouldLoopBack(currentPosMs)
+            if (loopTarget != null) {
+                exoPlayer.seekTo(loopTarget)
+            }
             val dur = exoPlayer.duration
             if (dur > 0L) durationMs = dur
             if (durationMs > 1000L) {
                 val progress = (currentPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                database.libraryDao().updateProgress(
-                    id = item.id,
-                    position = currentPosMs,
-                    total = durationMs,
-                    progress = progress
-                )
                 val now = System.currentTimeMillis()
+                if (persistLocalProgress && (now - lastDbSavedAt >= 8000L) &&
+                    (lastDbSavedPos < 0L || abs(currentPosMs - lastDbSavedPos) >= 1000L)
+                ) {
+                    lastDbSavedAt = now
+                    lastDbSavedPos = currentPosMs
+                    database.libraryDao().updateProgress(
+                        id = item.id,
+                        position = currentPosMs,
+                        total = durationMs,
+                        progress = progress
+                    )
+                }
                 if (onRemoteProgressUpdate != null &&
                     (now - lastRemotePushAt >= 5000L) &&
                     (lastRemotePos < 0L || abs(currentPosMs - lastRemotePos) >= 1000L)
@@ -296,7 +449,7 @@ fun VideoPlayerScreen(
                     onRemoteProgressUpdate(currentPosMs, durationMs, progress)
                 }
             }
-            delay(500L)
+            delay(250L)
         }
     }
 
@@ -308,12 +461,63 @@ fun VideoPlayerScreen(
         }
     }
 
+    // Throttled keyframe thumbnail extractor during horizontal scrub preview (local unencrypted videos only)
+    LaunchedEffect(scrubPreviewPosMs, item.filePath, documentUri, item.isPrivate, remoteStreamUrl) {
+        if (scrubPreviewPosMs < 0L || item.isPrivate || !remoteStreamUrl.isNullOrBlank()) {
+            previewThumbBitmap = null
+            return@LaunchedEffect
+        }
+        delay(120L)
+        val bmp = withContext(Dispatchers.IO) {
+            val retriever = MediaMetadataRetriever()
+            try {
+                when {
+                    documentUri != null -> retriever.setDataSource(context, documentUri)
+                    item.filePath.isNotBlank() && File(item.filePath).isFile -> retriever.setDataSource(item.filePath)
+                    else -> return@withContext null
+                }
+                retriever.getFrameAtTime(scrubPreviewPosMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            } catch (_: Exception) {
+                null
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }
+        previewThumbBitmap = bmp
+    }
+
+    fun applyDelayAndReloadSubtitle(vtt: String, delayMs: Long) {
+        val shifted = VideoPlayerHelpers.shiftVttTimestamps(vtt, delayMs)
+        val tempVtt = File(context.cacheDir, "ext_sub_${item.id}.vtt")
+        tempVtt.writeText(shifted, Charsets.UTF_8)
+        subtitleUri = Uri.fromFile(tempVtt)
+    }
+
     val pickSubtitleLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            subtitleUri = uri
-            Toast.makeText(context, "已加载外挂字幕", Toast.LENGTH_SHORT).show()
+            scope.launch {
+                val convertedVtt = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                        val name = uri.lastPathSegment.orEmpty().lowercase()
+                        when {
+                            name.endsWith(".ass") || name.endsWith(".ssa") || raw.contains("[Script Info]") ->
+                                VideoPlayerHelpers.assToVtt(raw)
+                            raw.trimStart().startsWith("WEBVTT") -> raw
+                            else -> VideoPlayerHelpers.srtToVtt(raw)
+                        }
+                    }.getOrNull()
+                }
+                if (convertedVtt != null) {
+                    rawSubtitleVtt = convertedVtt
+                    applyDelayAndReloadSubtitle(convertedVtt, subtitleStyle.delayMs)
+                    Toast.makeText(context, "已加载外挂字幕（支持 SRT/VTT/ASS）", Toast.LENGTH_SHORT).show()
+                } else {
+                    subtitleUri = uri
+                }
+            }
         }
     }
 
@@ -357,17 +561,61 @@ fun VideoPlayerScreen(
             update = { pv ->
                 pv.player = exoPlayer
                 pv.resizeMode = resizeMode
+                pv.subtitleView?.apply {
+                    setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, subtitleStyle.fontSizeSp)
+                    val fg = when (subtitleStyle.colorIndex) {
+                        1 -> AndroidColor.YELLOW
+                        2 -> AndroidColor.CYAN
+                        else -> AndroidColor.WHITE
+                    }
+                    setStyle(
+                        CaptionStyleCompat(
+                            fg,
+                            AndroidColor.argb(110, 0, 0, 0),
+                            AndroidColor.TRANSPARENT,
+                            CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                            AndroidColor.BLACK,
+                            null
+                        )
+                    )
+                }
             },
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = videoZoom
+                    scaleY = videoZoom
+                    translationX = videoPan.x
+                    translationY = videoPan.y
+                }
         )
 
-        // Gesture Interceptor Layer: tap, double-tap, long-press 2x speed, drag brightness/volume/seek
+        // Gesture Interceptor Layer: two-finger pinch zoom, tap, double-tap, long-press 2x speed, drag brightness/volume/seek
         var dragMode by remember { mutableIntStateOf(0) } // 1=brightness, 2=volume, 3=seek
         var dragAccumX by remember { mutableFloatStateOf(0f) }
+        var dragAccumY by remember { mutableFloatStateOf(0f) }
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val active = event.changes.count { it.pressed }
+                            if (active >= 2) {
+                                val z = event.calculateZoom()
+                                val p = event.calculatePan()
+                                val nextZoom = (videoZoom * z).coerceIn(1f, 3.5f)
+                                videoZoom = nextZoom
+                                videoPan = if (nextZoom > 1.02f) videoPan + p else Offset.Zero
+                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                            } else if (active == 0) {
+                                break
+                            }
+                        }
+                    }
+                }
                 .pointerInput(exoPlayer, speedIndex) {
                     detectTapGestures(
                         onTap = { showControls = !showControls },
@@ -392,6 +640,7 @@ fun VideoPlayerScreen(
                         onDragStart = { start ->
                             dragMode = 0
                             dragAccumX = 0f
+                            dragAccumY = 0f
                             val isLeft = start.x < size.width / 2f
                             dragMode = if (isLeft) -1 else -2 // pending vertical vs horizontal
                         },
@@ -401,7 +650,11 @@ fun VideoPlayerScreen(
                                 val target = (exoPlayer.currentPosition + deltaMs).coerceIn(0L, durationMs)
                                 exoPlayer.seekTo(target)
                             }
+                            scrubPreviewPosMs = -1L
+                            previewThumbBitmap = null
                             dragMode = 0
+                            dragAccumX = 0f
+                            dragAccumY = 0f
                         },
                         onDrag = { change, dragAmount ->
                             change.consume()
@@ -423,21 +676,27 @@ fun VideoPlayerScreen(
                                         gestureBanner = "亮度 ${(next * 100).toInt()}%"
                                     }
                                 }
-                                2 -> { // Volume (right vertical)
-                                    val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-                                    val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                                    if (abs(dragAmount.y) > 16f) {
-                                        val step = if (dragAmount.y < 0) 1 else -1
-                                        val nextVol = (curVol + step).coerceIn(0, maxVol)
+                                2 -> { // Volume (right vertical, accumulated across 120Hz frames)
+                                    dragAccumY += dragAmount.y
+                                    val stepThreshold = 42f
+                                    if (abs(dragAccumY) >= stepThreshold) {
+                                        val steps = (dragAccumY / stepThreshold).toInt()
+                                        dragAccumY -= steps * stepThreshold
+                                        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                        val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                                        val nextVol = (curVol - steps).coerceIn(0, maxVol)
                                         audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, nextVol, 0)
                                         gestureBanner = "音量 ${(nextVol * 100 / maxVol)}%"
                                     }
                                 }
-                                3 -> { // Horizontal seek preview
+                                3 -> { // Horizontal seek preview + keyframe thumbnail
                                     dragAccumX += dragAmount.x
-                                    val deltaSec = (dragAccumX * 0.14f).toInt()
+                                    val deltaMs = (dragAccumX * 140f).toLong()
+                                    val targetMs = (exoPlayer.currentPosition + deltaMs).coerceIn(0L, durationMs)
+                                    scrubPreviewPosMs = targetMs
+                                    val deltaSec = (deltaMs / 1000L).toInt()
                                     val sign = if (deltaSec >= 0) "+" else ""
-                                    gestureBanner = "快进/退 ${sign}${deltaSec}s"
+                                    gestureBanner = "快进/退 ${sign}${deltaSec}s (${formatTime(targetMs)})"
                                 }
                             }
                         }
@@ -466,20 +725,35 @@ fun VideoPlayerScreen(
             }
         }
 
-        // Translucent Gesture HUD Pill
+        // Translucent Gesture HUD Pill + Seek Keyframe Thumbnail
         if (gestureBanner != null && !isMiniWindow) {
             Surface(
-                color = Color.Black.copy(alpha = 0.72f),
+                color = Color.Black.copy(alpha = 0.78f),
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.align(Alignment.Center)
             ) {
-                Text(
-                    text = gestureBanner.orEmpty(),
-                    color = Color.White,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
-                )
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    previewThumbBitmap?.let { thumb ->
+                        Image(
+                            bitmap = thumb.asImageBitmap(),
+                            contentDescription = "关键帧预览",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(width = 160.dp, height = 90.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                        )
+                        Spacer(Modifier.height(6.dp))
+                    }
+                    Text(
+                        text = gestureBanner.orEmpty(),
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
         }
 
@@ -528,6 +802,38 @@ fun VideoPlayerScreen(
                             },
                             color = Color.White.copy(alpha = 0.72f),
                             style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                    IconButton(onClick = { showTracksSheet = true }) {
+                        Icon(Icons.Rounded.Audiotrack, "音轨与字幕", tint = Color.White)
+                    }
+                    IconButton(onClick = {
+                        abLoop = when {
+                            abLoop.pointA == null -> AbLoopState(pointA = currentPosMs)
+                            abLoop.pointB == null -> {
+                                val a = abLoop.pointA ?: 0L
+                                if (currentPosMs > a + 500L) AbLoopState(a, currentPosMs) else AbLoopState()
+                            }
+                            else -> AbLoopState()
+                        }
+                        val msg = when {
+                            abLoop.pointA != null && abLoop.pointB == null -> "AB循环：已设起点 A (${formatTime(abLoop.pointA!!)})"
+                            abLoop.isActive -> "AB循环：开启 (${formatTime(abLoop.pointA!!)} ~ ${formatTime(abLoop.pointB!!)})"
+                            else -> "已关闭 AB 循环"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }) {
+                        Icon(
+                            Icons.Rounded.Repeat,
+                            "AB 循环复读",
+                            tint = if (abLoop.pointA != null) Color(0xFF4BE3D4) else Color.White
+                        )
+                    }
+                    IconButton(onClick = { backgroundAudioEnabled = !backgroundAudioEnabled }) {
+                        Icon(
+                            Icons.Rounded.Headphones,
+                            "后台听音",
+                            tint = if (backgroundAudioEnabled) Color(0xFF4BE3D4) else Color.White
                         )
                     }
                     IconButton(onClick = { pickSubtitleLauncher.launch(arrayOf("*/*")) }) {
@@ -670,6 +976,129 @@ fun VideoPlayerScreen(
                     }
                 }
             }
+        }
+
+        if (showTracksSheet) {
+            var trackTab by remember { mutableIntStateOf(0) }
+            val audioTracks = remember(currentTracks) { VideoPlayerHelpers.extractTracks(currentTracks, C.TRACK_TYPE_AUDIO) }
+            val subTracks = remember(currentTracks) { VideoPlayerHelpers.extractTracks(currentTracks, C.TRACK_TYPE_TEXT) }
+            AlertDialog(
+                onDismissRequest = { showTracksSheet = false },
+                title = { Text("音轨与字幕设置") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        TabRow(selectedTabIndex = trackTab) {
+                            Tab(selected = trackTab == 0, onClick = { trackTab = 0 }, text = { Text("音轨(${audioTracks.size})") })
+                            Tab(selected = trackTab == 1, onClick = { trackTab = 1 }, text = { Text("内嵌字幕(${subTracks.size})") })
+                            Tab(selected = trackTab == 2, onClick = { trackTab = 2 }, text = { Text("字幕样式") })
+                        }
+                        when (trackTab) {
+                            0 -> LazyColumn(modifier = Modifier.height(200.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (audioTracks.isEmpty()) item { Text("当前视频未检测到多音轨") }
+                                items(audioTracks) { tr ->
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (tr.isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f) else Color.Transparent,
+                                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                val group = currentTracks.groups.getOrNull(tr.groupIndex)?.mediaTrackGroup ?: return@clickable
+                                                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                                    .buildUpon()
+                                                    .setOverrideForType(TrackSelectionOverride(group, tr.trackIndex))
+                                                    .build()
+                                                showTracksSheet = false
+                                            }
+                                    ) {
+                                        Text(tr.label, modifier = Modifier.padding(10.dp))
+                                    }
+                                }
+                            }
+                            1 -> LazyColumn(modifier = Modifier.height(200.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                item {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.fillMaxWidth().clickable {
+                                            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                                .buildUpon()
+                                                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                                                .build()
+                                            showTracksSheet = false
+                                        }
+                                    ) { Text("关闭字幕", modifier = Modifier.padding(10.dp)) }
+                                }
+                                items(subTracks) { tr ->
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (tr.isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f) else Color.Transparent,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                val group = currentTracks.groups.getOrNull(tr.groupIndex)?.mediaTrackGroup ?: return@clickable
+                                                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                                    .buildUpon()
+                                                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                                                    .setOverrideForType(TrackSelectionOverride(group, tr.trackIndex))
+                                                    .build()
+                                                showTracksSheet = false
+                                            }
+                                    ) {
+                                        Text(tr.label, modifier = Modifier.padding(10.dp))
+                                    }
+                                }
+                            }
+                            else -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("字号：${subtitleStyle.fontSizeSp.toInt()}sp")
+                                Slider(
+                                    value = subtitleStyle.fontSizeSp,
+                                    onValueChange = { subtitleStyle = subtitleStyle.copy(fontSizeSp = it) },
+                                    valueRange = 12f..32f
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    listOf("白色", "亮黄", "青色").forEachIndexed { idx, lbl ->
+                                        FilterChip(
+                                            selected = subtitleStyle.colorIndex == idx,
+                                            onClick = { subtitleStyle = subtitleStyle.copy(colorIndex = idx) },
+                                            label = { Text(lbl) }
+                                        )
+                                    }
+                                }
+                                if (rawSubtitleVtt != null) {
+                                    Text("外挂字幕延迟：${subtitleStyle.delayMs} ms")
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        TextButton(onClick = {
+                                            val next = subtitleStyle.delayMs - 500L
+                                            subtitleStyle = subtitleStyle.copy(delayMs = next)
+                                            applyDelayAndReloadSubtitle(rawSubtitleVtt!!, next)
+                                        }) { Text("-0.5s") }
+                                        TextButton(onClick = {
+                                            subtitleStyle = subtitleStyle.copy(delayMs = 0L)
+                                            applyDelayAndReloadSubtitle(rawSubtitleVtt!!, 0L)
+                                        }) { Text("归零") }
+                                        TextButton(onClick = {
+                                            val next = subtitleStyle.delayMs + 500L
+                                            subtitleStyle = subtitleStyle.copy(delayMs = next)
+                                            applyDelayAndReloadSubtitle(rawSubtitleVtt!!, next)
+                                        }) { Text("+0.5s") }
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("切后台继续听音频")
+                                    Switch(checked = backgroundAudioEnabled, onCheckedChange = { backgroundAudioEnabled = it })
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(onClick = { showTracksSheet = false }) { Text("完成") }
+                }
+            )
         }
     }
 }

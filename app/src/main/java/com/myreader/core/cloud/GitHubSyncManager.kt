@@ -4,33 +4,43 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.util.Base64
+import androidx.room.withTransaction
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.myreader.core.privacy.ChunkedAesCrypto
 import com.myreader.core.privacy.PrivacyVaultManager
+import com.myreader.core.storage.BookmarkEntity
 import com.myreader.core.storage.LibraryItemEntity
 import com.myreader.core.storage.LocalLibraryManager
 import com.myreader.core.storage.MediaType
 import com.myreader.core.storage.MyReaderDatabase
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
 import java.io.File
-import java.io.FileOutputStream
-import java.util.concurrent.TimeUnit
+import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.StandardOpenOption
+import java.security.MessageDigest
+import java.util.UUID
 import javax.crypto.AEADBadTagException
 import javax.crypto.SecretKey
 
@@ -39,32 +49,22 @@ data class GitHubSyncConfig(
     val token: String = "",
     val owner: String = "",
     val repo: String = "",
-    val branch: String = "main"
+    val branch: String = "main",
+    val proxyEndpoint: String = ""
 ) {
     val isConfigured: Boolean get() = token.isNotBlank() && owner.isNotBlank() && repo.isNotBlank()
+
+    override fun toString(): String = "GitHubSyncConfig(owner=$owner, repo=$repo, branch=$branch)"
 }
-
-@Serializable
-data class SyncManifest(
-    val updatedAt: Long = System.currentTimeMillis(),
-    val records: List<SyncProgressRecord> = emptyList()
-)
-
-@Serializable
-data class SyncProgressRecord(
-    val title: String,
-    val mediaType: String,
-    val lastPosition: Long,
-    val totalUnits: Long,
-    val progress: Float,
-    val lastOpenedAt: Long
-)
 
 data class RemoteCloudFile(
     val name: String,
     val path: String,
     val size: Long,
-    val downloadUrl: String
+    val downloadUrl: String,
+    val assetId: Long? = null,
+    val title: String? = null,
+    val mediaType: String? = null
 )
 
 @Serializable
@@ -77,7 +77,9 @@ data class CloudEncryptedVaultItem(
     val lastPosition: Long = 0L,
     val progress: Float = 0f,
     val hasThumb: Boolean = false,
-    val uploadedAt: Long = System.currentTimeMillis()
+    val uploadedAt: Long = System.currentTimeMillis(),
+    val assetId: Long? = null,
+    val thumbAssetId: Long? = null
 )
 
 @Serializable
@@ -89,431 +91,593 @@ data class CloudVaultManifest(
 data class RemoteEncryptedStreamSpec(
     val url: String,
     val headers: Map<String, String>,
-    val secretKey: SecretKey
+    val secretKey: SecretKey,
+    val dynamicHeadersProvider: (() -> Map<String, String>)? = null,
+    val httpClient: OkHttpClient? = null
+) {
+    override fun toString(): String = "RemoteEncryptedStreamSpec"
+}
+
+@Serializable
+private data class IndexedBook(
+    val name: String,
+    val title: String,
+    val mediaType: String,
+    val size: Long,
+    val assetId: Long? = null
 )
 
-/**
- * Lightweight GitHub cloud storage client:
- * - Syncs reading progress & bookmarks to `myreader-sync.json` via GitHub Contents API.
- * - Uploads/lists/downloads files in `books/` (small files via Contents API, large files via Releases Assets).
- */
+@Serializable
+private data class CloudBookIndex(val books: Map<String, IndexedBook> = emptyMap())
+
 class GitHubSyncManager(
-    context: Context,
+    private val context: Context,
     private val database: MyReaderDatabase
 ) {
-    private val json = Json { ignoreUnknownKeys = true; prettyPrint = true }
+    private val json = Json { ignoreUnknownKeys = true }
+    private val baseClient = gitHubHttpClient()
+    private val writes = Mutex()
+    private val assetDownloads = Mutex()
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
-        .build()
+    private var currentClient: Pair<GitHubSyncConfig, GitHubCloudClient>? = null
 
-    private val prefs: SharedPreferences = runCatching {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
+    private val _secureStorageError = MutableStateFlow<String?>(null)
+    val secureStorageError: StateFlow<String?> = _secureStorageError.asStateFlow()
+
+    @Volatile
+    private var securePrefs: SharedPreferences? = openEncryptedPrefs()
+
+    private fun openEncryptedPrefs(): SharedPreferences? = runCatching {
+        val masterKey = MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
         EncryptedSharedPreferences.create(
-            context,
-            "myreader_github_secure_prefs",
-            masterKey,
+            context, KEYSTORE_PREFS_NAME, masterKey,
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
         )
-    }.getOrElse {
-        context.getSharedPreferences("myreader_github_prefs", Context.MODE_PRIVATE)
+    }.onSuccess {
+        _secureStorageError.value = null
+    }.onFailure {
+        _secureStorageError.value = "GitHub 凭证加密存储异常（已禁止降级为明文存储）：${it.javaClass.simpleName}"
+    }.getOrNull()
+
+    fun resetSecureStorage(): Result<Unit> = runCatching {
+        context.deleteSharedPreferences(KEYSTORE_PREFS_NAME)
+        securePrefs = openEncryptedPrefs() ?: error(_secureStorageError.value ?: "无法重建 GitHub 加密凭证存储")
+        forgetClient()
+        clearCloudThumbCache()
     }
 
     fun loadConfig(): GitHubSyncConfig = runCatching {
+        val prefs = securePrefs ?: return@runCatching GitHubSyncConfig()
         GitHubSyncConfig(
             token = prefs.getString("gh_token", "").orEmpty(),
             owner = prefs.getString("gh_owner", "").orEmpty(),
             repo = prefs.getString("gh_repo", "").orEmpty(),
-            branch = prefs.getString("gh_branch", "main").orEmpty().ifBlank { "main" }
+            branch = prefs.getString("gh_branch", "main").orEmpty().ifBlank { "main" },
+            proxyEndpoint = runCatching { prefs.getString("gh_proxy_endpoint", "").orEmpty() }.getOrDefault("")
         )
     }.getOrDefault(GitHubSyncConfig())
 
-    fun saveConfig(config: GitHubSyncConfig) {
-        runCatching {
-            prefs.edit()
-                .putString("gh_token", config.token.trim())
-                .putString("gh_owner", config.owner.trim())
-                .putString("gh_repo", config.repo.trim())
-                .putString("gh_branch", config.branch.trim().ifBlank { "main" })
-                .apply()
+    fun saveConfig(config: GitHubSyncConfig): Result<Unit> = runCatching {
+        val prefs = securePrefs ?: error("GitHub 加密凭证存储不可用")
+        val previous = loadConfig()
+        parseGitHubProxy(config.proxyEndpoint)
+        prefs.edit()
+            .putString("gh_token", config.token.trim())
+            .putString("gh_owner", config.owner.trim())
+            .putString("gh_repo", config.repo.trim())
+            .putString("gh_branch", config.branch.trim().ifBlank { "main" })
+            .putString("gh_proxy_endpoint", config.proxyEndpoint.trim())
+            .apply()
+        if (previous != loadConfig()) {
+            forgetClient()
+            clearCloudThumbCache()
         }
     }
 
-    fun loadCloudVaultPassphrase(): String = runCatching { prefs.getString("gh_vault_passphrase", "").orEmpty() }.getOrDefault("")
+    fun loadCloudVaultPassphrase(): String = runCatching {
+        securePrefs?.getString("gh_vault_passphrase", "").orEmpty()
+    }.getOrDefault("")
 
     fun saveCloudVaultPassphrase(passphrase: String) {
-        prefs.edit().putString("gh_vault_passphrase", passphrase).apply()
+        runCatching { securePrefs?.edit()?.putString("gh_vault_passphrase", passphrase)?.apply() }
     }
 
-    private val cloudThumbCache = LinkedHashMap<String, Bitmap>(24, 0.75f, true)
+    @Synchronized
+    private fun cloud(config: GitHubSyncConfig = loadConfig()): GitHubCloudClient {
+        require(config.isConfigured) { "请先配置 GitHub Token 与仓库信息" }
+        return currentClient?.takeIf { it.first == config }?.second
+            ?: GitHubCloudClient(config, baseClient).also { currentClient = config to it }
+    }
+
+    @Synchronized
+    private fun forgetClient() {
+        currentClient = null
+    }
+
+    private data class ThumbnailKey(
+        val config: GitHubSyncConfig,
+        val item: CloudEncryptedVaultItem,
+        val passphraseHash: String
+    )
+
+    private val cloudThumbCache = object : LinkedHashMap<ThumbnailKey, Bitmap>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ThumbnailKey, Bitmap>) = size > 24
+    }
 
     fun clearCloudThumbCache() {
         synchronized(cloudThumbCache) { cloudThumbCache.clear() }
     }
 
-    /**
-     * Zero-knowledge encrypted upload of a Privacy Vault item to GitHub (`vault/<id>.mrv` + encrypted manifest).
-     * Re-encrypts in memory under the user's Cloud Passphrase key — ZERO plaintext ever written to disk or sent to GitHub.
-     */
     suspend fun uploadPrivateItemToCloudVault(
         item: LibraryItemEntity,
         localMasterKey: SecretKey,
         cloudPassphrase: String
-    ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            val cfg = loadConfig()
-            require(cfg.isConfigured) { "请先在「GitHub 云同步」中配置仓库与 Token" }
-            require(cloudPassphrase.length >= 4) { "请设置至少 4 位的云端加密口令" }
-
-            val srcFile = File(item.filePath)
-            require(srcFile.exists()) { "本地加密文件不存在" }
-            require(srcFile.length() <= 45L * 1024 * 1024) { "GitHub 单文件上传上限建议 <= 45MB" }
-
-            val cloudKey = ChunkedAesCrypto.deriveKeyFromPassphrase(cloudPassphrase)
-
-            // 1. Re-encrypt payload in memory under cloudKey
-            val payloadOut = ByteArrayOutputStream(srcFile.length().toInt() + 1024)
-            ChunkedAesCrypto.reEncryptFileToStream(srcFile, localMasterKey, payloadOut, cloudKey)
-            uploadRepoFile(cfg, "vault/${item.id}.mrv", payloadOut.toByteArray(), "Upload encrypted vault blob ${item.id}")
-
-            // 2. Re-encrypt thumbnail if available
-            var hasThumb = false
-            val thumbSrc = item.coverPath?.let { File(it) }
-            if (thumbSrc != null && thumbSrc.exists()) {
-                val thumbOut = ByteArrayOutputStream()
-                ChunkedAesCrypto.reEncryptFileToStream(thumbSrc, localMasterKey, thumbOut, cloudKey)
-                uploadRepoFile(cfg, "vault/${item.id}.thumb.mrv", thumbOut.toByteArray(), "Upload encrypted vault thumb ${item.id}")
-                hasThumb = true
+    ): Result<String> = ioResult {
+        writes.withLock {
+            val cloud = cloud()
+            require(item.isPrivate) { "只能将私密文件上传到云端私密空间" }
+            val id = vaultId(item.id)
+            val source = File(item.filePath)
+            require(source.isFile) { "本地加密文件不存在" }
+            val cloudKey = cloudKey(cloudPassphrase)
+            // Check the passphrase and current manifest before uploading any objects.
+            val prior = readVault(cloud.readContents(VAULT_MANIFEST), cloudKey)
+            val replacing = prior.items.any { it.id == id }
+            val assetId = uploadVaultBlob(cloud, "vault/$id.mrv", source, localMasterKey, cloudKey, replacing)
+            val thumb = item.coverPath?.let(::File)?.takeIf(File::isFile)
+            val thumbAssetId = thumb?.let {
+                uploadVaultBlob(cloud, "vault/$id.thumb.mrv", it, localMasterKey, cloudKey, replacing)
             }
-
-            // 3. Update zero-knowledge encrypted manifest (`vault/manifest.mrv`)
-            val existingItems = fetchAndDecryptManifest(cfg, cloudKey).getOrDefault(emptyList()).toMutableList()
-            existingItems.removeAll { it.id == item.id }
-            existingItems.add(
-                0,
-                CloudEncryptedVaultItem(
-                    id = item.id,
-                    title = item.title,
-                    mediaType = item.mediaType,
-                    fileSizeBytes = item.fileSizeBytes,
-                    totalUnits = item.totalUnits,
-                    lastPosition = item.lastPosition,
-                    progress = item.progress,
-                    hasThumb = hasThumb,
-                    uploadedAt = System.currentTimeMillis()
-                )
+            val entry = CloudEncryptedVaultItem(
+                id, item.title, item.mediaType, item.fileSizeBytes, item.totalUnits, item.lastPosition,
+                item.progress, thumb != null, System.currentTimeMillis(), assetId, thumbAssetId
             )
-            val manifestPlain = json.encodeToString(CloudVaultManifest(items = existingItems)).toByteArray(Charsets.UTF_8)
-            val manifestCipher = ChunkedAesCrypto.encryptBytes(manifestPlain, cloudKey)
-            uploadRepoFile(cfg, "vault/manifest.mrv", manifestCipher, "Update encrypted cloud vault manifest")
-
+            editContents(cloud, VAULT_MANIFEST, "Update encrypted MyReader vault manifest") { current ->
+                val latest = readVault(current, cloudKey)
+                val merged = CloudVaultManifest(items = listOf(entry) + latest.items.filter { it.id != id })
+                ChunkedAesCrypto.encryptBytes(json.encodeToString(merged).encodeToByteArray(), cloudKey) to Unit
+            }
+            clearCloudThumbCache()
             saveCloudVaultPassphrase(cloudPassphrase)
-            "已零知识加密上传「${item.title}」至云端隐私空间"
+            "已加密上传「${item.title}」"
         }
     }
 
-    suspend fun listCloudEncryptedVault(cloudPassphrase: String): Result<List<CloudEncryptedVaultItem>> = withContext(Dispatchers.IO) {
-        runCatching {
-            val cfg = loadConfig()
-            require(cfg.isConfigured) { "请先配置 GitHub Token 与仓库信息" }
-            require(cloudPassphrase.length >= 4) { "请输入至少 4 位的云端加密口令" }
-            val cloudKey = ChunkedAesCrypto.deriveKeyFromPassphrase(cloudPassphrase)
-            val items = fetchAndDecryptManifest(cfg, cloudKey).getOrThrow()
-            saveCloudVaultPassphrase(cloudPassphrase)
-            items
+    private fun uploadVaultBlob(
+        cloud: GitHubCloudClient,
+        path: String,
+        source: File,
+        localKey: SecretKey,
+        cloudKey: SecretKey,
+        replacing: Boolean
+    ): Long? {
+        val length = localMrvLength(source)
+        if (length > CONTENTS_FILE_LIMIT || replacing || cloud.contentsSha(path) != null) {
+            return cloud.uploadAsset(streamingAssetBody(length) { output ->
+                ChunkedAesCrypto.reEncryptFileToStream(source, localKey, output, cloudKey)
+            }, ".mrv")
         }
+        val payload = ByteArrayOutputStream(length.toInt())
+        ChunkedAesCrypto.reEncryptFileToStream(source, localKey, payload, cloudKey)
+        check(cloud.putContents(path, payload.toByteArray(), "Upload encrypted MyReader vault file", expectedSha = null)) {
+            "云端已有同名加密文件，请重试"
+        }
+        return null
     }
 
-    suspend fun loadCloudDecryptedThumbnail(
-        item: CloudEncryptedVaultItem,
-        cloudPassphrase: String
-    ): Bitmap? = withContext(Dispatchers.IO) {
-        if (!item.hasThumb) return@withContext null
+    suspend fun listCloudEncryptedVault(cloudPassphrase: String): Result<List<CloudEncryptedVaultItem>> = ioResult {
+        val items = readVault(cloud().readContents(VAULT_MANIFEST), cloudKey(cloudPassphrase)).items
+        saveCloudVaultPassphrase(cloudPassphrase)
+        items.map { it.copy(mediaType = MediaType.fromWireName(it.mediaType).name) }
+    }
+
+    suspend fun loadCloudDecryptedThumbnail(item: CloudEncryptedVaultItem, cloudPassphrase: String): Bitmap? = ioResult {
+        if (!item.hasThumb) return@ioResult null
+        val config = loadConfig()
+        val cacheKey = ThumbnailKey(config, item, hash(cloudPassphrase))
         synchronized(cloudThumbCache) {
-            cloudThumbCache[item.id]?.takeIf { !it.isRecycled }?.let { return@withContext it }
+            cloudThumbCache[cacheKey]?.takeUnless { it.isRecycled }?.let { return@ioResult it }
         }
-        val cfg = loadConfig()
-        if (!cfg.isConfigured) return@withContext null
-        val cloudKey = ChunkedAesCrypto.deriveKeyFromPassphrase(cloudPassphrase)
-        val cipherBytes = downloadRepoRawBytes(cfg, "vault/${item.id}.thumb.mrv") ?: return@withContext null
-        val bmp = runCatching {
-            val jpegBytes = ChunkedAesCrypto.decryptBytes(cipherBytes, cloudKey)
-            BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
-        }.getOrNull()
-        if (bmp != null) {
-            synchronized(cloudThumbCache) { cloudThumbCache[item.id] = bmp }
+        val key = cloudKey(cloudPassphrase)
+        val bitmap = downloadVaultBlob(cloud(config), item, thumb = true) { input ->
+            readMrv(input, key) { plain, length ->
+                require(length <= METADATA_LIMIT) { "云端封面超过大小限制" }
+                val bytes = ByteArray(length.toInt()).also { DataInputStream(plain).readFully(it) }
+                val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                options.inJustDecodeBounds = false
+                options.inSampleSize = 1
+                while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > 512) {
+                    options.inSampleSize *= 2
+                }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            }
         }
-        bmp
+        bitmap?.let { synchronized(cloudThumbCache) { cloudThumbCache[cacheKey] = it } }
+        bitmap
+    }.getOrNull()
+
+    suspend fun checkCloudVideoRange(item: CloudEncryptedVaultItem): Result<Unit> = ioResult {
+        item.assetId?.let { cloud().requireAssetRange(it) }
+        Unit
     }
 
-    /**
-     * Builds an HTTPS `Range`-capable streaming spec for Media3 `RemoteEncryptedHttpDataSource`
-     * so encrypted cloud videos stream & seek directly from GitHub with ZERO plaintext written to disk.
-     */
-    fun buildCloudEncryptedStreamSpec(
-        item: CloudEncryptedVaultItem,
-        cloudPassphrase: String
-    ): RemoteEncryptedStreamSpec {
-        val cfg = loadConfig()
-        val rawUrl = "https://api.github.com/repos/${cfg.owner}/${cfg.repo}/contents/vault/${item.id}.mrv?ref=${cfg.branch}"
-        val cloudKey = ChunkedAesCrypto.deriveKeyFromPassphrase(cloudPassphrase)
+    fun buildCloudEncryptedStreamSpec(item: CloudEncryptedVaultItem, cloudPassphrase: String): RemoteEncryptedStreamSpec {
+        val cloud = cloud()
         return RemoteEncryptedStreamSpec(
-            url = rawUrl,
-            headers = mapOf(
-                "Accept" to "application/vnd.github.raw+json",
-                "X-GitHub-Api-Version" to "2022-11-28",
-                "Authorization" to "Bearer ${cfg.token}"
-            ),
-            secretKey = cloudKey
+            url = (item.assetId?.let(cloud::assetUrl) ?: cloud.contentsUrl(vaultPath(item))).toString(),
+            headers = cloud.authHeaders(if (item.assetId == null) RAW_ACCEPT else ASSET_ACCEPT),
+            secretKey = cloudKey(cloudPassphrase),
+            httpClient = cloud.videoClient(asset = item.assetId != null)
         )
     }
 
-    /**
-     * Decrypts a non-video cloud encrypted file (PDF/Image/TXT/EPUB/Word/PPT) into an ephemeral file
-     * for live zero-retention cloud viewing (wiped immediately upon closing the viewer!).
-     */
     suspend fun decryptCloudItemToEphemeralFile(
         item: CloudEncryptedVaultItem,
         cloudPassphrase: String,
         ephemeralDir: File
-    ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
-            val cfg = loadConfig()
-            require(cfg.isConfigured) { "GitHub 未配置" }
-            val cloudKey = ChunkedAesCrypto.deriveKeyFromPassphrase(cloudPassphrase)
-            val cipherBytes = downloadRepoRawBytes(cfg, "vault/${item.id}.mrv")
-                ?: error("云端未找到该加密文件")
-            val plainBytes = try {
-                ChunkedAesCrypto.decryptBytes(cipherBytes, cloudKey)
-            } catch (_: AEADBadTagException) {
-                error("云端加密口令不匹配，解密校验失败")
+    ): Result<File> = ioResult {
+        val cloud = cloud()
+        val key = cloudKey(cloudPassphrase)
+        val ext = LocalLibraryManager.defaultExtension(MediaType.fromWireName(item.mediaType))
+        val destination = File(ephemeralDir, "cloud_${vaultId(item.id)}_${UUID.randomUUID()}.$ext")
+        downloadVaultBlob(cloud, item) { input ->
+            writeCloudFile(destination) { output ->
+                readMrv(input, key) { plain, length -> verifyCloudLength(plain.copyTo(output), length) }
             }
-            val type = runCatching { MediaType.valueOf(item.mediaType) }.getOrDefault(MediaType.PDF)
-            val ext = LocalLibraryManager.defaultExtension(type)
-            ephemeralDir.mkdirs()
-            val outFile = File(ephemeralDir, "cloud_${item.id}.$ext")
-            outFile.writeBytes(plainBytes)
-            outFile
-        }
+        } ?: error("云端加密文件不存在")
+        destination
     }
 
-    /**
-     * Downloads an encrypted cloud vault item and re-encrypts it straight into this device's local hardware Privacy Vault.
-     */
     suspend fun downloadCloudItemToLocalVault(
         item: CloudEncryptedVaultItem,
         cloudPassphrase: String,
         vaultManager: PrivacyVaultManager
-    ): Result<LibraryItemEntity> = withContext(Dispatchers.IO) {
-        runCatching {
-            val cfg = loadConfig()
-            require(cfg.isConfigured) { "GitHub 未配置" }
-            val cloudKey = ChunkedAesCrypto.deriveKeyFromPassphrase(cloudPassphrase)
+    ): Result<LibraryItemEntity> = ioResult {
+        writes.withLock {
+            val cloud = cloud()
+            val cloudKey = cloudKey(cloudPassphrase)
             val localKey = vaultManager.getOrCreateMasterKey()
-
-            val cipherBytes = downloadRepoRawBytes(cfg, "vault/${item.id}.mrv")
-                ?: error("云端未找到该加密文件")
-            val plainBytes = try {
-                ChunkedAesCrypto.decryptBytes(cipherBytes, cloudKey)
-            } catch (_: AEADBadTagException) {
-                error("云端加密口令错误，无法解密")
-            }
-
-            val destEncrypted = File(vaultManager.vaultDir, "${item.id}.mrv")
-            FileOutputStream(destEncrypted).use { out ->
-                ChunkedAesCrypto.encryptStream(ByteArrayInputStream(plainBytes), out, plainBytes.size.toLong(), localKey)
-            }
-
-            var localThumbPath: String? = null
-            if (item.hasThumb) {
-                val thumbCipher = downloadRepoRawBytes(cfg, "vault/${item.id}.thumb.mrv")
-                if (thumbCipher != null) {
+            val id = vaultId(item.id)
+            val stem = "$id-${UUID.randomUUID()}"
+            val directory = vaultManager.vaultDir
+            val destination = File(directory, "$stem.mrv")
+            val thumbDestination = File(directory, "$stem.thumb.mrv")
+            val dao = database.libraryDao()
+            var committed = false
+            try {
+                val plainLength = downloadVaultBlob(cloud, item) { input ->
+                    writeCloudFile(destination) { rekeyCloudMrv(input, it, cloudKey, localKey) }
+                } ?: error("云端加密文件不存在")
+                val thumbPath = if (item.hasThumb) {
+                    downloadVaultBlob(cloud, item, thumb = true) { input ->
+                        writeCloudFile(thumbDestination) { rekeyCloudMrv(input, it, cloudKey, localKey) }
+                        thumbDestination.absolutePath
+                    }
+                } else null
+                currentCoroutineContext().ensureActive()
+                val (entity, previous) = database.withTransaction {
+                    val old = dao.getById(id)
+                    check(old == null || old.isPrivate) { "本地书架已有相同 ID 的公开文件" }
+                    val keepProgress = old != null && old.lastOpenedAt > item.uploadedAt
+                    val local = LibraryItemEntity(
+                        id = id, title = item.title, filePath = destination.absolutePath,
+                        mediaType = MediaType.fromWireName(item.mediaType).name,
+                        fileSizeBytes = plainLength, coverPath = thumbPath,
+                        lastPosition = if (keepProgress) checkNotNull(old).lastPosition else item.lastPosition,
+                        totalUnits = if (keepProgress) checkNotNull(old).totalUnits else item.totalUnits,
+                        progress = if (keepProgress) checkNotNull(old).progress else item.progress,
+                        folderTag = old?.folderTag ?: "云端私密空间",
+                        isPrivate = true, createdAt = old?.createdAt ?: item.uploadedAt,
+                        lastOpenedAt = if (keepProgress) checkNotNull(old).lastOpenedAt else item.uploadedAt
+                    )
+                    dao.upsert(local)
+                    local to old
+                }
+                committed = true
+                listOfNotNull(previous?.filePath, previous?.coverPath).forEach { path ->
                     runCatching {
-                        val thumbPlain = ChunkedAesCrypto.decryptBytes(thumbCipher, cloudKey)
-                        val thumbDest = File(vaultManager.vaultDir, "${item.id}.thumb.mrv")
-                        FileOutputStream(thumbDest).use { out ->
-                            ChunkedAesCrypto.encryptStream(ByteArrayInputStream(thumbPlain), out, thumbPlain.size.toLong(), localKey)
+                        val old = File(path).canonicalFile
+                        if (old.parentFile == directory.canonicalFile) old.delete()
+                    }
+                }
+                entity
+            } finally {
+                if (!committed) {
+                    // A cancellation can arrive just as Room commits. Preserve files referenced by the row.
+                    withContext(NonCancellable) {
+                        val savedPath = runCatching { dao.getById(id)?.filePath }
+                        if (savedPath.isSuccess && savedPath.getOrNull() != destination.absolutePath) {
+                            destination.delete()
+                            thumbDestination.delete()
                         }
-                        localThumbPath = thumbDest.absolutePath
                     }
                 }
             }
-
-            val entity = LibraryItemEntity(
-                id = item.id,
-                title = item.title,
-                filePath = destEncrypted.absolutePath,
-                mediaType = item.mediaType,
-                fileSizeBytes = plainBytes.size.toLong(),
-                coverPath = localThumbPath,
-                lastPosition = item.lastPosition,
-                totalUnits = item.totalUnits,
-                progress = item.progress,
-                folderTag = "云端隐私空间",
-                isPrivate = true,
-                createdAt = item.uploadedAt,
-                lastOpenedAt = System.currentTimeMillis()
-            )
-            database.libraryDao().upsert(entity)
-            entity
         }
     }
 
-    private fun fetchAndDecryptManifest(cfg: GitHubSyncConfig, cloudKey: SecretKey): Result<List<CloudEncryptedVaultItem>> {
-        return runCatching {
-            val cipherBytes = downloadRepoRawBytes(cfg, "vault/manifest.mrv") ?: return@runCatching emptyList()
-            val plainBytes = try {
-                ChunkedAesCrypto.decryptBytes(cipherBytes, cloudKey)
-            } catch (_: AEADBadTagException) {
-                error("云端加密口令错误（AES-GCM 认证失败）")
+    private fun <T> downloadVaultBlob(
+        cloud: GitHubCloudClient, item: CloudEncryptedVaultItem, thumb: Boolean = false,
+        consume: (InputStream) -> T
+    ): T? {
+        val assetId = if (thumb) item.thumbAssetId else item.assetId
+        val url = assetId?.let(cloud::assetUrl) ?: cloud.contentsUrl(vaultPath(item, thumb))
+        return decodeVault {
+            cloud.download(url, if (assetId == null) RAW_ACCEPT else ASSET_ACCEPT) { body ->
+                body.byteStream().use(consume)
             }
-            val manifest = json.decodeFromString<CloudVaultManifest>(plainBytes.toString(Charsets.UTF_8))
-            manifest.items
         }
     }
 
-    private fun downloadRepoRawBytes(cfg: GitHubSyncConfig, path: String): ByteArray? {
-        val url = "https://api.github.com/repos/${cfg.owner}/${cfg.repo}/contents/$path?ref=${cfg.branch}"
-        val req = Request.Builder()
-            .url(url)
-            .header("Accept", "application/vnd.github.raw+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("Authorization", "Bearer ${cfg.token}")
-            .get()
-            .build()
-        return client.newCall(req).execute().use { resp ->
-            if (resp.code == 404) null
-            else if (!resp.isSuccessful) error("GitHub API ${resp.code}: ${resp.message}")
-            else resp.body?.bytes()
-        }
-    }
-
-    suspend fun syncReadingProgress(): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            val cfg = loadConfig()
-            require(cfg.isConfigured) { "请先配置 GitHub Token 与仓库信息" }
-
-            val localItems = database.libraryDao().getAllPublicSnapshot()
-            val manifest = SyncManifest(
-                updatedAt = System.currentTimeMillis(),
-                records = localItems.map {
-                    SyncProgressRecord(
-                        title = it.title,
-                        mediaType = it.mediaType,
-                        lastPosition = it.lastPosition,
-                        totalUnits = it.totalUnits,
-                        progress = it.progress,
-                        lastOpenedAt = it.lastOpenedAt
-                    )
+    private fun readVault(entry: GitHubCloudClient.Contents?, key: SecretKey): CloudVaultManifest {
+        if (entry == null) return CloudVaultManifest()
+        return decodeVault {
+            entry.bytes.inputStream().use { input ->
+                readMrv(input, key) { plain, length ->
+                    require(length <= METADATA_LIMIT) { "云端私密清单超过大小限制" }
+                    val bytes = ByteArray(length.toInt()).also { DataInputStream(plain).readFully(it) }
+                    json.decodeFromString<CloudVaultManifest>(bytes.decodeToString())
                 }
-            )
-            val payloadBytes = json.encodeToString(manifest).toByteArray(Charsets.UTF_8)
-            uploadRepoFile(cfg, "myreader-sync.json", payloadBytes, "Sync MyReader reading progress")
-            "已同步 ${manifest.records.size} 条阅读进度至 ${cfg.owner}/${cfg.repo}"
+            }
         }
     }
 
-    suspend fun uploadLocalBook(item: LibraryItemEntity): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            val cfg = loadConfig()
-            require(cfg.isConfigured) { "请先配置 GitHub Token 与仓库信息" }
-            val file = File(item.filePath)
-            require(file.exists()) { "本地文件不存在" }
-            require(file.length() <= 45L * 1024 * 1024) { "轻量云同步单文件建议 <= 45MB" }
+    private inline fun <T> decodeVault(block: () -> T): T = try {
+        block()
+    } catch (_: AEADBadTagException) {
+        error("云端加密口令不匹配或文件已损坏")
+    }
 
-            val safeName = file.name.replace(Regex("[^a-zA-Z0-9._\\-\\u4e00-\\u9fa5]"), "_")
-            uploadRepoFile(cfg, "books/$safeName", file.readBytes(), "Upload ${item.title}")
+    suspend fun uploadLocalBook(item: LibraryItemEntity): Result<String> = ioResult {
+        writes.withLock {
+            val cloud = cloud()
+            require(!item.isPrivate) { "私密文件请使用加密上传" }
+            val file = File(item.filePath)
+            require(file.isFile) { "本地文件不存在" }
+            val length = file.length()
+            val path = "books/" + file.name.replace(Regex("[^a-zA-Z0-9._\\-\\u4e00-\\u9fa5]"), "_")
+            val previous = readBookIndex(cloud.readContents(BOOK_INDEX)).books[path]
+            val assetId = if (length > CONTENTS_FILE_LIMIT || previous?.assetId != null) {
+                cloud.uploadAsset(streamingAssetBody(length) { output ->
+                    file.inputStream().use { input -> verifyCloudLength(input.copyTo(output), length) }
+                })
+            } else {
+                val bytes = ByteArray(length.toInt())
+                DataInputStream(file.inputStream()).use {
+                    it.readFully(bytes)
+                    check(it.read() == -1) { "本地文件在上传期间发生变化" }
+                }
+                editContents(cloud, path, "Upload MyReader book", fetchBytes = false) { bytes to Unit }
+                null
+            }
+            val extension = file.extension.ifBlank {
+                LocalLibraryManager.defaultExtension(MediaType.fromWireName(item.mediaType))
+            }
+            val entry = IndexedBook("${item.title}.$extension", item.title, item.mediaType, length, assetId)
+            editContents(cloud, BOOK_INDEX, "Update MyReader book index") { current ->
+                val index = readBookIndex(current)
+                check(assetId != null || index.books[path]?.assetId == null) { "云端文件刚被更新，请重试" }
+                json.encodeToString(index.copy(books = index.books + (path to entry))).encodeToByteArray() to Unit
+            }
             "已上传「${item.title}」到 GitHub 仓库"
         }
     }
 
-    suspend fun listRemoteBooks(): Result<List<RemoteCloudFile>> = withContext(Dispatchers.IO) {
-        runCatching {
-            val cfg = loadConfig()
-            require(cfg.isConfigured) { "请先配置 GitHub 仓库信息" }
-            val url = "https://api.github.com/repos/${cfg.owner}/${cfg.repo}/contents/books?ref=${cfg.branch}"
-            val req = baseRequest(cfg, url).get().build()
-            client.newCall(req).execute().use { resp ->
-                if (resp.code == 404) return@runCatching emptyList()
-                if (!resp.isSuccessful) error("GitHub API ${resp.code}: ${resp.message}")
-                val body = resp.body?.string().orEmpty()
-                val array = json.parseToJsonElement(body).jsonArray
-                array.mapNotNull { el ->
-                    val obj = el.jsonObject
-                    if (obj["type"]?.jsonPrimitive?.content != "file") return@mapNotNull null
-                    RemoteCloudFile(
-                        name = obj["name"]?.jsonPrimitive?.content.orEmpty(),
-                        path = obj["path"]?.jsonPrimitive?.content.orEmpty(),
-                        size = obj["size"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L,
-                        downloadUrl = obj["download_url"]?.jsonPrimitive?.content.orEmpty()
-                    )
+    suspend fun listRemoteBooks(): Result<List<RemoteCloudFile>> = ioResult {
+        val cloud = cloud()
+        val indexed = readBookIndex(cloud.readContents(BOOK_INDEX)).books
+        val legacy = cloud.directory("books")?.let { Json.parseToJsonElement(it.decodeToString()).jsonArray }
+        val files = legacy.orEmpty().mapNotNull { entry ->
+            val obj = entry.jsonObject
+            if (obj["type"]?.jsonPrimitive?.content != "file") return@mapNotNull null
+            val path = obj.requiredString("path")
+            val indexedBook = indexed[path]
+            if (indexedBook?.assetId != null) return@mapNotNull null
+            RemoteCloudFile(
+                indexedBook?.name ?: obj.requiredString("name"), path, obj.requiredString("size").toLong(),
+                cloud.contentsUrl(path).toString(), title = indexedBook?.title, mediaType = indexedBook?.mediaType
+            )
+        }
+        val assets = indexed.mapNotNull { (path, book) ->
+            book.assetId?.let { RemoteCloudFile(book.name, path, book.size, cloud.assetUrl(it).toString(), it, book.title, book.mediaType) }
+        }
+        (files + assets).sortedBy { it.name }
+    }
+
+    suspend fun downloadRemoteFile(remote: RemoteCloudFile, destFile: File): Result<File> = ioResult {
+        val config = loadConfig()
+        val cloud = cloud(config)
+        val job = currentCoroutineContext()
+        require(remote.size in 0..RELEASE_FILE_LIMIT) { "无效的 GitHub 文件大小" }
+        val assetId = remote.assetId
+        if (assetId == null) {
+            cloud.download(cloud.contentsUrl(remote.path), RAW_ACCEPT) { body ->
+                writeCloudFile(destFile) { out ->
+                    body.byteStream().use { input -> copyCloudBytes(input, out, remote.size) { job.ensureActive() } }
+                }
+            } ?: error("云端文件不存在")
+        } else {
+            assetDownloads.withLock {
+                require(assetId > 0) { "无效的 GitHub 资产 ID" }
+                val parent = checkNotNull(destFile.absoluteFile.parentFile)
+                check(parent.isDirectory || parent.mkdirs()) { "无法创建下载目录" }
+                val scope = hash("${config.owner.lowercase()}/${config.repo.lowercase()}").take(16)
+                val partial = File(parent, ".myreader-$scope-$assetId-${remote.size}.part")
+                val partialPath = partial.toPath()
+                check(!Files.exists(partialPath, NOFOLLOW_LINKS) || Files.isRegularFile(partialPath, NOFOLLOW_LINKS)) {
+                    "无效的下载缓存文件"
+                }
+                val start = partial.length()
+                if (start > remote.size && !partial.delete()) error("无法清除无效的下载缓存")
+                val resumeAt = partial.length()
+                if (!partial.exists() || resumeAt < remote.size) {
+                    val complete = cloud.downloadAsset(assetId, resumeAt, remote.size) { body, offset ->
+                        try {
+                            val mode = if (offset > 0) StandardOpenOption.APPEND else StandardOpenOption.TRUNCATE_EXISTING
+                            Files.newOutputStream(partialPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE, mode, NOFOLLOW_LINKS).use { out ->
+                                body.byteStream().use { input ->
+                                    copyCloudBytes(input, out, remote.size - offset) { job.ensureActive() }
+                                }
+                            }
+                        } catch (failure: Exception) {
+                            // Keep an incomplete prefix for Range. A full-length failed response is ambiguous.
+                            if (partial.length() >= remote.size) partial.delete()
+                            throw failure
+                        }
+                        true
+                    }
+                    if (complete == null) {
+                        partial.delete()
+                        error("云端文件不存在")
+                    }
+                }
+                job.ensureActive()
+                commitCloudFile(partial, destFile)
+            }
+        }
+        destFile
+    }
+
+    private fun readBookIndex(contents: GitHubCloudClient.Contents?): CloudBookIndex =
+        contents?.let { json.decodeFromString<CloudBookIndex>(it.bytes.decodeToString()) } ?: CloudBookIndex()
+
+    suspend fun syncReadingProgress(): Result<String> = ioResult {
+        writes.withLock {
+            val config = loadConfig()
+            val cloud = cloud(config)
+            val baselineKey = "gh_folders_" + hash("${config.owner.lowercase()}/${config.repo.lowercase()}/${config.branch}")
+            val baseline = runCatching {
+                json.decodeFromString<Map<String, String>>(securePrefs?.getString(baselineKey, "{}") ?: "{}")
+            }.getOrDefault(emptyMap())
+            val snapshot = database.withTransaction { localPublicMetadata() }
+            val now = System.currentTimeMillis()
+            val merged = editContents(cloud, "myreader-sync.json", "Sync MyReader metadata") { current ->
+                val remote = current?.let { json.decodeFromString<SyncManifest>(it.bytes.decodeToString()) }
+                    ?: SyncManifest(updatedAt = 0L)
+                val remoteByBook = remote.records.groupBy { it.book }
+                val records = snapshot.items.map { (book, item) ->
+                    val latestCategory = remoteByBook[book].orEmpty().filter { it.folderTag != null }
+                        .maxByOrNull { it.folderUpdatedAt ?: 0L }
+                    val (folder, folderTime) = categoryChange(item.folderTag, baseline[item.id], latestCategory, now)
+                    item.progressRecord().copy(folderTag = folder, folderUpdatedAt = folderTime)
+                }
+                val result = mergeCloudMetadata(remote, SyncManifest(records = records, bookmarks = snapshot.bookmarks), now)
+                val bytes = if (result == remote) null else json.encodeToString(result).encodeToByteArray()
+                bytes to result
+            }
+            val syncedFolders = database.withTransaction { applyCloudMetadata(snapshot, merged) }
+            if (loadConfig() == config) {
+                runCatching { securePrefs?.edit()?.putString(baselineKey, json.encodeToString(syncedFolders))?.apply() }
+            }
+            "已双向同步 ${merged.records.size} 条阅读进度和 ${merged.bookmarks.size} 条书签"
+        }
+    }
+
+    private data class LocalMetadata(
+        val items: Map<CloudBookKey, LibraryItemEntity>,
+        val bookmarks: List<SyncBookmarkRecord>
+    )
+
+    private suspend fun localPublicMetadata(): LocalMetadata {
+        val items = database.libraryDao().getAllPublicSnapshot()
+            .groupBy { cloudBookKey(it.title, it.mediaType) }
+            .mapNotNull { (key, matches) -> matches.singleOrNull()?.let { key to it } }
+            .toMap()
+        val byId = items.values.associateBy { it.id }
+        val bookmarks = database.bookmarkDao().getAllSnapshot().mapNotNull { bookmark ->
+            byId[bookmark.itemId]?.let { item ->
+                SyncBookmarkRecord(
+                    item.title, item.resolvedType().name, bookmark.label, bookmark.position,
+                    bookmark.excerpt, bookmark.note, bookmark.createdAt
+                )
+            }
+        }
+        return LocalMetadata(items, bookmarks)
+    }
+
+    private suspend fun applyCloudMetadata(snapshot: LocalMetadata, merged: SyncManifest): Map<String, String> {
+        val latestLocal = localPublicMetadata()
+        val folders = mutableMapOf<String, String>()
+        val library = database.libraryDao()
+        val byBook = merged.records.associateBy { it.book }
+        for ((key, item) in latestLocal.items) {
+            val record = byBook[key] ?: continue
+            val local = item.progressRecord()
+            if (record.lastOpenedAt > 0 && cloudProgressOrder.compare(local, record) < 0) {
+                library.updateProgress(item.id, record.lastPosition, record.totalUnits, record.progress, record.lastOpenedAt)
+            }
+            val previous = snapshot.items[key]?.takeIf { it.id == item.id }
+            if (previous != null) {
+                if (item.folderTag == previous.folderTag) {
+                    val folder = record.folderTag ?: item.folderTag
+                    if (folder != item.folderTag) library.updateFolder(item.id, folder)
+                    folders[item.id] = folder
+                } else {
+                    folders[item.id] = previous.folderTag
                 }
             }
         }
-    }
-
-    suspend fun downloadRemoteFile(remote: RemoteCloudFile, destFile: File): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
-            val cfg = loadConfig()
-            val req = baseRequest(cfg, remote.downloadUrl).get().build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("下载失败: HTTP ${resp.code}")
-                resp.body?.byteStream()?.use { input ->
-                    destFile.outputStream().use { out -> input.copyTo(out) }
-                } ?: error("空响应体")
-            }
-            destFile
-        }
-    }
-
-    private fun uploadRepoFile(cfg: GitHubSyncConfig, path: String, bytes: ByteArray, message: String) {
-        val url = "https://api.github.com/repos/${cfg.owner}/${cfg.repo}/contents/$path"
-        val existingSha = fetchExistingSha(cfg, url)
-        val encoded = Base64.encodeToString(bytes, Base64.NO_WRAP)
-
-        val bodyMap = buildString {
-            append("{")
-            append("\"message\":${json.encodeToString(message)},")
-            append("\"content\":${json.encodeToString(encoded)},")
-            append("\"branch\":${json.encodeToString(cfg.branch)}")
-            if (existingSha != null) {
-                append(",\"sha\":${json.encodeToString(existingSha)}")
-            }
-            append("}")
-        }
-
-        val req = baseRequest(cfg, url)
-            .put(bodyMap.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
-
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                error("上传失败 HTTP ${resp.code}: ${resp.body?.string()?.take(180)}")
+        val seen = latestLocal.bookmarks.toMutableSet()
+        val bookmarks = database.bookmarkDao()
+        for (bookmark in merged.bookmarks) {
+            val item = latestLocal.items[bookmark.book] ?: continue
+            if (seen.add(bookmark)) {
+                bookmarks.insert(BookmarkEntity(
+                    itemId = item.id, label = bookmark.label, position = bookmark.position,
+                    excerpt = bookmark.excerpt, note = bookmark.note, createdAt = bookmark.createdAt
+                ))
             }
         }
+        return folders
     }
 
-    private fun fetchExistingSha(cfg: GitHubSyncConfig, url: String): String? {
-        val req = baseRequest(cfg, "$url?ref=${cfg.branch}").get().build()
-        return runCatching {
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val obj = json.parseToJsonElement(resp.body?.string().orEmpty()) as? JsonObject
-                obj?.get("sha")?.jsonPrimitive?.content
-            }
-        }.getOrNull()
+    private fun LibraryItemEntity.progressRecord() = SyncProgressRecord(
+        title, resolvedType().name, lastPosition, totalUnits, progress,
+        if (lastPosition == 0L && progress == 0f && lastOpenedAt - createdAt in 0L..1000L) 0L else lastOpenedAt
+    )
+
+    private suspend fun <T> editContents(
+        cloud: GitHubCloudClient,
+        path: String,
+        message: String,
+        fetchBytes: Boolean = true,
+        edit: (GitHubCloudClient.Contents?) -> Pair<ByteArray?, T>
+    ): T {
+        repeat(4) {
+            currentCoroutineContext().ensureActive()
+            val current = if (fetchBytes) cloud.readContents(path)
+                else cloud.contentsSha(path)?.let { GitHubCloudClient.Contents(it, byteArrayOf()) }
+            val (bytes, result) = edit(current)
+            if (bytes == null || cloud.putContents(path, bytes, message, current?.sha)) return result
+        }
+        error("GitHub 清单更新冲突，请重试")
     }
 
-    private fun baseRequest(cfg: GitHubSyncConfig, url: String): Request.Builder {
-        return Request.Builder()
-            .url(url)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("Authorization", "Bearer ${cfg.token}")
+    private fun vaultPath(item: CloudEncryptedVaultItem, thumb: Boolean = false): String =
+        "vault/${vaultId(item.id)}" + if (thumb) ".thumb.mrv" else ".mrv"
+
+    private fun vaultId(id: String): String {
+        require(id.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}"))) { "无效的云端私密文件 ID" }
+        return id
+    }
+
+    private fun cloudKey(passphrase: String): SecretKey {
+        require(passphrase.length >= 4) { "请输入至少 4 位的云端加密口令" }
+        return ChunkedAesCrypto.deriveKeyFromPassphrase(passphrase)
+    }
+
+    private fun hash(text: String): String =
+        MessageDigest.getInstance("SHA-256").digest(text.encodeToByteArray()).joinToString("") { "%02x".format(it) }
+
+    private suspend fun <T> ioResult(block: suspend () -> T): Result<T> = withContext(Dispatchers.IO) {
+        runCatching { block() }.onFailure { if (it is CancellationException) throw it }
+    }
+
+    private companion object {
+        const val KEYSTORE_PREFS_NAME = "myreader_github_secure_prefs"
+        const val BOOK_INDEX = "myreader-books.json"
+        const val VAULT_MANIFEST = "vault/manifest.mrv"
     }
 }

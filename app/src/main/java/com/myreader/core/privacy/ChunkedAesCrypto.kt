@@ -37,6 +37,17 @@ object ChunkedAesCrypto {
     const val GCM_TAG_BITS = 128
     const val GCM_TAG_BYTES = 16
     const val NONCE_BYTES = 12
+    const val FLAG_HEADER_AAD = 1
+
+    data class MrvHeader(
+        val chunkSize: Int,
+        val plaintextLength: Long,
+        val baseNonce: ByteArray,
+        val flags: Int,
+        val rawHeader: ByteArray
+    ) {
+        val usesHeaderAad: Boolean get() = (flags and FLAG_HEADER_AAD) != 0
+    }
 
     private val CLOUD_STATIC_SALT = "MyReader.ZeroKnowledge.CloudVault.v1".toByteArray(Charsets.UTF_8)
 
@@ -61,7 +72,8 @@ object ChunkedAesCrypto {
         sourceEncryptedFile: File,
         sourceKey: SecretKey,
         output: OutputStream,
-        targetKey: SecretKey
+        targetKey: SecretKey,
+        targetBaseNonce: ByteArray? = null
     ) {
         RandomAccessDecryptor(sourceEncryptedFile, sourceKey).use { dec ->
             val pipeInput = object : InputStream() {
@@ -79,7 +91,7 @@ object ChunkedAesCrypto {
                     return n
                 }
             }
-            encryptStream(pipeInput, output, dec.plaintextLength, targetKey, dec.chunkSize)
+            encryptStream(pipeInput, output, dec.plaintextLength, targetKey, dec.chunkSize, targetBaseNonce)
         }
     }
 
@@ -90,26 +102,21 @@ object ChunkedAesCrypto {
     }
 
     fun decryptBytes(cipherBytes: ByteArray, key: SecretKey): ByteArray {
-        require(cipherBytes.size >= HEADER_SIZE) { "无效的加密数据" }
-        val bb = ByteBuffer.wrap(cipherBytes, 0, HEADER_SIZE)
-        val magic = ByteArray(4).also { bb.get(it) }
-        require(magic.contentEquals(MAGIC)) { "无效的加密文件头" }
-        val chunkSize = bb.int
-        val plaintextLength = bb.long
-        val baseNonce = ByteArray(NONCE_BYTES).also { bb.get(it) }
-        val stride = chunkSize + GCM_TAG_BYTES
-
-        val result = java.io.ByteArrayOutputStream(plaintextLength.toInt().coerceAtLeast(0))
+        val hdr = parseHeaderInfo(cipherBytes)
+        val result = java.io.ByteArrayOutputStream(hdr.plaintextLength.toInt().coerceAtLeast(0))
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         var chunkIdx = 0L
         var plainCursor = 0L
         var cipherCursor = HEADER_SIZE
-        while (plainCursor < plaintextLength && cipherCursor < cipherBytes.size) {
-            val expectedPlain = minOf(chunkSize.toLong(), plaintextLength - plainCursor).toInt()
+        while (plainCursor < hdr.plaintextLength && cipherCursor < cipherBytes.size) {
+            val expectedPlain = minOf(hdr.chunkSize.toLong(), hdr.plaintextLength - plainCursor).toInt()
             val expectedCipher = expectedPlain + GCM_TAG_BYTES
             require(cipherCursor + expectedCipher <= cipherBytes.size) { "加密数据不完整" }
-            val nonce = deriveChunkNonce(baseNonce, chunkIdx)
+            val nonce = deriveChunkNonce(hdr.baseNonce, chunkIdx)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, nonce))
+            if (hdr.usesHeaderAad) {
+                cipher.updateAAD(hdr.rawHeader)
+            }
             result.write(cipher.doFinal(cipherBytes, cipherCursor, expectedCipher))
             plainCursor += expectedPlain
             cipherCursor += expectedCipher
@@ -119,17 +126,29 @@ object ChunkedAesCrypto {
     }
 
     /**
-     * Parses a 32-byte `MRV1` header into `(chunkSize, plaintextLength, baseNonce)`.
+     * Parses a 32-byte `MRV1` header into structured header info including AAD flags.
      */
-    fun parseHeader(headerBytes: ByteArray): Triple<Int, Long, ByteArray> {
+    fun parseHeaderInfo(headerBytes: ByteArray): MrvHeader {
         require(headerBytes.size >= HEADER_SIZE) { "加密头不完整" }
-        val bb = ByteBuffer.wrap(headerBytes, 0, HEADER_SIZE)
+        val rawHeader = headerBytes.copyOfRange(0, HEADER_SIZE)
+        val bb = ByteBuffer.wrap(rawHeader)
         val magic = ByteArray(4).also { bb.get(it) }
         require(magic.contentEquals(MAGIC)) { "无效的 MyReader 加密头" }
         val chunkSize = bb.int
+        require(chunkSize > 0) { "无效的加密分块大小" }
         val plainLen = bb.long
+        require(plainLen >= 0L) { "无效的加密文件长度" }
         val baseNonce = ByteArray(NONCE_BYTES).also { bb.get(it) }
-        return Triple(chunkSize, plainLen, baseNonce)
+        val flags = bb.int
+        return MrvHeader(chunkSize, plainLen, baseNonce, flags, rawHeader)
+    }
+
+    /**
+     * Parses a 32-byte `MRV1` header into `(chunkSize, plaintextLength, baseNonce)`.
+     */
+    fun parseHeader(headerBytes: ByteArray): Triple<Int, Long, ByteArray> {
+        val info = parseHeaderInfo(headerBytes)
+        return Triple(info.chunkSize, info.plaintextLength, info.baseNonce)
     }
 
     fun encryptStream(
@@ -137,15 +156,57 @@ object ChunkedAesCrypto {
         output: OutputStream,
         plaintextLength: Long,
         key: SecretKey,
+        chunkSize: Int = DEFAULT_CHUNK_SIZE,
+        baseNonceOverride: ByteArray? = null
+    ) {
+        encryptStreamInternal(
+            input = input,
+            output = output,
+            plaintextLength = plaintextLength,
+            key = key,
+            chunkSize = chunkSize,
+            useHeaderAad = true,
+            baseNonceOverride = baseNonceOverride
+        )
+    }
+
+    internal fun encryptStreamLegacyWithoutAad(
+        input: InputStream,
+        output: OutputStream,
+        plaintextLength: Long,
+        key: SecretKey,
         chunkSize: Int = DEFAULT_CHUNK_SIZE
     ) {
-        val baseNonce = ByteArray(NONCE_BYTES).also { SecureRandom().nextBytes(it) }
+        encryptStreamInternal(
+            input = input,
+            output = output,
+            plaintextLength = plaintextLength,
+            key = key,
+            chunkSize = chunkSize,
+            useHeaderAad = false,
+            baseNonceOverride = null
+        )
+    }
+
+    private fun encryptStreamInternal(
+        input: InputStream,
+        output: OutputStream,
+        plaintextLength: Long,
+        key: SecretKey,
+        chunkSize: Int,
+        useHeaderAad: Boolean,
+        baseNonceOverride: ByteArray?
+    ) {
+        val baseNonce = baseNonceOverride?.also {
+            require(it.size == NONCE_BYTES) { "Invalid base nonce length" }
+        }?.copyOf() ?: ByteArray(NONCE_BYTES).also { SecureRandom().nextBytes(it) }
+        val flags = if (useHeaderAad) FLAG_HEADER_AAD else 0
         val header = ByteBuffer.allocate(HEADER_SIZE)
             .put(MAGIC)
             .putInt(chunkSize)
             .putLong(plaintextLength)
             .put(baseNonce)
-            .putInt(0)
+            .putInt(flags)
             .array()
         output.write(header)
 
@@ -158,6 +219,9 @@ object ChunkedAesCrypto {
             if (read <= 0) break
             val nonce = deriveChunkNonce(baseNonce, chunkIndex)
             cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, nonce))
+            if (useHeaderAad) {
+                cipher.updateAAD(header)
+            }
             val encrypted = cipher.doFinal(plainBuf, 0, read)
             output.write(encrypted)
             chunkIndex++
@@ -214,20 +278,21 @@ object ChunkedAesCrypto {
         val chunkSize: Int
         val plaintextLength: Long
         private val baseNonce: ByteArray
+        private val headerBytes: ByteArray
+        private val usesHeaderAad: Boolean
         private val cipherChunkStride: Long
 
         private var cachedChunkIndex: Long = -1L
         private var cachedPlainChunk: ByteArray = ByteArray(0)
 
         init {
-            val headerBytes = ByteArray(HEADER_SIZE)
+            headerBytes = ByteArray(HEADER_SIZE)
             raf.readFully(headerBytes)
-            val bb = ByteBuffer.wrap(headerBytes)
-            val magic = ByteArray(4).also { bb.get(it) }
-            require(magic.contentEquals(MAGIC)) { "无效的 MyReader 隐私加密文件头" }
-            chunkSize = bb.int
-            plaintextLength = bb.long
-            baseNonce = ByteArray(NONCE_BYTES).also { bb.get(it) }
+            val hdr = parseHeaderInfo(headerBytes)
+            chunkSize = hdr.chunkSize
+            plaintextLength = hdr.plaintextLength
+            baseNonce = hdr.baseNonce
+            usesHeaderAad = hdr.usesHeaderAad
             cipherChunkStride = chunkSize.toLong() + GCM_TAG_BYTES.toLong()
         }
 
@@ -267,6 +332,9 @@ object ChunkedAesCrypto {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             val nonce = deriveChunkNonce(baseNonce, chunkIndex)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, nonce))
+            if (usesHeaderAad) {
+                cipher.updateAAD(headerBytes)
+            }
             val decrypted = cipher.doFinal(cipherBytes)
 
             cachedChunkIndex = chunkIndex

@@ -93,6 +93,8 @@ def build_executable(icon):
             "--collect-all", "webview",
             "--collect-all", "pythonnet",
             "--collect-all", "clr_loader",
+            "--collect-submodules", "zeroconf",
+            "--collect-submodules", "qrcode",
             "--workpath", str(work / "work"), "--specpath", str(work), "--distpath", str(work / "dist"),
             str(COMPANION_DIR / "myreader_desktop.py"),
         ], cwd=work, check=True)

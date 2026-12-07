@@ -221,7 +221,9 @@ window.MyReaderReaders = (() => {
   const EPUB_CONTENT_TAGS = new Set([
     'article', 'section', 'div', 'p', 'span', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
     'em', 'i', 'strong', 'b', 'u', 's', 'small', 'sup', 'sub', 'blockquote', 'br',
-    'hr', 'ol', 'ul', 'li', 'figure', 'figcaption', 'pre', 'code', 'img'
+    'hr', 'ol', 'ul', 'li', 'figure', 'figcaption', 'pre', 'code', 'img',
+    'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'caption',
+    'ruby', 'rt', 'rp', 'dl', 'dt', 'dd'
   ]);
   const EPUB_OMIT_TAGS = new Set(['script', 'style', 'iframe', 'object', 'embed', 'template', 'link', 'meta', 'noscript']);
 
@@ -232,6 +234,7 @@ window.MyReaderReaders = (() => {
       if (url.origin !== location.origin) return null;
       const local = /^\/api\/reader\/epub\/([^/]+)\/asset\/.+$/.exec(url.pathname);
       if (local && decodeURIComponent(local[1]) === String(itemId)) return url.href;
+      if (url.pathname.startsWith('/api/vault/preview-reader/')) return url.href;
       if (url.pathname.startsWith('/api/lan/proxy/reader/epub/asset/') &&
           url.searchParams.get('itemId') === String(itemId)) return url.href;
     } catch {}
@@ -265,6 +268,12 @@ window.MyReaderReaders = (() => {
           clean.alt = node.getAttribute('alt') || '';
           clean.decoding = 'async';
         } else {
+          if (tag === 'td' || tag === 'th') {
+            const cs = parseInt(node.getAttribute('colspan') || '', 10);
+            const rs = parseInt(node.getAttribute('rowspan') || '', 10);
+            if (cs > 1 && cs <= 32) clean.colSpan = cs;
+            if (rs > 1 && rs <= 32) clean.rowSpan = rs;
+          }
           appendClean(node, clean);
         }
         target.append(clean);
@@ -319,7 +328,7 @@ window.MyReaderReaders = (() => {
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
           <button class="btn sm" id="txt-mode-btn">${ctx.icon(prefs.horizontalPaging ? 'book' : 'list', 15)} ${prefs.horizontalPaging ? '左右滑动翻页' : '上下滚动'}</button>
           <button class="btn sm" id="txt-search-btn">${ctx.icon('search', 15)} 搜书</button>
-          <button class="btn sm" id="txt-bm-btn">${ctx.icon('bookmark', 15)} 书签</button>
+          <button class="btn sm" id="txt-bm-btn" ${ctx.vaultPreviewSessionId ? 'hidden' : ''}>${ctx.icon('bookmark', 15)} 书签</button>
           <button class="btn sm" id="txt-tts-btn">${ctx.icon('activity', 15)} 听书</button>
           <button class="btn sm" id="txt-typo-btn">Aa 排版</button>
         </div>
@@ -507,7 +516,9 @@ window.MyReaderReaders = (() => {
       if (!chapters.length) return;
       const target = Math.max(0, Math.min(idx, chapters.length - 1));
       const request = ++chapterRequest;
-      const chUrl = ctx.remotePeer
+      const chUrl = ctx.vaultPreviewSessionId
+        ? `/api/vault/preview-reader/${encodeURIComponent(ctx.vaultPreviewSessionId)}/text/chapter/${target}?charset=${encodeURIComponent(prefs.charset)}`
+        : ctx.remotePeer
         ? `/api/lan/proxy/reader/text/chapter/${target}?${proxyParams(ctx.remotePeer, item.id, { charset: prefs.charset })}`
         : `/api/reader/text/${encodeURIComponent(item.id)}/chapter/${target}?charset=${encodeURIComponent(prefs.charset)}`;
       const data = await ctx.api(chUrl);
@@ -577,7 +588,9 @@ window.MyReaderReaders = (() => {
     async function loadIndex() {
       const request = ++indexRequest;
       chapterRequest++;
-      const idxUrl = ctx.remotePeer
+      const idxUrl = ctx.vaultPreviewSessionId
+        ? `/api/vault/preview-reader/${encodeURIComponent(ctx.vaultPreviewSessionId)}/text/chapters?charset=${encodeURIComponent(prefs.charset)}`
+        : ctx.remotePeer
         ? `/api/lan/proxy/reader/text/chapters?${proxyParams(ctx.remotePeer, item.id, { charset: prefs.charset })}`
         : `/api/reader/text/${encodeURIComponent(item.id)}/chapters?charset=${encodeURIComponent(prefs.charset)}`;
       const meta = await ctx.api(idxUrl);
@@ -660,7 +673,9 @@ window.MyReaderReaders = (() => {
         const go = async () => {
           const q = m.querySelector('#book-search-q').value.trim();
           if (!q) return;
-          const searchUrl = ctx.remotePeer
+          const searchUrl = ctx.vaultPreviewSessionId
+            ? `/api/vault/preview-reader/${encodeURIComponent(ctx.vaultPreviewSessionId)}/text/search?q=${encodeURIComponent(q)}&charset=${encodeURIComponent(prefs.charset)}`
+            : ctx.remotePeer
             ? `/api/lan/proxy/reader/text/search?${proxyParams(ctx.remotePeer, item.id, { q, charset: prefs.charset })}`
             : `/api/reader/text/${encodeURIComponent(item.id)}/search?q=${encodeURIComponent(q)}&charset=${encodeURIComponent(prefs.charset)}`;
           const res = await ctx.api(searchUrl);
@@ -841,7 +856,7 @@ window.MyReaderReaders = (() => {
           <button class="btn sm" id="pdf-night" aria-pressed="false">${ctx.icon('palette', 15)} 夜间反色</button>
           <button class="btn sm" id="pdf-zoom-out" aria-label="缩小" disabled>−</button>
           <button class="btn sm" id="pdf-zoom-in" aria-label="放大" disabled>${ctx.icon('plus', 15)}</button>
-          <button class="btn sm" id="pdf-bm" ${overrideUrl || ctx.remotePeer ? 'hidden' : ''}>${ctx.icon('bookmark', 15)} 书签</button>
+          <button class="btn sm" id="pdf-bm" ${overrideUrl ? 'hidden' : ''}>${ctx.icon('bookmark', 15)} 书签</button>
         </div>
       </header>
       <div class="pdf-find hidden" id="pdf-find" role="search">
@@ -1156,11 +1171,34 @@ window.MyReaderReaders = (() => {
     findPrev.onclick = () => find(true, true);
     findNext.onclick = () => find(false, true);
     $('pdf-bm').onclick = async () => {
-      if (initializing || overrideUrl || ctx.remotePeer) return;
-      await ctx.api(`/api/bookmarks/${encodeURIComponent(item.id)}`, {
-        method: 'POST',
-        body: JSON.stringify({ label: `第 ${currentPage} 页`, position: currentPage - 1, excerpt: item.title })
-      });
+      if (initializing || overrideUrl) return;
+      const label = `第 ${currentPage} 页`;
+      if (ctx.remotePeer) {
+        const peer = ctx.remotePeer;
+        await ctx.api('/api/lan/proxy/bookmarks', {
+          method: 'POST',
+          body: JSON.stringify({
+            host: peer.host,
+            port: peer.port,
+            deviceId: peer.deviceId || undefined,
+            itemId: item.id,
+            title: item.title,
+            mediaType: item.mediaType,
+            fileSizeBytes: item.fileSizeBytes || 0,
+            lastPosition: currentPage - 1,
+            totalUnits: totalPages,
+            progress: currentPage / Math.max(1, totalPages),
+            label,
+            position: currentPage - 1,
+            excerpt: item.title
+          })
+        });
+      } else {
+        await ctx.api(`/api/bookmarks/${encodeURIComponent(item.id)}`, {
+          method: 'POST',
+          body: JSON.stringify({ label, position: currentPage - 1, excerpt: item.title })
+        });
+      }
       ctx.toast(`已收藏第 ${currentPage} 页`);
     };
 
@@ -1191,7 +1229,7 @@ window.MyReaderReaders = (() => {
         eventBus,
         linkService,
         findController,
-        annotationMode: pdfjs.AnnotationMode.DISABLE,
+        annotationMode: pdfjs.AnnotationMode.ENABLE,
         maxCanvasPixels: 12000000,
         abortSignal: lifetime.signal
       });
@@ -1387,6 +1425,7 @@ window.MyReaderReaders = (() => {
     const overlay = ctx.overlay;
     overlay.classList.remove('hidden');
     let slides = [];
+    let aspectRatio = 16 / 9;
     let slideIdx = Math.max(0, Number(item.lastPosition || 0));
     let showNotes = false;
 
@@ -1424,30 +1463,68 @@ window.MyReaderReaders = (() => {
     const stage = overlay.querySelector('#ppt-stage');
     const subEl = overlay.querySelector('#ppt-sub');
 
+    function slideMediaUrl(name) {
+      if (ctx.vaultPreviewSessionId) {
+        return `/api/vault/preview-reader/${encodeURIComponent(ctx.vaultPreviewSessionId)}/pptx/media/${encodeURIComponent(name)}`;
+      }
+      if (ctx.remotePeer) {
+        return `/api/lan/proxy/reader/pptx/media/${encodeURIComponent(name)}?${proxyParams(ctx.remotePeer, item.id)}`;
+      }
+      return `/api/reader/pptx/${encodeURIComponent(item.id)}/media/${encodeURIComponent(name)}`;
+    }
+
     function renderSlide() {
       const sl = slides[slideIdx];
       if (!sl) return;
       subEl.textContent = `幻灯片 ${slideIdx + 1} / ${slides.length} · 左右滑动或点按翻页`;
-      const imgsHtml = (sl.images || []).map(name => {
-        const mediaUrl = ctx.remotePeer
-          ? `/api/lan/proxy/reader/pptx/media/${encodeURIComponent(name)}?${proxyParams(ctx.remotePeer, item.id)}`
-          : `/api/reader/pptx/${encodeURIComponent(item.id)}/media/${encodeURIComponent(name)}`;
-        return `<img src="${mediaUrl}" style="max-width:100%;max-height:260px;object-fit:contain;border-radius:8px;" />`;
-      }).join('');
-      const tablesHtml = (sl.tables || []).map(tbl =>
-        `<table>${tbl.map(r => `<tr>${r.map(c => `<td>${escHtml(c)}</td>`).join('')}</tr>`).join('')}</table>`
-      ).join('');
+      const elements = Array.isArray(sl.elements) ? sl.elements : [];
+      const hasPositioned = elements.some(el => el && el.rect && Number(el.rect.width) > 0 && Number(el.rect.height) > 0);
+      const safeBg = /^#[0-9a-f]{6}$/i.test(sl.backgroundColor || '') ? sl.backgroundColor : '#ffffff';
+      let slideInner = '';
+      if (hasPositioned) {
+        slideInner = elements.map(el => {
+          const r = el.rect || { left: 0.06, top: 0.08, width: 0.88, height: 0.8 };
+          const boxStyle = `left:${(Math.max(0, Math.min(0.98, Number(r.left) || 0)) * 100).toFixed(2)}%;top:${(Math.max(0, Math.min(0.98, Number(r.top) || 0)) * 100).toFixed(2)}%;width:${(Math.max(0.02, Math.min(1, Number(r.width) || 0.2)) * 100).toFixed(2)}%;height:${(Math.max(0.02, Math.min(1, Number(r.height) || 0.1)) * 100).toFixed(2)}%;`;
+          if (el.type === 'image' && el.mediaName) {
+            return `<div class="pptx-el pptx-el-img" style="${boxStyle}"><img src="${slideMediaUrl(el.mediaName)}" alt="" /></div>`;
+          }
+          if (el.type === 'table' && Array.isArray(el.rows)) {
+            return `<div class="pptx-el pptx-el-table" style="${boxStyle}"><table>${el.rows.map(row => `<tr>${row.map(c => `<td>${escHtml(c)}</td>`).join('')}</tr>`).join('')}</table></div>`;
+          }
+          const styled = Array.isArray(el.styledParagraphs) && el.styledParagraphs.length
+            ? el.styledParagraphs
+            : (el.paragraphs || []).map(t => ({ text: t }));
+          const cls = el.isTitle ? 'pptx-el pptx-el-title' : 'pptx-el pptx-el-text';
+          const parasHtml = styled.map(p => {
+            const pAlign = p.align === 'ctr' ? 'center' : p.align === 'r' ? 'right' : 'left';
+            const pSize = p.fontSize ? `font-size:clamp(11px, ${(p.fontSize * 0.95 / 12).toFixed(2)}vw, ${p.fontSize}px);` : '';
+            const pColor = /^#[0-9a-f]{6}$/i.test(p.color || '') ? `color:${p.color};` : '';
+            const pWeight = (p.bold || el.isTitle) ? 'font-weight:700;' : '';
+            return `<div style="text-align:${pAlign};${pSize}${pColor}${pWeight}">${escHtml(p.text)}</div>`;
+          }).join('');
+          return `<div class="${cls}" style="${boxStyle}">${parasHtml}</div>`;
+        }).join('');
+      } else {
+        const imgsHtml = (sl.images || []).map(name =>
+          `<img src="${slideMediaUrl(name)}" style="max-width:100%;max-height:260px;object-fit:contain;border-radius:8px;" />`
+        ).join('');
+        const tablesHtml = (sl.tables || []).map(tbl =>
+          `<table>${tbl.map(r => `<tr>${r.map(c => `<td>${escHtml(c)}</td>`).join('')}</tr>`).join('')}</table>`
+        ).join('');
+        slideInner = `
+          <h2>${escHtml(sl.title || `第 ${slideIdx + 1} 页`)}</h2>
+          ${(sl.texts || []).map(t => `<div style="font-size:16px;line-height:1.6;">• ${escHtml(t)}</div>`).join('')}
+          ${imgsHtml}
+          ${tablesHtml}`;
+      }
       const notesHtml = showNotes && sl.speakerNotes
         ? `<div class="panel-card" style="width:min(960px,92%);margin-top:12px;"><strong>演讲者备注</strong><div>${escHtml(sl.speakerNotes)}</div></div>`
         : '';
 
       stage.innerHTML = `
         <div style="display:flex;flex-direction:column;align-items:center;width:100%;padding:16px;">
-          <div class="pptx-slide-card">
-            <h2>${escHtml(sl.title || `第 ${slideIdx + 1} 页`)}</h2>
-            ${(sl.texts || []).map(t => `<div style="font-size:16px;line-height:1.6;">• ${escHtml(t)}</div>`).join('')}
-            ${imgsHtml}
-            ${tablesHtml}
+          <div class="pptx-slide-card ${hasPositioned ? 'pptx-canvas-mode' : ''}" style="aspect-ratio:${aspectRatio};background:${safeBg};">
+            ${slideInner}
           </div>
           ${notesHtml}
         </div>
@@ -1486,10 +1563,13 @@ window.MyReaderReaders = (() => {
     };
 
     try {
-      const pptUrl = ctx.remotePeer
+      const pptUrl = ctx.vaultPreviewSessionId
+        ? `/api/vault/preview-reader/${encodeURIComponent(ctx.vaultPreviewSessionId)}/pptx`
+        : ctx.remotePeer
         ? `/api/lan/proxy/reader/pptx?${proxyParams(ctx.remotePeer, item.id)}`
         : `/api/reader/pptx/${encodeURIComponent(item.id)}`;
       const data = await ctx.api(pptUrl);
+      aspectRatio = Math.max(0.5, Math.min(3.5, Number(data.aspectRatio) || (16 / 9)));
       slides = data.slides || [];
       slideIdx = Math.max(0, Math.min(slideIdx, Math.max(0, slides.length - 1)));
       outlineEl.innerHTML = `<div style="font-weight:700;padding:4px 6px 8px;">大纲 (${slides.length} 页)</div>` +
@@ -1510,16 +1590,28 @@ window.MyReaderReaders = (() => {
     const overlay = ctx.overlay;
     overlay.classList.remove('hidden');
     let editMode = false;
-    let docData = { paragraphs: [], tables: [] };
+    let docData = { paragraphs: [], tables: [], blocks: [], images: [] };
+    let docxSaveTimer = null;
 
-    const isReadOnlyRemote = Boolean(ctx.remotePeer);
+    function docxMediaUrl(name) {
+      const encoded = String(name || '').split('/').map(encodeURIComponent).join('/');
+      if (ctx.vaultPreviewSessionId) {
+        return `/api/vault/preview-reader/${encodeURIComponent(ctx.vaultPreviewSessionId)}/docx/media/${encoded}`;
+      }
+      if (ctx.remotePeer) {
+        return `/api/lan/proxy/reader/docx/media/${encoded}?${proxyParams(ctx.remotePeer, item.id)}`;
+      }
+      return `/api/reader/docx/${encodeURIComponent(item.id)}/media/${encoded}`;
+    }
+
+    const isReadOnlyRemote = Boolean(ctx.remotePeer || ctx.vaultPreviewSessionId);
     overlay.innerHTML = `
       <div class="reader-header">
         <div style="display:flex;align-items:center;gap:10px;">
           <button class="btn sm" id="doc-back">← 返回</button>
           <div>
             <div style="font-weight:700;">${escHtml(item.title)}</div>
-            <div class="muted">${isReadOnlyRemote ? '远程 Word (.docx) 实时流式预览 · 零本地存储占用' : '原生 OOXML 保真阅读与编辑'}</div>
+            <div class="muted">${ctx.vaultPreviewSessionId ? '隐私空间加密文档临时预览（关闭立即销毁）' : isReadOnlyRemote ? '远程 Word (.docx) 实时流式预览 · 零本地存储占用' : '原生 OOXML 保真阅读与编辑'}</div>
           </div>
         </div>
         <div style="display:flex;gap:8px;">
@@ -1535,13 +1627,36 @@ window.MyReaderReaders = (() => {
     const editBtn = overlay.querySelector('#doc-edit-toggle');
     const saveBtn = overlay.querySelector('#doc-save');
 
+    function saveDocxProgress() {
+      const maxScroll = Math.max(0, shell.scrollHeight - shell.clientHeight);
+      const pos = maxScroll > 0 ? Math.round((shell.scrollTop / maxScroll) * 1000) : 0;
+      const pct = maxScroll > 0 ? Math.min(1, shell.scrollTop / maxScroll) : (docData.paragraphs?.length ? 1 : 0);
+      ctx.saveProgress(item.id, pos, 1000, pct);
+    }
+
     function renderDoc() {
       const paras = docData.paragraphs || [];
       const tables = docData.tables || [];
+      const blocks = Array.isArray(docData.blocks) && docData.blocks.length ? docData.blocks : null;
       if (editMode) {
         shell.innerHTML = paras.map((p, i) =>
           `<textarea class="docx-para-input ${p.isHeading ? 'heading' : ''}" data-pidx="${i}">${escHtml(p.text)}</textarea>`
         ).join('');
+      } else if (blocks) {
+        shell.innerHTML = blocks.map(b => {
+          if (b.type === 'image' && b.mediaName) {
+            return `<figure style="margin:12px 0;text-align:center;"><img class="docx-inline-img" src="${docxMediaUrl(b.mediaName)}" alt="" loading="lazy" /></figure>`;
+          }
+          if (b.type === 'table' && Array.isArray(b.rows)) {
+            return `<table style="width:100%;border-collapse:collapse;margin:14px 0;background:var(--surface);">${
+              b.rows.map(r => `<tr>${r.map(c => `<td style="border:1px solid var(--border);padding:8px;">${escHtml(c)}</td>`).join('')}</tr>`).join('')
+            }</table>`;
+          }
+          const style = `${b.bold ? 'font-weight:700;' : ''}${b.italic ? 'font-style:italic;' : ''}`;
+          return b.isHeading
+            ? `<h2 style="margin:14px 0 6px;${style}">${escHtml(b.text || '')}</h2>`
+            : `<p style="margin:6px 0;line-height:1.8;font-size:16px;${style}">${escHtml(b.text || '')}</p>`;
+        }).join('');
       } else {
         shell.innerHTML = paras.map(p => {
           const style = `${p.bold ? 'font-weight:700;' : ''}${p.italic ? 'font-style:italic;' : ''}`;
@@ -1558,7 +1673,20 @@ window.MyReaderReaders = (() => {
       if (saveBtn) saveBtn.classList.toggle('hidden', !editMode);
     }
 
+    function onDocKey(e) {
+      if (e.key === 'Escape') close();
+    }
+    window.addEventListener('keydown', onDocKey);
+    shell.addEventListener('scroll', () => {
+      if (editMode) return;
+      clearTimeout(docxSaveTimer);
+      docxSaveTimer = setTimeout(saveDocxProgress, 400);
+    }, { passive: true });
+
     function close() {
+      clearTimeout(docxSaveTimer);
+      window.removeEventListener('keydown', onDocKey);
+      if (!editMode) saveDocxProgress();
       overlay.classList.add('hidden');
       overlay.innerHTML = '';
       ctx.onClose();
@@ -1572,18 +1700,28 @@ window.MyReaderReaders = (() => {
         method: 'POST',
         body: JSON.stringify({ paragraphs: updated })
       });
-      docData.paragraphs = docData.paragraphs.map((p, i) => ({ ...p, text: updated[i] ?? p.text }));
+      const data = await ctx.api(`/api/reader/docx/${encodeURIComponent(item.id)}`);
+      docData = data;
       ctx.toast('已保真保存回 .docx 文件');
       editMode = false;
       renderDoc();
     };
 
     try {
-      const docUrl = ctx.remotePeer
+      const docUrl = ctx.vaultPreviewSessionId
+        ? `/api/vault/preview-reader/${encodeURIComponent(ctx.vaultPreviewSessionId)}/docx`
+        : ctx.remotePeer
         ? `/api/lan/proxy/reader/docx?${proxyParams(ctx.remotePeer, item.id)}`
         : `/api/reader/docx/${encodeURIComponent(item.id)}`;
       docData = await ctx.api(docUrl);
       renderDoc();
+      const ratio = Number(item.lastPosition || 0) / 1000;
+      if (ratio > 0) {
+        requestAnimationFrame(() => {
+          const maxScroll = Math.max(0, shell.scrollHeight - shell.clientHeight);
+          shell.scrollTop = Math.round(maxScroll * Math.min(1, ratio));
+        });
+      }
     } catch (err) {
       shell.innerHTML = `<div class="panel-card">DOCX 解析失败：${escHtml(err.message)}</div>`;
     }
@@ -1610,6 +1748,55 @@ window.MyReaderReaders = (() => {
     let resumeSeconds = Number(item.lastPosition || 0) / 1000;
     let automaticRetry = true;
     let closing = false;
+    let activeSubBlobUrl = null;
+    let transcodeProbe = null;
+    let usingTranscode = false;
+
+    function assToVtt(assText) {
+      const lines = String(assText || '').replace(/\r/g, '').split('\n');
+      const cues = [];
+      let fmt = null;
+      const normTime = (raw) => {
+        const m = /^(\d+):(\d{1,2}):(\d{1,2})[.,](\d{1,3})$/.exec(String(raw || '').trim());
+        if (!m) return null;
+        const hh = m[1].padStart(2, '0');
+        const mm = m[2].padStart(2, '0');
+        const ss = m[3].padStart(2, '0');
+        const cs = m[4].length <= 2 ? m[4].padEnd(3, '0') : m[4].slice(0, 3);
+        return `${hh}:${mm}:${ss}.${cs}`;
+      };
+      for (const line of lines) {
+        if (line.startsWith('Format:') && !fmt) {
+          fmt = line.slice(7).split(',').map(s => s.trim().toLowerCase());
+        } else if (line.startsWith('Dialogue:')) {
+          const cols = fmt || ['layer', 'start', 'end', 'style', 'name', 'marginl', 'marginr', 'marginv', 'effect', 'text'];
+          const parts = line.slice(9).trimStart().split(',');
+          const startIdx = Math.max(1, cols.indexOf('start'));
+          const endIdx = Math.max(2, cols.indexOf('end'));
+          const textIdx = cols.indexOf('text') >= 0 ? cols.indexOf('text') : cols.length - 1;
+          const st = normTime(parts[startIdx]);
+          const ed = normTime(parts[endIdx]);
+          const body = parts.slice(textIdx).join(',').replace(/\{\\[^}]*\}/g, '').replace(/\\[nN]/g, '\n').replace(/\\h/g, ' ').trim();
+          if (st && ed && body) cues.push(`${st} --> ${ed}\n${body}`);
+        }
+      }
+      return 'WEBVTT\n\n' + cues.join('\n\n') + '\n';
+    }
+
+    function setTrackSource(srcUrl, label) {
+      if (activeSubBlobUrl && activeSubBlobUrl !== srcUrl) {
+        URL.revokeObjectURL(activeSubBlobUrl);
+        activeSubBlobUrl = null;
+      }
+      video.querySelectorAll('track').forEach(t => t.remove());
+      if (!srcUrl) return;
+      const tr = document.createElement('track');
+      tr.kind = 'subtitles';
+      tr.label = label || '字幕';
+      tr.default = true;
+      tr.src = srcUrl;
+      video.appendChild(tr);
+    }
 
     overlay.innerHTML = `
       <div class="reader-header">
@@ -1617,15 +1804,16 @@ window.MyReaderReaders = (() => {
           <button class="btn sm" id="vid-back">${ctx.icon('chevron-left', 15)} 返回</button>
           <div>
             <div style="font-weight:700;">${escHtml(item.title)}</div>
-            <div class="muted">按住画面可临时以 2x 倍速播放</div>
+            <div class="muted" id="vid-sub">按住画面可临时以 2x 倍速播放</div>
           </div>
         </div>
-        <div style="display:flex;gap:6px;align-items:center;">
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
           <select id="vid-rate" class="select-input" aria-label="播放速度" style="padding:5px 8px;">
             ${rates.map(r => `<option value="${r}" ${r === normalRate ? 'selected' : ''}>${r}x</option>`).join('')}
           </select>
-          <button class="btn sm" id="vid-sub-btn">${ctx.icon('file', 15)} 字幕（SRT / VTT）</button>
-          <input id="vid-sub-input" type="file" accept=".srt,.vtt" hidden />
+          <select id="vid-emb-sub" class="select-input hidden" aria-label="内嵌字幕" style="padding:5px 8px;"></select>
+          <button class="btn sm" id="vid-sub-btn">${ctx.icon('file', 15)} 字幕（SRT / VTT / ASS）</button>
+          <input id="vid-sub-input" type="file" accept=".srt,.vtt,.ass,.ssa" hidden />
           <button class="btn sm" id="vid-pip">${ctx.icon('external-link', 15)} 画中画</button>
         </div>
       </div>
@@ -1643,12 +1831,40 @@ window.MyReaderReaders = (() => {
     const pill2x = overlay.querySelector('#vid-2x-pill');
     const rateSel = overlay.querySelector('#vid-rate');
     const subInput = overlay.querySelector('#vid-sub-input');
+    const embSubSel = overlay.querySelector('#vid-emb-sub');
+    const subHint = overlay.querySelector('#vid-sub');
     const retryPanel = overlay.querySelector('.video-retry');
+
+    const localStreamBase = (!overrideUrl && !ctx.remotePeer && !ctx.vaultPreviewSessionId)
+      ? `/api/reader/video/${encodeURIComponent(item.id)}/stream`
+      : '';
 
     video.addEventListener('loadedmetadata', () => {
       video.playbackRate = normalRate;
-      if (resumeSeconds > 2 && resumeSeconds < video.duration - 3) {
+      if (!usingTranscode && resumeSeconds > 2 && video.duration > 0 && resumeSeconds < video.duration - 3) {
         video.currentTime = resumeSeconds;
+      }
+    });
+
+    video.addEventListener('error', () => {
+      if (closing) return;
+      if (localStreamBase && !usingTranscode && transcodeProbe?.ffmpegAvailable) {
+        usingTranscode = true;
+        const startAt = Math.max(0, video.currentTime || resumeSeconds || 0);
+        subHint.textContent = '已自动切换实时转码兼容流 · 按住画面 2x 倍速';
+        video.src = `${localStreamBase}?start=${encodeURIComponent(startAt.toFixed(1))}`;
+        video.load();
+        return;
+      }
+      if (retryPanel) {
+        if (automaticRetry && [MediaError.MEDIA_ERR_ABORTED, MediaError.MEDIA_ERR_NETWORK].includes(video.error?.code)) {
+          automaticRetry = false;
+          if (video.currentTime > 0) resumeSeconds = video.currentTime;
+          retryPanel.classList.add('hidden');
+          video.load();
+        } else {
+          retryPanel.classList.remove('hidden');
+        }
       }
     });
 
@@ -1662,19 +1878,45 @@ window.MyReaderReaders = (() => {
         automaticRetry = true;
         retryPanel.classList.add('hidden');
       });
-      video.addEventListener('error', () => {
-        if (closing) return;
-        // Normal Range cancellations fire abort, while a terminal MediaError needs a reload.
-        if (automaticRetry && [MediaError.MEDIA_ERR_ABORTED, MediaError.MEDIA_ERR_NETWORK].includes(video.error?.code)) {
-          automaticRetry = false;
-          retry();
-        } else retryPanel.classList.remove('hidden');
-      });
       retryPanel.querySelector('button').onclick = retry;
     }
     video.defaultPlaybackRate = normalRate;
     video.playbackRate = normalRate;
     video.src = url;
+
+    if (!overrideUrl && !ctx.remotePeer && !ctx.vaultPreviewSessionId) {
+      ctx.api(`/api/reader/video/${encodeURIComponent(item.id)}/probe`).then(probe => {
+        if (closing) return;
+        transcodeProbe = probe;
+        if (probe.needsTranscode && probe.ffmpegAvailable && !usingTranscode) {
+          usingTranscode = true;
+          const startAt = resumeSeconds > 2 ? resumeSeconds : 0;
+          subHint.textContent = `ffmpeg 实时转码（${probe.strategy}） · 按住画面 2x 倍速`;
+          video.src = startAt > 0
+            ? `${localStreamBase}?start=${encodeURIComponent(startAt.toFixed(1))}`
+            : localStreamBase;
+          video.load();
+        }
+        const subs = Array.isArray(probe.subtitleTracks) ? probe.subtitleTracks : [];
+        if (subs.length && probe.ffmpegAvailable) {
+          embSubSel.innerHTML = `<option value="">内嵌字幕（关闭）</option>` + subs.map(s => {
+            const label = [s.title, s.language, s.codec].filter(Boolean).join(' · ') || `轨道 ${s.index + 1}`;
+            return `<option value="${s.index}">${escHtml(label)}</option>`;
+          }).join('');
+          embSubSel.classList.remove('hidden');
+        }
+      }).catch(() => {});
+    }
+
+    embSubSel.onchange = () => {
+      const val = embSubSel.value;
+      if (!val) {
+        setTrackSource('', '');
+        return;
+      }
+      const subUrl = `/api/reader/video/${encodeURIComponent(item.id)}/subtitle/${encodeURIComponent(val)}`;
+      setTrackSource(subUrl, embSubSel.selectedOptions?.[0]?.textContent || '内嵌字幕');
+    };
 
     const saveTimer = setInterval(() => {
       if ((!overrideUrl || ctx.remotePeer) && video.duration > 0) {
@@ -1727,17 +1969,15 @@ window.MyReaderReaders = (() => {
       const f = subInput.files?.[0];
       if (!f) return;
       let text = await f.text();
-      if (f.name.toLowerCase().endsWith('.srt')) {
+      const lower = f.name.toLowerCase();
+      if (lower.endsWith('.srt')) {
         text = 'WEBVTT\n\n' + text.replace(/\r/g, '').replace(/(\d\d:\d\d:\d\d),(\d\d\d)/g, '$1.$2');
+      } else if (lower.endsWith('.ass') || lower.endsWith('.ssa')) {
+        text = assToVtt(text);
       }
       const vttUrl = URL.createObjectURL(new Blob([text], { type: 'text/vtt' }));
-      video.querySelectorAll('track').forEach(t => t.remove());
-      const tr = document.createElement('track');
-      tr.kind = 'subtitles';
-      tr.label = f.name;
-      tr.default = true;
-      tr.src = vttUrl;
-      video.appendChild(tr);
+      setTrackSource(vttUrl, f.name);
+      activeSubBlobUrl = vttUrl;
       ctx.toast(`已加载字幕：${f.name}`);
     };
 
@@ -1761,6 +2001,11 @@ window.MyReaderReaders = (() => {
       if ((!overrideUrl || ctx.remotePeer) && video.duration > 0) {
         ctx.saveProgress(item.id, Math.floor(video.currentTime * 1000), Math.floor(video.duration * 1000), video.currentTime / video.duration);
       }
+      if (activeSubBlobUrl) {
+        URL.revokeObjectURL(activeSubBlobUrl);
+        activeSubBlobUrl = null;
+      }
+      video.querySelectorAll('track').forEach(t => t.remove());
       video.pause();
       video.removeAttribute('src');
       video.load();
@@ -1782,8 +2027,17 @@ window.MyReaderReaders = (() => {
     let totalPages = Math.max(1, Number(item.totalUnits || 1));
     let currentPage = Math.max(0, Number(item.lastPosition || 0));
     let dualSpread = window.innerWidth >= 1080;
+    let coverAlone = true;
+    let webtoonMode = false;
     let rtlManga = true;
     let scale = 1.0;
+    let panX = 0;
+    let panY = 0;
+    let dragging = false;
+    let dragOriginX = 0;
+    let dragOriginY = 0;
+    let dragStartPanX = 0;
+    let dragStartPanY = 0;
 
     overlay.innerHTML = `
       <div class="reader-header">
@@ -1791,13 +2045,18 @@ window.MyReaderReaders = (() => {
           <button class="btn sm" id="cm-back">← 返回</button>
           <div style="min-width:0;">
             <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escHtml(item.title)}</div>
-            <div class="muted" id="cm-sub">正在索引漫画压缩包…</div>
+            <div class="muted" id="cm-sub">正在索引漫画…</div>
           </div>
         </div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
           <button class="btn sm primary" id="cm-rtl">日漫右→左</button>
           <button class="btn sm" id="cm-dual">${ctx.icon(dualSpread ? 'book' : 'file', 15)} ${dualSpread ? '双页对开' : '单页模式'}</button>
-          <button class="btn sm" id="cm-bm">${ctx.icon('bookmark', 15)} 书签</button>
+          <button class="btn sm ${coverAlone ? 'primary' : ''}" id="cm-cover-alone">封面单页</button>
+          <button class="btn sm" id="cm-webtoon">${ctx.icon('list', 15)} 条漫下拉</button>
+          <button class="btn sm" id="cm-zoom-out" aria-label="缩小">−</button>
+          <button class="btn sm" id="cm-zoom-reset" aria-label="重置缩放">100%</button>
+          <button class="btn sm" id="cm-zoom-in" aria-label="放大">+</button>
+          <button class="btn sm" id="cm-bm" ${ctx.vaultPreviewSessionId || ctx.remotePeer ? 'hidden' : ''}>${ctx.icon('bookmark', 15)} 书签</button>
         </div>
       </div>
       <div class="reader-body">
@@ -1823,7 +2082,9 @@ window.MyReaderReaders = (() => {
     const subEl = overlay.querySelector('#cm-sub');
     const lblEl = overlay.querySelector('#cm-lbl');
     const slider = overlay.querySelector('#cm-slider');
-    const pageUrl = (idx) => ctx.remotePeer
+    const pageUrl = (idx) => ctx.vaultPreviewSessionId
+      ? `/api/vault/preview-reader/${encodeURIComponent(ctx.vaultPreviewSessionId)}/comic/page/${idx}`
+      : ctx.remotePeer
       ? `/api/lan/proxy/reader/comic/page/${idx}?${proxyParams(ctx.remotePeer, item.id)}`
       : `/api/reader/comic/${encodeURIComponent(item.id)}/page/${idx}`;
 
@@ -1836,18 +2097,84 @@ window.MyReaderReaders = (() => {
       });
     }
 
+    function applyComicTransform() {
+      const target = stage.querySelector('.comic-spread-row, .comic-stage-webtoon');
+      if (target) {
+        target.style.transform = scale > 1.01
+          ? `translate3d(${panX.toFixed(1)}px, ${panY.toFixed(1)}px, 0) scale(${scale.toFixed(2)})`
+          : 'none';
+      }
+      const resetBtn = overlay.querySelector('#cm-zoom-reset');
+      if (resetBtn) resetBtn.textContent = `${Math.round(scale * 100)}%`;
+      viewport.style.cursor = scale > 1.05 ? (dragging ? 'grabbing' : 'grab') : '';
+    }
+
+    function setComicZoom(nextScale) {
+      scale = Math.max(1.0, Math.min(4.0, Number(nextScale) || 1.0));
+      if (scale <= 1.02) {
+        scale = 1.0;
+        panX = 0;
+        panY = 0;
+      }
+      applyComicTransform();
+    }
+
+    function comicStepCount(page) {
+      if (!dualSpread || webtoonMode) return 1;
+      if (coverAlone && page === 0) return 1;
+      return page + 1 < totalPages ? 2 : 1;
+    }
+
+    function comicHasSecondPage(page) {
+      if (!dualSpread || webtoonMode || page + 1 >= totalPages) return false;
+      if (coverAlone && page === 0) return false;
+      return true;
+    }
+
     function renderComic() {
       currentPage = Math.max(0, Math.min(currentPage, Math.max(0, totalPages - 1)));
-      const hasSecond = dualSpread && currentPage + 1 < totalPages;
-      const urls = hasSecond
-        ? (rtlManga ? [pageUrl(currentPage + 1), pageUrl(currentPage)] : [pageUrl(currentPage), pageUrl(currentPage + 1)])
-        : [pageUrl(currentPage)];
+      panX = 0;
+      panY = 0;
+      if (webtoonMode) {
+        const imgs = Array.from({ length: totalPages }, (_, i) =>
+          `<img src="${pageUrl(i)}" data-cpage="${i}" loading="lazy" alt="第 ${i + 1} 页" />`
+        ).join('');
+        stage.innerHTML = `<div class="comic-stage-webtoon" id="cm-webtoon-list">${imgs}</div>`;
+        const list = stage.querySelector('#cm-webtoon-list');
+        if (list) {
+          const targetImg = list.querySelector(`[data-cpage="${currentPage}"]`);
+          targetImg?.scrollIntoView({ behavior: 'auto', block: 'start' });
+          list.addEventListener('scroll', () => {
+            const top = list.scrollTop + 40;
+            for (const im of list.querySelectorAll('img[data-cpage]')) {
+              if (im.offsetTop + im.offsetHeight >= top) {
+                const idx = Number(im.dataset.cpage || 0);
+                if (idx !== currentPage) {
+                  currentPage = idx;
+                  subEl.textContent = `第 ${currentPage + 1} / ${totalPages} 页 · 条漫下拉模式`;
+                  lblEl.textContent = `${currentPage + 1} / ${totalPages}`;
+                  slider.value = String(currentPage);
+                  ctx.saveProgress(item.id, currentPage, totalPages, (currentPage + 1) / Math.max(1, totalPages));
+                }
+                break;
+              }
+            }
+          }, { passive: true });
+        }
+        subEl.textContent = `第 ${currentPage + 1} / ${totalPages} 页 · 条漫下拉模式`;
+      } else {
+        const hasSecond = comicHasSecondPage(currentPage);
+        const urls = hasSecond
+          ? (rtlManga ? [pageUrl(currentPage + 1), pageUrl(currentPage)] : [pageUrl(currentPage), pageUrl(currentPage + 1)])
+          : [pageUrl(currentPage)];
 
-      stage.innerHTML = `<div class="comic-spread-row ${hasSecond ? '' : 'single'}">${
-        urls.map(u => `<img src="${u}" alt="" />`).join('')
-      }</div>`;
+        stage.innerHTML = `<div class="comic-spread-row ${hasSecond ? '' : 'single'}">${
+          urls.map(u => `<img src="${u}" alt="" />`).join('')
+        }</div>`;
+        subEl.textContent = `第 ${currentPage + 1} / ${totalPages} 页 · ${rtlManga ? '日漫右→左' : '常规左→右'} · 零解压直读`;
+      }
+      applyComicTransform();
 
-      subEl.textContent = `第 ${currentPage + 1} / ${totalPages} 页 · ${rtlManga ? '日漫右→左' : '常规左→右'} · 零解压直读`;
       lblEl.textContent = `${currentPage + 1} / ${totalPages}`;
       slider.max = String(Math.max(0, totalPages - 1));
       slider.value = String(currentPage);
@@ -1856,15 +2183,22 @@ window.MyReaderReaders = (() => {
     }
 
     function step(delta) {
-      const s = dualSpread ? 2 : 1;
-      const target = currentPage + delta * s;
-      if (target < 0) {
-        if (currentPage > 0) { currentPage = 0; renderComic(); }
-        else ctx.toast('已是第一页');
+      if (webtoonMode) return;
+      if (delta > 0) {
+        const target = currentPage + comicStepCount(currentPage);
+        if (target >= totalPages) { ctx.toast('已是最后一页'); return; }
+        currentPage = target;
+        renderComic();
         return;
       }
-      if (target >= totalPages) { ctx.toast('已是最后一页'); return; }
-      currentPage = target;
+      if (currentPage <= 0) { ctx.toast('已是第一页'); return; }
+      if (!dualSpread) {
+        currentPage = Math.max(0, currentPage - 1);
+      } else if (coverAlone && currentPage === 1) {
+        currentPage = 0;
+      } else {
+        currentPage = Math.max(coverAlone ? 1 : 0, currentPage - 2);
+      }
       renderComic();
     }
 
@@ -1873,19 +2207,63 @@ window.MyReaderReaders = (() => {
       stage,
       onNext: () => step(1),
       onPrev: () => step(-1),
-      isEnabled: () => scale <= 1.05,
+      isEnabled: () => !webtoonMode && scale <= 1.05,
       isRtl: () => rtlManga
     });
+
+    function onViewportWheel(e) {
+      if (!e.ctrlKey && Math.abs(e.deltaY) < 4) return;
+      if (e.ctrlKey || scale > 1.05) {
+        e.preventDefault();
+        setComicZoom(scale + (e.deltaY < 0 ? 0.2 : -0.2));
+      }
+    }
+    function onViewportDblClick() {
+      setComicZoom(scale > 1.05 ? 1.0 : 2.0);
+    }
+    function onPointerDown(e) {
+      if (scale <= 1.05 || e.button !== 0) return;
+      dragging = true;
+      dragOriginX = e.clientX;
+      dragOriginY = e.clientY;
+      dragStartPanX = panX;
+      dragStartPanY = panY;
+      applyComicTransform();
+    }
+    function onPointerMove(e) {
+      if (!dragging) return;
+      panX = dragStartPanX + (e.clientX - dragOriginX);
+      panY = dragStartPanY + (e.clientY - dragOriginY);
+      applyComicTransform();
+    }
+    function onPointerUp() {
+      if (!dragging) return;
+      dragging = false;
+      applyComicTransform();
+    }
+    viewport.addEventListener('wheel', onViewportWheel, { passive: false });
+    viewport.addEventListener('dblclick', onViewportDblClick);
+    viewport.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
 
     function onKey(e) {
       if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') { e.preventDefault(); step(rtlManga ? -1 : 1); }
       else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); step(rtlManga ? 1 : -1); }
+      else if (e.key === '+' || e.key === '=') setComicZoom(scale + 0.25);
+      else if (e.key === '-') setComicZoom(scale - 0.25);
+      else if (e.key === '0') setComicZoom(1.0);
       else if (e.key === 'Escape') close();
     }
     window.addEventListener('keydown', onKey);
 
     function close() {
       cleanupSwipe();
+      viewport.removeEventListener('wheel', onViewportWheel);
+      viewport.removeEventListener('dblclick', onViewportDblClick);
+      viewport.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('keydown', onKey);
       overlay.classList.add('hidden');
       overlay.innerHTML = '';
@@ -1907,6 +2285,19 @@ window.MyReaderReaders = (() => {
       e.currentTarget.innerHTML = `${ctx.icon(dualSpread ? 'book' : 'file', 15)} ${dualSpread ? '双页对开' : '单页模式'}`;
       renderComic();
     };
+    overlay.querySelector('#cm-cover-alone').onclick = (e) => {
+      coverAlone = !coverAlone;
+      e.currentTarget.classList.toggle('primary', coverAlone);
+      renderComic();
+    };
+    overlay.querySelector('#cm-webtoon').onclick = (e) => {
+      webtoonMode = !webtoonMode;
+      e.currentTarget.classList.toggle('primary', webtoonMode);
+      renderComic();
+    };
+    overlay.querySelector('#cm-zoom-out').onclick = () => setComicZoom(scale - 0.25);
+    overlay.querySelector('#cm-zoom-reset').onclick = () => setComicZoom(1.0);
+    overlay.querySelector('#cm-zoom-in').onclick = () => setComicZoom(scale + 0.25);
     overlay.querySelector('#cm-bm').onclick = async () => {
       await ctx.api(`/api/bookmarks/${encodeURIComponent(item.id)}`, {
         method: 'POST',
@@ -1916,7 +2307,9 @@ window.MyReaderReaders = (() => {
     };
 
     try {
-      const comicUrl = ctx.remotePeer
+      const comicUrl = ctx.vaultPreviewSessionId
+        ? `/api/vault/preview-reader/${encodeURIComponent(ctx.vaultPreviewSessionId)}/comic`
+        : ctx.remotePeer
         ? `/api/lan/proxy/reader/comic?${proxyParams(ctx.remotePeer, item.id)}`
         : `/api/reader/comic/${encodeURIComponent(item.id)}`;
       const meta = await ctx.api(comicUrl);
@@ -1927,6 +2320,122 @@ window.MyReaderReaders = (() => {
     }
   }
 
+  /* =======================================================================
+     8. AUDIOBOOK / AUDIO STREAM PLAYER
+     ======================================================================= */
+  function openAudioPlayer(item, ctx, overrideUrl = null) {
+    const overlay = ctx.overlay;
+    overlay.classList.remove('hidden');
+
+    const url = overrideUrl || (
+      ctx.remotePeer
+        ? `/api/lan/proxy/file?${proxyParams(ctx.remotePeer, item.id)}`
+        : `/api/file/${encodeURIComponent(item.id)}`
+    );
+    const storedRate = Number(ctx.getSettings().videoSpeed ?? localStorage.getItem(VIDEO_SPEED_KEY));
+    let normalRate = [0.5, 0.75, 1, 1.25, 1.5, 2].includes(storedRate) ? storedRate : 1;
+    let resumeSec = Number(item.lastPosition || 0) / 1000;
+    let closing = false;
+
+    const fmtTime = (sec) => {
+      const s = Math.max(0, Math.floor(sec || 0));
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const rem = s % 60;
+      return h > 0
+        ? `${h}:${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`
+        : `${m}:${String(rem).padStart(2, '0')}`;
+    };
+
+    overlay.innerHTML = `
+      <div class="reader-header">
+        <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+          <button class="btn sm" id="aud-back">${ctx.icon('chevron-left', 15)} 返回</button>
+          <div style="min-width:0;">
+            <div style="font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(item.title)}</div>
+            <div class="muted" id="aud-sub">有声书播放 · 进度自动保存</div>
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <select id="aud-rate" class="select-input" aria-label="播放速度" style="padding:5px 8px;">
+            ${[0.5, 0.75, 1, 1.25, 1.5, 2].map(r => `<option value="${r}" ${r === normalRate ? 'selected' : ''}>${r}x</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <div class="audio-player-shell">
+        <div class="panel-card audio-player-card">
+          <div class="audio-cover-badge">${ctx.icon('play', 34)}</div>
+          <h2 style="margin:12px 0 4px;text-align:center;">${escHtml(item.title)}</h2>
+          <div class="muted" id="aud-time" style="margin-bottom:14px;">0:00 / 0:00</div>
+          <audio id="aud-el" controls autoplay preload="metadata" style="width:100%;"></audio>
+          <div style="display:flex;gap:10px;justify-content:center;margin-top:14px;">
+            <button class="btn sm" id="aud-rw">${ctx.icon('chevron-left', 15)} 后退 15s</button>
+            <button class="btn sm primary" id="aud-ff">快进 15s ${ctx.icon('chevron-right', 15)}</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const audio = overlay.querySelector('#aud-el');
+    const timeEl = overlay.querySelector('#aud-time');
+    const rateSel = overlay.querySelector('#aud-rate');
+
+    function syncTime() {
+      timeEl.textContent = `${fmtTime(audio.currentTime)} / ${fmtTime(audio.duration)}`;
+    }
+
+    audio.addEventListener('loadedmetadata', () => {
+      audio.playbackRate = normalRate;
+      if (resumeSec > 2 && audio.duration > 0 && resumeSec < audio.duration - 2) {
+        audio.currentTime = resumeSec;
+      }
+      syncTime();
+    });
+    audio.addEventListener('timeupdate', syncTime);
+    audio.defaultPlaybackRate = normalRate;
+    audio.playbackRate = normalRate;
+    audio.src = url;
+
+    const saveTimer = setInterval(() => {
+      if (!closing && (!overrideUrl || ctx.remotePeer) && audio.duration > 0) {
+        ctx.saveProgress(item.id, Math.floor(audio.currentTime * 1000), Math.floor(audio.duration * 1000), audio.currentTime / audio.duration);
+      }
+    }, 5000);
+
+    rateSel.onchange = () => {
+      normalRate = Number(rateSel.value) || 1;
+      audio.defaultPlaybackRate = normalRate;
+      audio.playbackRate = normalRate;
+      ctx.updateSettings({ videoSpeed: normalRate }).catch(() => {});
+    };
+    overlay.querySelector('#aud-rw').onclick = () => { audio.currentTime = Math.max(0, audio.currentTime - 15); };
+    overlay.querySelector('#aud-ff').onclick = () => { audio.currentTime = Math.min(audio.duration || 0, audio.currentTime + 15); };
+
+    function onKey(e) {
+      if (e.key === 'Escape') close();
+      else if (e.key === ' ') { e.preventDefault(); if (audio.paused) audio.play(); else audio.pause(); }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); audio.currentTime = Math.max(0, audio.currentTime - 15); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); audio.currentTime = Math.min(audio.duration || 0, audio.currentTime + 15); }
+    }
+    window.addEventListener('keydown', onKey);
+
+    function close() {
+      closing = true;
+      clearInterval(saveTimer);
+      window.removeEventListener('keydown', onKey);
+      if ((!overrideUrl || ctx.remotePeer) && audio.duration > 0) {
+        ctx.saveProgress(item.id, Math.floor(audio.currentTime * 1000), Math.floor(audio.duration * 1000), audio.currentTime / audio.duration);
+      }
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+      overlay.classList.add('hidden');
+      overlay.innerHTML = '';
+      ctx.onClose();
+    }
+    overlay.querySelector('#aud-back').onclick = close;
+  }
+
   return {
     openTextReader,
     openPdfReader,
@@ -1934,6 +2443,7 @@ window.MyReaderReaders = (() => {
     openPptxReader,
     openDocxReader,
     openVideoPlayer,
-    openComicReader
+    openComicReader,
+    openAudioPlayer
   };
 })();

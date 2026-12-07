@@ -1,18 +1,23 @@
 /**
  * MyReader Zero-Knowledge Chunked AES-256-GCM Engine (WebCrypto)
- * 100% binary compatible with Android's `ChunkedAesCrypto.kt` (`MRV1` format):
- *   Header (24 bytes):
- *     [0..3]   ASCII "MRV1"
- *     [4..7]   int32 BE chunkSize (default 65536)
- *     [8..15]  int64 BE plaintextLength
- *     [16..23] 8-byte random baseNonce
- *   Chunk i:
- *     12-byte IV = baseNonce (8B) || int32 BE chunkIndex (4B)
- *     AES-256-GCM ciphertext + 16-byte auth tag
+ * Supports:
+ * - Legacy `MRV1` (24-byte header, no GCM AAD) for seamless backward compatibility
+ * - `MRV2` (24-byte header, header authenticated as GCM AAD) for all new encryptions
+ *
+ * Header (24 bytes):
+ *   [0..3]   ASCII "MRV1" or "MRV2"
+ *   [4..7]   int32 BE chunkSize (default 65536)
+ *   [8..15]  int64 BE plaintextLength
+ *   [16..23] 8-byte random baseNonce
+ * Chunk i:
+ *   12-byte IV = baseNonce (8B) || int32 BE chunkIndex (4B)
+ *   AES-256-GCM ciphertext + 16-byte auth tag (with 24-byte header as AAD for MRV2)
  */
-window.MyReaderVaultCrypto = (() => {
-  const MAGIC = new Uint8Array([0x4d, 0x52, 0x56, 0x31]); // "MRV1"
+(typeof window !== 'undefined' ? window : globalThis).MyReaderVaultCrypto = (() => {
+  const MAGIC_V1 = new Uint8Array([0x4d, 0x52, 0x56, 0x31]); // "MRV1"
+  const MAGIC_V2 = new Uint8Array([0x4d, 0x52, 0x56, 0x32]); // "MRV2"
   const HEADER_SIZE = 24;
+  const ANDROID_HEADER_SIZE = 32;
   const GCM_TAG_LEN = 16;
   const DEFAULT_CHUNK_SIZE = 64 * 1024;
   const PBKDF2_ITERATIONS = 120000;
@@ -60,6 +65,29 @@ window.MyReaderVaultCrypto = (() => {
     );
   }
 
+  async function deriveLanKeys(passphrase) {
+    const encoder = new TextEncoder();
+    const material = await crypto.subtle.importKey('raw', encoder.encode(passphrase.trim()), 'PBKDF2', false, ['deriveBits']);
+    const params = { name: 'PBKDF2', salt: encoder.encode('MyReader.LanVault.Session.v2'),
+      iterations: 65536, hash: 'SHA-256' };
+    const bits = await crypto.subtle.deriveBits(params, material, 256);
+    try {
+      return {
+        key: await crypto.subtle.importKey('raw', bits, 'AES-GCM', false, ['decrypt']),
+        authKey: await crypto.subtle.importKey('raw', bits, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+      };
+    } finally {
+      new Uint8Array(bits).fill(0);
+    }
+  }
+
+  async function lanAuthHeaders(authKey, path, method = 'GET') {
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const message = new TextEncoder().encode(`MYREADER_LAN_VAULT_V2:${method}:${path}:${timestamp}`);
+    const tag = await crypto.subtle.sign('HMAC', authKey, message);
+    return { 'X-Vault-Timestamp': timestamp, 'X-Vault-Auth': toBase64(new Uint8Array(tag)) };
+  }
+
   async function computeVerifier(key, saltBytes) {
     const iv = new Uint8Array(12);
     iv.set(saltBytes.slice(0, 12));
@@ -80,6 +108,15 @@ window.MyReaderVaultCrypto = (() => {
   }
 
   function buildChunkIv(baseNonce8, chunkIndex) {
+    if (baseNonce8.length === 12) {
+      const nonce = baseNonce8.slice();
+      let index = BigInt(chunkIndex);
+      for (let i = 11; i >= 4; i--) {
+        nonce[i] ^= Number(index & 255n);
+        index >>= 8n;
+      }
+      return nonce;
+    }
     const iv = new Uint8Array(12);
     iv.set(baseNonce8, 0);
     const view = new DataView(iv.buffer);
@@ -87,31 +124,66 @@ window.MyReaderVaultCrypto = (() => {
     return iv;
   }
 
-  function parseHeader(headerBytes) {
-    if (headerBytes.byteLength < HEADER_SIZE) {
-      throw new Error('无效的 MRV1 加密头部');
+  function parseHeader(headerBytes, androidMrv1 = false) {
+    const headerSize = androidMrv1 ? ANDROID_HEADER_SIZE : HEADER_SIZE;
+    if (headerBytes.byteLength < headerSize) {
+      throw new Error('无效的 MRV 加密头部');
     }
-    const u8 = new Uint8Array(headerBytes);
-    for (let i = 0; i < 4; i++) {
-      if (u8[i] !== MAGIC[i]) throw new Error('文件不是有效的 MRV1 加密格式');
+    const rawHeader = new Uint8Array(headerBytes).slice(0, headerSize);
+    const isV1 = MAGIC_V1.every((b, i) => rawHeader[i] === b);
+    const isV2 = MAGIC_V2.every((b, i) => rawHeader[i] === b);
+    if ((!isV1 && !isV2) || (androidMrv1 && !isV1)) {
+      throw new Error('文件不是有效的 MRV 加密格式');
     }
-    const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const view = new DataView(rawHeader.buffer, rawHeader.byteOffset, rawHeader.byteLength);
     const chunkSize = view.getUint32(4, false);
+    if (!chunkSize || chunkSize > 1024 * 1024) throw new Error('无效的加密分块大小');
     const hi = view.getUint32(8, false);
     const lo = view.getUint32(12, false);
     const plaintextLength = hi * 4294967296 + lo;
-    const baseNonce = u8.slice(16, 24);
-    return { chunkSize, plaintextLength, baseNonce };
+    if (!Number.isSafeInteger(plaintextLength)) throw new Error('无效的加密文件大小');
+    const baseNonce = rawHeader.slice(16, androidMrv1 ? 28 : 24);
+    const flags = androidMrv1 ? view.getUint32(28, false) : 0;
+    if (androidMrv1 && flags > 1) throw new Error('不支持的 MRV1 加密头部');
+    return {
+      version: isV2 ? 2 : 1,
+      usesHeaderAad: isV2 || flags === 1,
+      headerSize,
+      androidMrv1,
+      chunkSize,
+      plaintextLength,
+      baseNonce,
+      rawHeader
+    };
+  }
+
+  async function encryptMetadata(obj, key) {
+    const iv = randomBytes(12);
+    const plain = new TextEncoder().encode(JSON.stringify(obj));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain));
+    const packed = new Uint8Array(12 + ct.length);
+    packed.set(iv, 0);
+    packed.set(ct, 12);
+    return toBase64(packed);
+  }
+
+  async function decryptMetadata(b64, key) {
+    const packed = fromBase64(b64);
+    if (packed.length < 28) throw new Error('无效的加密元数据');
+    const iv = packed.subarray(0, 12);
+    const ct = packed.subarray(12);
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+    return JSON.parse(new TextDecoder().decode(plain));
   }
 
   /**
-   * Encrypts an ArrayBuffer or File/Blob into an MRV1 chunked Blob in 64KB chunks.
+   * Encrypts an ArrayBuffer or File/Blob into an MRV2 chunked Blob (header-authenticated) in 64KB chunks.
    */
   async function encryptBlob(fileOrBlob, key, onProgress) {
     const total = fileOrBlob.size;
     const baseNonce = randomBytes(8);
     const header = new Uint8Array(HEADER_SIZE);
-    header.set(MAGIC, 0);
+    header.set(MAGIC_V2, 0);
     const hView = new DataView(header.buffer);
     hView.setUint32(4, DEFAULT_CHUNK_SIZE, false);
     hView.setUint32(8, Math.floor(total / 4294967296), false);
@@ -126,7 +198,11 @@ window.MyReaderVaultCrypto = (() => {
       const end = Math.min(offset + DEFAULT_CHUNK_SIZE, total);
       const plainBuf = await fileOrBlob.slice(offset, end).arrayBuffer();
       const iv = buildChunkIv(baseNonce, chunkIndex);
-      const encBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plainBuf);
+      const encBuf = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv, additionalData: header },
+        key,
+        plainBuf
+      );
       parts.push(new Uint8Array(encBuf));
       offset = end;
       chunkIndex++;
@@ -138,11 +214,12 @@ window.MyReaderVaultCrypto = (() => {
   }
 
   /**
-   * Decrypts an MRV1 ArrayBuffer (or fetches from URL) back to a Blob with target MIME type.
+   * Decrypts an MRV1 or MRV2 ArrayBuffer back to a Blob with target MIME type.
    */
   async function decryptArrayBuffer(buffer, key, mimeType = 'application/octet-stream', onProgress) {
     const u8 = new Uint8Array(buffer);
-    const { chunkSize, plaintextLength, baseNonce } = parseHeader(u8.subarray(0, HEADER_SIZE));
+    const hdr = parseHeader(u8.subarray(0, HEADER_SIZE));
+    const { chunkSize, plaintextLength, baseNonce, usesHeaderAad, rawHeader } = hdr;
     const encChunkFull = chunkSize + GCM_TAG_LEN;
     const totalChunks = plaintextLength === 0 ? 1 : Math.ceil(plaintextLength / chunkSize);
 
@@ -156,7 +233,8 @@ window.MyReaderVaultCrypto = (() => {
       const encLen = expectedPlain + GCM_TAG_LEN;
       const slice = u8.subarray(readPos, readPos + encLen);
       const iv = buildChunkIv(baseNonce, i);
-      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, slice);
+      const alg = usesHeaderAad ? { name: 'AES-GCM', iv, additionalData: rawHeader } : { name: 'AES-GCM', iv };
+      const plain = await crypto.subtle.decrypt(alg, key, slice);
       outParts.push(new Uint8Array(plain));
       readPos += encLen;
       if (onProgress && (i % 16 === 0 || i === totalChunks - 1)) {
@@ -166,6 +244,68 @@ window.MyReaderVaultCrypto = (() => {
     }
 
     return new Blob(outParts, { type: mimeType });
+  }
+
+  async function fetchRangeBytes(url, start, endInclusive, lanAuth) {
+    const auth = lanAuth ? await lanAuthHeaders(lanAuth.authKey, lanAuth.path) : {};
+    const res = await fetch(url, { headers: { ...auth, Range: `bytes=${start}-${endInclusive}` } });
+    const range = res.headers.get('Content-Range')?.match(/^bytes (\d+)-(\d+)\/\d+$/);
+    if (res.status !== 206 || !range || Number(range[1]) !== start || Number(range[2]) !== endInclusive) {
+      throw new Error(`无效的加密文件范围响应 (HTTP ${res.status})`);
+    }
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.length !== endInclusive - start + 1) throw new Error('加密文件范围不完整');
+    return bytes;
+  }
+
+  async function fetchHeader(url, lanAuth) {
+    const bytes = await fetchRangeBytes(url, 0, (lanAuth ? ANDROID_HEADER_SIZE : HEADER_SIZE) - 1, lanAuth);
+    return parseHeader(bytes, Boolean(lanAuth));
+  }
+
+  /**
+   * Streams and decrypts an encrypted blob in bounded ~512KB Range batches without buffering the entire ciphertext in RAM.
+   */
+  async function decryptChunkedToCallback(url, key, onChunk, onProgress, lanAuth) {
+    const hdr = await fetchHeader(url, lanAuth);
+    const { chunkSize, plaintextLength, baseNonce, usesHeaderAad, rawHeader, headerSize } = hdr;
+    if (plaintextLength === 0) {
+      if (hdr.androidMrv1) return hdr;
+      const zeroIv = buildChunkIv(baseNonce, 0);
+      const zeroEnd = HEADER_SIZE + GCM_TAG_LEN - 1;
+      const zeroEnc = await fetchRangeBytes(url, HEADER_SIZE, zeroEnd);
+      const alg = usesHeaderAad ? { name: 'AES-GCM', iv: zeroIv, additionalData: rawHeader } : { name: 'AES-GCM', iv: zeroIv };
+      const plain = new Uint8Array(await crypto.subtle.decrypt(alg, key, zeroEnc));
+      await onChunk(plain, 0, 0);
+      if (onProgress) onProgress(1);
+      return hdr;
+    }
+
+    const totalChunks = Math.ceil(plaintextLength / chunkSize);
+    const stride = chunkSize + GCM_TAG_LEN;
+    const batchSize = 8;
+
+    for (let batchStart = 0; batchStart < totalChunks; batchStart += batchSize) {
+      const batchEnd = Math.min(totalChunks - 1, batchStart + batchSize - 1);
+      const rangeStart = headerSize + batchStart * stride;
+      const lastPlainLen = batchEnd === totalChunks - 1 ? plaintextLength - batchEnd * chunkSize : chunkSize;
+      const rangeEnd = headerSize + batchEnd * stride + lastPlainLen + GCM_TAG_LEN - 1;
+      const buf = await fetchRangeBytes(url, rangeStart, rangeEnd, lanAuth);
+
+      let cursor = 0;
+      for (let idx = batchStart; idx <= batchEnd; idx++) {
+        const expectedPlain = idx === totalChunks - 1 ? plaintextLength - idx * chunkSize : chunkSize;
+        const encLen = expectedPlain + GCM_TAG_LEN;
+        const slice = buf.subarray(cursor, cursor + encLen);
+        cursor += encLen;
+        const iv = buildChunkIv(baseNonce, idx);
+        const alg = usesHeaderAad ? { name: 'AES-GCM', iv, additionalData: rawHeader } : { name: 'AES-GCM', iv };
+        const plain = new Uint8Array(await crypto.subtle.decrypt(alg, key, slice));
+        await onChunk(plain, idx * chunkSize, plaintextLength);
+      }
+      if (onProgress) onProgress((batchEnd + 1) / totalChunks);
+    }
+    return hdr;
   }
 
   /**
@@ -219,14 +359,26 @@ window.MyReaderVaultCrypto = (() => {
   }
 
   return {
+    HEADER_SIZE,
+    GCM_TAG_LEN,
+    DEFAULT_CHUNK_SIZE,
     toBase64,
     fromBase64,
     randomBytes,
     deriveKey,
+    deriveLanKeys,
+    lanAuthHeaders,
     computeVerifier,
     verifyPassphrase,
+    parseHeader,
+    buildChunkIv,
+    encryptMetadata,
+    decryptMetadata,
     encryptBlob,
     decryptArrayBuffer,
+    fetchHeader,
+    fetchRangeBytes,
+    decryptChunkedToCallback,
     makeEncryptedThumbnail
   };
 })();

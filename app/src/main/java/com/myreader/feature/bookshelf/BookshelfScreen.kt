@@ -58,6 +58,7 @@ import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -116,6 +117,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.myreader.core.cloud.GitHubSyncManager
 import com.myreader.core.lan.LanCatalogItem
 import com.myreader.core.lan.LanDiscoveredPeer
@@ -129,6 +131,7 @@ import com.myreader.core.storage.MediaType
 import com.myreader.core.storage.MyReaderDatabase
 import com.myreader.core.tasks.BackgroundTaskManager
 import com.myreader.core.tasks.TaskKind
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 import java.io.File
@@ -207,6 +210,7 @@ fun BookshelfScreen(
     onOpenItem: (LibraryItemEntity) -> Unit,
     onLivePreviewRemoteItem: (baseUrl: String, remote: LanCatalogItem) -> Unit = { _, _ -> },
     onOpenLanSync: () -> Unit = {},
+    onOpenExternalSources: () -> Unit = {},
     onCompressPdf: (LibraryItemEntity) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -346,11 +350,40 @@ fun BookshelfScreen(
         remoteCatalog.map { it.folderTag.ifBlank { "默认书架" }.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
     }
 
-    val filteredItems = remember(allItems, selectedFolder, selectedFilter, searchQuery) {
+    var ftsMatchedIds by remember { mutableStateOf<Set<String>?>(null) }
+    LaunchedEffect(searchQuery, activeRepo, allItems.size) {
+        val trimmed = searchQuery.trim()
+        if (activeRepo != null || trimmed.isEmpty()) {
+            ftsMatchedIds = null
+            return@LaunchedEffect
+        }
+        delay(80L)
+        val ftsQuery = MyReaderDatabase.buildFtsMatchQuery(trimmed)
+        val hits = LinkedHashSet<String>()
+        if (ftsQuery != null) {
+            runCatching { database.libraryDao().searchPublicFts(ftsQuery) }
+                .getOrDefault(emptyList())
+                .forEach { hits.add(it.id) }
+        }
+        val escapedLike = trimmed
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        runCatching { database.libraryDao().searchPublicFallback(escapedLike) }
+            .getOrDefault(emptyList())
+            .forEach { hits.add(it.id) }
+        ftsMatchedIds = hits
+    }
+
+    val filteredItems = remember(allItems, selectedFolder, selectedFilter, searchQuery, ftsMatchedIds) {
+        val trimmed = searchQuery.trim()
         allItems.filter { item ->
             val matchFolder = selectedFolder == null || item.folderTag == selectedFolder
             val matchType = selectedFilter == null || item.resolvedType() == selectedFilter
-            val matchQuery = searchQuery.isBlank() || item.title.contains(searchQuery.trim(), ignoreCase = true)
+            val matchQuery = trimmed.isBlank() ||
+                (ftsMatchedIds?.contains(item.id) == true) ||
+                item.title.contains(trimmed, ignoreCase = true) ||
+                item.folderTag.contains(trimmed, ignoreCase = true)
             matchFolder && matchType && matchQuery
         }
     }
@@ -966,6 +999,15 @@ fun BookshelfScreen(
                             Toast.makeText(context, "已加入后台下载队列", Toast.LENGTH_SHORT).show()
                         }
                         val thumbUrl = lanClient.buildThumbUrl(activeRepo.baseUrl, remoteItem.id, activeRepo.isPcHost)
+                        val repoAuthHeaders = remember(activeRepo.baseUrl, activeRepo.authToken) {
+                            lanClient.authHeadersFor(activeRepo.baseUrl)
+                        }
+                        val thumbModel = remember(thumbUrl, repoAuthHeaders) {
+                            ImageRequest.Builder(context)
+                                .data(thumbUrl)
+                                .apply { repoAuthHeaders.forEach { (k, v) -> addHeader(k, v) } }
+                                .build()
+                        }
                         val isSelected = remoteItem.id in selectedIds
                         val toggleSelect: () -> Unit = {
                             selectedIds = if (isSelected) selectedIds - remoteItem.id else selectedIds + remoteItem.id
@@ -973,7 +1015,7 @@ fun BookshelfScreen(
                         if (listMode) {
                             EditorialRemoteListRow(
                                 remote = remoteItem,
-                                thumbUrl = thumbUrl,
+                                thumbModel = thumbModel,
                                 hideCovers = hideCovers,
                                 selectionMode = selectionMode,
                                 selected = isSelected,
@@ -983,7 +1025,7 @@ fun BookshelfScreen(
                         } else {
                             EditorialRemotePosterCard(
                                 remote = remoteItem,
-                                thumbUrl = thumbUrl,
+                                thumbModel = thumbModel,
                                 hideCovers = hideCovers,
                                 selectionMode = selectionMode,
                                 selected = isSelected,
@@ -1061,7 +1103,9 @@ fun BookshelfScreen(
     // === Modal Sheet 1: Workspace & Repository Switcher ===
     if (showRepoSheet) {
         var manualHost by remember { mutableStateOf("") }
+        var pairingCodeInput by remember { mutableStateOf("") }
         var connecting by remember { mutableStateOf(false) }
+        val localPairingCode by lanServer.pairingCode.collectAsState()
         val unsavedDiscovered = remember(discoveredPeers, savedRepos) {
             val savedSet = savedRepos.map { it.baseUrl.trimEnd('/').lowercase() }.toSet()
             discoveredPeers.filter { lanClient.normalizeBaseUrl("${it.host}:${it.port}").lowercase() !in savedSet }
@@ -1087,7 +1131,7 @@ fun BookshelfScreen(
                     icon = Icons.Rounded.PhoneAndroid,
                     title = "本机书库",
                     subtitle = if (lanServerRunning && primaryLocalAddr != null) {
-                        "${allItems.size} 部作品 · 供电脑连接：$primaryLocalAddr"
+                        "${allItems.size} 部作品 · 连接：$primaryLocalAddr · 配对码 $localPairingCode"
                     } else {
                         "${allItems.size} 部作品 · ${allFolders.size} 个文件夹"
                     },
@@ -1106,6 +1150,17 @@ fun BookshelfScreen(
                         state.selectedRepoDeviceId = null
                         state.selectedRemoteFolder = null
                         showRepoSheet = false
+                    }
+                )
+
+                RepoSheetRow(
+                    icon = Icons.Rounded.FolderOpen,
+                    title = "外部书源",
+                    subtitle = "授权文件夹、WebDAV 与 OPDS",
+                    selected = false,
+                    onClick = {
+                        showRepoSheet = false
+                        onOpenExternalSources()
                     }
                 )
 
@@ -1156,6 +1211,9 @@ fun BookshelfScreen(
                         trailingAction = {
                             IconButton(onClick = {
                                 lanClient.removeSavedRepository(repo.baseUrl)
+                                if (repo.deviceId.isNotBlank()) {
+                                    lanServer.revokePairedPeer(repo.deviceId)
+                                }
                                 if (isSelected) {
                                     state.selectedRepoUrl = null
                                     state.selectedRepoDeviceId = null
@@ -1187,7 +1245,7 @@ fun BookshelfScreen(
                             onClick = {
                                 connecting = true
                                 scope.launch {
-                                    lanClient.connectAndSaveRepository("${peer.host}:${peer.port}", lanServerPort)
+                                    lanClient.connectAndSaveRepository("${peer.host}:${peer.port}", lanServerPort, pairingCodeInput)
                                         .onSuccess { saved ->
                                             state.selectedRepoUrl = saved.baseUrl
                                             state.selectedRepoDeviceId = saved.deviceId.takeIf { it.isNotBlank() }
@@ -1206,7 +1264,14 @@ fun BookshelfScreen(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
 
-                // Manual IP:Port Connect
+                // Pairing Code & Manual IP:Port Connect
+                OutlinedTextField(
+                    value = pairingCodeInput,
+                    onValueChange = { if (it.length <= 6) pairingCodeInput = it },
+                    placeholder = { Text("首次配对需输入对端 6 位配对码") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
                         value = manualHost,
@@ -1220,7 +1285,7 @@ fun BookshelfScreen(
                         onClick = {
                             connecting = true
                             scope.launch {
-                                lanClient.connectAndSaveRepository(manualHost, lanServerPort)
+                                lanClient.connectAndSaveRepository(manualHost, lanServerPort, pairingCodeInput)
                                     .onSuccess { saved ->
                                         state.selectedRepoUrl = saved.baseUrl
                                         state.selectedRepoDeviceId = saved.deviceId.takeIf { it.isNotBlank() }
@@ -1529,6 +1594,10 @@ fun BookshelfScreen(
         StorageLocationModalSheet(
             libraryManager = libraryManager,
             taskManager = taskManager,
+            onOpenExternalSources = {
+                showStorageLocationSheet = false
+                onOpenExternalSources()
+            },
             onDismiss = { showStorageLocationSheet = false }
         )
     }
@@ -2091,7 +2160,7 @@ private fun LocalItemMenu(
 @Composable
 private fun EditorialRemotePosterCard(
     remote: LanCatalogItem,
-    thumbUrl: String,
+    thumbModel: Any?,
     hideCovers: Boolean = false,
     selectionMode: Boolean = false,
     selected: Boolean = false,
@@ -2117,7 +2186,7 @@ private fun EditorialRemotePosterCard(
             modifier = Modifier.fillMaxWidth().aspectRatio(0.70f)
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                BookSpineCoverBox(type = type, imageModel = thumbUrl, hideCover = hideCovers, modifier = Modifier.fillMaxSize())
+                BookSpineCoverBox(type = type, imageModel = thumbModel, hideCover = hideCovers, modifier = Modifier.fillMaxSize())
                 Surface(
                     color = Color.Black.copy(alpha = 0.58f),
                     shape = RoundedCornerShape(7.dp),
@@ -2194,7 +2263,7 @@ private fun EditorialRemotePosterCard(
 @Composable
 private fun EditorialRemoteListRow(
     remote: LanCatalogItem,
-    thumbUrl: String,
+    thumbModel: Any?,
     hideCovers: Boolean = false,
     selectionMode: Boolean = false,
     selected: Boolean = false,
@@ -2213,7 +2282,7 @@ private fun EditorialRemoteListRow(
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            BookSpineCoverBox(type = type, imageModel = thumbUrl, hideCover = hideCovers, modifier = Modifier.size(width = 48.dp, height = 66.dp))
+            BookSpineCoverBox(type = type, imageModel = thumbModel, hideCover = hideCovers, modifier = Modifier.size(width = 48.dp, height = 66.dp))
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(remote.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -2352,6 +2421,7 @@ fun coverGradientFor(type: MediaType): List<Color> = when (type) {
     MediaType.PPT -> listOf(Color(0xFFA84A24), Color(0xFF59220F))
     MediaType.COMIC -> listOf(Color(0xFF8E3B6E), Color(0xFF3E1630))
     MediaType.VIDEO -> listOf(Color(0xFF4B2D66), Color(0xFF1F132E))
+    MediaType.AUDIO -> listOf(Color(0xFF285C54), Color(0xFF122C28))
 }
 
 fun typeIconFor(type: MediaType) = when (type) {
@@ -2362,6 +2432,7 @@ fun typeIconFor(type: MediaType) = when (type) {
     MediaType.PPT -> Icons.Rounded.Slideshow
     MediaType.COMIC -> Icons.AutoMirrored.Rounded.MenuBook
     MediaType.VIDEO -> Icons.Rounded.Movie
+    MediaType.AUDIO -> Icons.Rounded.Headphones
 }
 
 @Composable
@@ -2380,6 +2451,7 @@ private fun TransferToPcDialog(
     val sortedRepos = remember(savedRepos) { savedRepos.sortedByDescending { it.isPcHost } }
     var selectedBaseUrl by remember(sortedRepos) { mutableStateOf(sortedRepos.firstOrNull()?.baseUrl.orEmpty()) }
     var manualAddress by remember { mutableStateOf("") }
+    var pairingCodeInput by remember { mutableStateOf("") }
     var connectingManual by remember { mutableStateOf(false) }
     var freeLocalAfterOffload by remember { mutableStateOf(false) }
 
@@ -2473,6 +2545,13 @@ private fun TransferToPcDialog(
                     }
                 }
 
+                OutlinedTextField(
+                    value = pairingCodeInput,
+                    onValueChange = { if (it.length <= 6) pairingCodeInput = it },
+                    placeholder = { Text("首次配对需输入对端 6 位配对码") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
                         value = manualAddress,
@@ -2486,7 +2565,7 @@ private fun TransferToPcDialog(
                         onClick = {
                             connectingManual = true
                             scope.launch {
-                                lanClient.connectAndSaveRepository(manualAddress, lanServerPort)
+                                lanClient.connectAndSaveRepository(manualAddress, lanServerPort, pairingCodeInput)
                                     .onSuccess { saved ->
                                         selectedBaseUrl = saved.baseUrl
                                         manualAddress = ""
@@ -2544,6 +2623,7 @@ private fun TransferToPcDialog(
 fun StorageLocationModalSheet(
     libraryManager: LocalLibraryManager,
     taskManager: BackgroundTaskManager,
+    onOpenExternalSources: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -2552,19 +2632,6 @@ fun StorageLocationModalSheet(
     var selectedPath by remember(currentPath) { mutableStateOf(currentPath) }
     var customPathInput by remember { mutableStateOf("") }
     var migrateExistingFiles by remember { mutableStateOf(true) }
-
-    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
-        if (treeUri != null) {
-            val resolved = LocalLibraryManager.resolveTreeUriToFile(treeUri)
-            if (resolved != null) {
-                customPathInput = resolved.absolutePath
-                selectedPath = resolved.absolutePath
-                Toast.makeText(context, "已选择目录：${resolved.absolutePath}", Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(context, "未能识别该目录的物理路径，请选用下方推荐目录或手动输入路径", Toast.LENGTH_LONG).show()
-            }
-        }
-    }
 
     val effectiveTargetPath = customPathInput.trim().ifEmpty { selectedPath }
     val isChanged = effectiveTargetPath.isNotBlank() && effectiveTargetPath != currentPath
@@ -2615,20 +2682,16 @@ fun StorageLocationModalSheet(
                 )
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = customPathInput,
-                    onValueChange = { customPathInput = it },
-                    label = { Text("自定义路径（可选）") },
-                    placeholder = { Text("/storage/emulated/0/Documents/MyReader") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-                OutlinedButton(onClick = { folderPicker.launch(null) }) {
-                    Icon(Icons.Rounded.FolderOpen, null, Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("选择")
-                }
+            OutlinedTextField(
+                value = customPathInput,
+                onValueChange = { customPathInput = it },
+                label = { Text("自定义路径（可选）") },
+                placeholder = { Text("/storage/emulated/0/Documents/MyReader") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (onOpenExternalSources != null) {
+                TextButton(onClick = onOpenExternalSources) { Text("挂载已有文件夹") }
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))

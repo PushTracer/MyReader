@@ -3,4 +3,5 @@
     <files-path name="library" path="library/" />
     <files-path name="skins" path="skins/" />
     <cache-path name="exports" path="exports/" />
+    <cache-path name="pairing_qr" path="pairing_qr/" />
 </paths>

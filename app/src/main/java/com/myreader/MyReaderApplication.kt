@@ -1,9 +1,14 @@
 package com.myreader
 
 import android.app.Application
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
 import com.myreader.core.cloud.GitHubSyncManager
 import com.myreader.core.lan.LanSyncClient
 import com.myreader.core.lan.LanSyncServer
+import com.myreader.core.lan.LanFingerprints
+import com.myreader.core.lan.LanMetadataStore
 import com.myreader.core.privacy.PrivacyVaultManager
 import com.myreader.core.skin.SkinRepository
 import com.myreader.core.storage.LocalLibraryManager
@@ -20,16 +25,30 @@ class AppContainer(application: Application) {
     val libraryManager: LocalLibraryManager = LocalLibraryManager(application, database)
     val gitHubSyncManager: GitHubSyncManager = GitHubSyncManager(application, database)
     val privacyVaultManager: PrivacyVaultManager = PrivacyVaultManager(application, database)
-    val lanSyncServer: LanSyncServer = LanSyncServer(database, privacyVaultManager)
-    val lanSyncClient: LanSyncClient = LanSyncClient(application, database, libraryManager)
+    val readingStatsManager: ReadingStatsManager = ReadingStatsManager(application)
+    private val lanFingerprints = LanFingerprints()
+    private val lanMetadataStore = LanMetadataStore(application, database, lanFingerprints)
+    val lanSyncServer: LanSyncServer = LanSyncServer(database, privacyVaultManager, application,
+        lanFingerprints, lanMetadataStore)
+    val lanSyncClient: LanSyncClient = LanSyncClient(application, database, libraryManager, readingStatsManager)
     val backgroundTaskManager: BackgroundTaskManager = BackgroundTaskManager {
         TaskForegroundService.start(application)
     }
     val storageAnalyzer: StorageAnalyzer = StorageAnalyzer(application, database)
-    val readingStatsManager: ReadingStatsManager = ReadingStatsManager(application)
 
     init {
+        lanSyncClient.metadataSyncStore = lanMetadataStore
         lanSyncServer.setDeviceId(lanSyncClient.localDeviceId)
+        lanSyncServer.loadPairedTokens(lanSyncClient.loadInboundTokens())
+        lanSyncServer.setPeerTokenIssuedListener { deviceId, issuedToken ->
+            lanSyncClient.saveInboundToken(deviceId, issuedToken)
+        }
+        lanSyncServer.setPeerOutboundTokenListener { deviceId, outboundToken ->
+            lanSyncClient.saveOutboundTokenForPeer(deviceId, outboundToken)
+        }
+        lanSyncClient.inboundTokenForPeerProvider = { peerDeviceId ->
+            lanSyncServer.getOrIssueTokenForDevice(peerDeviceId)
+        }
         lanSyncServer.setInterconnectListener { baseUrl, info, mode ->
             lanSyncClient.saveConnectedRepository(baseUrl, info, mode)
         }
@@ -65,12 +84,29 @@ class MyReaderApplication : Application() {
         super.onCreate()
         CrashGuard.install(this)
         container = AppContainer(this)
+        container.privacyVaultManager.wipeEphemeralCache()
+        container.lanSyncClient.wipePreviewCache()
+        runCatching {
+            ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
+                override fun onStop(owner: LifecycleOwner) {
+                    container.privacyVaultManager.onAppBackgrounded()
+                    container.lanSyncClient.stopAutomaticSync()
+                }
+
+                override fun onStart(owner: LifecycleOwner) {
+                    container.privacyVaultManager.onAppForegrounded()
+                    container.lanSyncClient.startAutomaticSync()
+                    container.lanSyncClient.startDiscovery()
+                }
+            })
+        }
     }
 
     override fun onTerminate() {
         container.backgroundTaskManager.shutdown()
         container.lanSyncServer.stop()
         container.lanSyncClient.stopDiscovery()
+        container.lanSyncClient.stopAutomaticSync()
         container.lanSyncClient.wipePreviewCache()
         container.privacyVaultManager.lockVault()
         super.onTerminate()

@@ -1,8 +1,13 @@
 package com.myreader.core.effects
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.BitmapFactory
 import android.graphics.RuntimeShader
 import android.os.Build
+import android.os.PowerManager
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -10,9 +15,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -22,6 +30,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.asImageBitmap
@@ -29,10 +38,16 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.myreader.core.skin.EffectType
 import com.myreader.core.skin.SkinConfig
 import com.myreader.core.skin.argb
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.PI
 import kotlin.math.cos
@@ -50,8 +65,13 @@ fun SkinBackgroundScaffold(
     modifier: Modifier = Modifier,
     content: @Composable BoxScope.() -> Unit
 ) {
-    val bgBitmap = remember(skin.backgroundImagePath) {
-        skin.backgroundImagePath?.takeIf { it.isNotBlank() }?.let { path ->
+    val bgBitmap by produceState<ImageBitmap?>(initialValue = null, skin.backgroundImagePath) {
+        val path = skin.backgroundImagePath?.takeIf { it.isNotBlank() }
+        if (path == null) {
+            value = null
+            return@produceState
+        }
+        value = withContext(Dispatchers.IO) {
             runCatching {
                 val file = File(path)
                 if (file.exists() && file.isFile) {
@@ -79,9 +99,9 @@ fun SkinBackgroundScaffold(
             .fillMaxSize()
             .background(argb(skin.backgroundColor))
     ) {
-        if (bgBitmap != null) {
+        bgBitmap?.let { activeBgBitmap ->
             Image(
-                bitmap = bgBitmap,
+                bitmap = activeBgBitmap,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
@@ -204,7 +224,57 @@ fun SkinEffectsLayer(
     }
     var elapsedSec by remember(effectType) { mutableFloatStateOf(0f) }
 
-    val animated = effectType != EffectType.NONE && effectType != EffectType.PAPER_GRAIN
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isPowerSaveMode by remember {
+        mutableStateOf(
+            runCatching {
+                (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isPowerSaveMode == true
+            }.getOrDefault(false)
+        )
+    }
+    var isLifecycleStarted by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
+
+    DisposableEffect(context) {
+        val powerManager = runCatching { context.getSystemService(Context.POWER_SERVICE) as? PowerManager }.getOrNull()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                isPowerSaveMode = runCatching { powerManager?.isPowerSaveMode == true }.getOrDefault(false)
+            }
+        }
+        val registered = runCatching {
+            val filter = IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                context.registerReceiver(receiver, filter)
+            }
+            true
+        }.getOrDefault(false)
+        onDispose {
+            if (registered) {
+                runCatching { context.unregisterReceiver(receiver) }
+            }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, _ ->
+            isLifecycleStarted = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    val animated = effectType != EffectType.NONE &&
+        effectType != EffectType.PAPER_GRAIN &&
+        !isPowerSaveMode &&
+        isLifecycleStarted
     LaunchedEffect(effectType, clampedSpeed, animated) {
         if (!animated) return@LaunchedEffect
         var lastNanos = 0L

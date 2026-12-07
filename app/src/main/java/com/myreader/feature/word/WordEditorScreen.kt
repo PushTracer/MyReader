@@ -1,7 +1,10 @@
 package com.myreader.feature.word
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -21,6 +25,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
@@ -60,10 +65,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
@@ -78,6 +86,7 @@ import com.myreader.core.skin.LocalSkinConfig
 import com.myreader.core.storage.LibraryItemEntity
 import com.myreader.core.storage.LocalLibraryManager
 import com.myreader.core.storage.MediaType
+import com.myreader.core.storage.ReaderDocument
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.UUID
@@ -89,6 +98,9 @@ fun WordEditorScreen(
     resolvedFile: File,
     isExpandedScreen: Boolean = false,
     libraryManager: LocalLibraryManager,
+    document: ReaderDocument? = null,
+    readOnly: Boolean = false,
+    onProgress: ((Long, Long, Float) -> Unit)? = null,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -104,6 +116,7 @@ fun WordEditorScreen(
 
     val undoStack = remember { mutableStateListOf<List<DocxBlock>>() }
     val redoStack = remember { mutableStateListOf<List<DocxBlock>>() }
+    val listState = rememberLazyListState()
 
     fun pushBlocks(newBlocks: List<DocxBlock>) {
         undoStack.add(blocks)
@@ -113,15 +126,23 @@ fun WordEditorScreen(
         hasUnsavedChanges = true
     }
 
-    LaunchedEffect(resolvedFile.absolutePath) {
+    LaunchedEffect(item.id, resolvedFile.absolutePath) {
         loading = true
-        DocxEngine.parseDocx(resolvedFile)
+        DocxEngine.parseDocx(resolvedFile, document)
             .onSuccess {
                 blocks = it
                 errorMsg = null
             }
             .onFailure { errorMsg = it.message }
         loading = false
+    }
+
+    LaunchedEffect(item.id, blocks, onProgress) {
+        if (blocks.isEmpty() || onProgress == null) return@LaunchedEffect
+        listState.scrollToItem(item.lastPosition.coerceIn(0, blocks.lastIndex.toLong()).toInt())
+        snapshotFlow { listState.firstVisibleItemIndex }.collect { index ->
+            onProgress(index.toLong(), blocks.size.toLong(), (index + 1f) / blocks.size)
+        }
     }
 
     val activeParagraph = blocks.getOrNull(selectedBlockIndex) as? DocxBlock.Paragraph
@@ -137,7 +158,11 @@ fun WordEditorScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (isEditing) "轻量编辑模式 · 支持标题/样式/表格与保真写回" else "重排阅读模式 · 点击右上角进入编辑",
+                            text = when {
+                                readOnly -> "只读"
+                                isEditing -> "轻量编辑模式 · 支持标题/样式/表格与保真写回"
+                                else -> "重排阅读模式 · 点击右上角进入编辑"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -199,7 +224,7 @@ fun WordEditorScreen(
                             }
                         }) { Icon(Icons.Rounded.SaveAs, "另存为") }
                     }
-                    IconButton(onClick = { isEditing = !isEditing }) {
+                    if (!readOnly) IconButton(onClick = { isEditing = !isEditing }) {
                         Icon(
                             if (isEditing) Icons.Rounded.Visibility else Icons.Rounded.Edit,
                             if (isEditing) "切换阅读模式" else "进入编辑模式"
@@ -240,6 +265,7 @@ fun WordEditorScreen(
                         .padding(horizontal = if (isExpandedScreen) 24.dp else 0.dp, vertical = if (isExpandedScreen) 8.dp else 0.dp)
                 ) {
                     LazyColumn(
+                        state = listState,
                         contentPadding = PaddingValues(
                             horizontal = if (isExpandedScreen) 36.dp else 20.dp,
                             vertical = if (isExpandedScreen) 24.dp else 14.dp
@@ -321,6 +347,40 @@ fun WordEditorScreen(
                                             modifier = Modifier.fillMaxWidth()
                                         )
                                     }
+                                }
+                            }
+                        }
+
+                        is DocxBlock.Image -> {
+                            var imgBmp by remember(block.id, block.mediaName) { mutableStateOf<Bitmap?>(null) }
+                            LaunchedEffect(block.mediaName) {
+                                imgBmp = DocxEngine.loadEmbeddedImageBytes(resolvedFile, block.mediaName, document)?.let { bytes ->
+                                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                val bmp = imgBmp
+                                if (bmp != null) {
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = block.description.ifBlank { block.mediaName },
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(max = 380.dp)
+                                            .padding(8.dp)
+                                    )
+                                } else {
+                                    Text(
+                                        text = "嵌入图片：${block.mediaName}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(12.dp)
+                                    )
                                 }
                             }
                         }

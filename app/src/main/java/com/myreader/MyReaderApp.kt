@@ -1,11 +1,13 @@
 package com.myreader
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.BackHandler
@@ -40,6 +42,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -58,6 +61,7 @@ import com.myreader.core.cloud.CloudEncryptedVaultItem
 import com.myreader.core.cloud.GitHubSyncScreen
 import com.myreader.core.cloud.RemoteEncryptedStreamSpec
 import com.myreader.core.effects.SkinBackgroundScaffold
+import com.myreader.core.external.ExternalSourceStore
 import com.myreader.core.lan.LanCatalogItem
 import com.myreader.core.lan.LanProgressUpdate
 import com.myreader.core.lan.LanSyncScreen
@@ -66,10 +70,14 @@ import com.myreader.core.skin.MyReaderTheme
 import com.myreader.core.skin.SkinStudioScreen
 import com.myreader.core.storage.LibraryItemEntity
 import com.myreader.core.storage.MediaType
+import com.myreader.core.storage.ReaderDocument
 import com.myreader.core.tasks.GlobalTaskFloatingOverlay
 import com.myreader.core.tasks.TaskStatus
+import com.myreader.feature.audio.AudiobookPlayerScreen
 import com.myreader.feature.bookshelf.BookshelfScreen
 import com.myreader.feature.bookshelf.BookshelfViewState
+import com.myreader.feature.bookshelf.ExternalBrowserState
+import com.myreader.feature.bookshelf.ExternalSourcesScreen
 import com.myreader.feature.comic.ComicReaderScreen
 import com.myreader.feature.image.ImageViewerScreen
 import com.myreader.feature.insights.ReadingInsightsScreen
@@ -108,6 +116,7 @@ private sealed class SubRoute {
     data object SkinStudio : SubRoute()
     data object PrivacyVault : SubRoute()
     data object LanSync : SubRoute()
+    data object ExternalSources : SubRoute()
     data class GitHubSync(val startEncryptedTab: Boolean = false) : SubRoute()
     data class OpenItem(
         val item: LibraryItemEntity,
@@ -122,6 +131,8 @@ private sealed class SubRoute {
         val remoteStreamUrl: String? = null,
         val remoteStreamHeaders: Map<String, String> = emptyMap(),
         val remoteEncryptedStreamSpec: RemoteEncryptedStreamSpec? = null,
+        val document: ReaderDocument? = null,
+        val returnToExternalSources: Boolean = false,
         val openedAtMs: Long = System.currentTimeMillis()
     ) : SubRoute()
 }
@@ -133,6 +144,7 @@ fun MyReaderApp(
     initialExternalItem: LibraryItemEntity? = null
 ) {
     val context = LocalContext.current
+    val activity = context as? Activity
     val scope = rememberCoroutineScope()
     val isExpanded = widthSizeClass != WindowWidthSizeClass.Compact
 
@@ -174,8 +186,33 @@ fun MyReaderApp(
 
     var activeTab by remember { mutableStateOf(PrimaryTab.BOOKSHELF) }
     var activeSubRoute by remember { mutableStateOf<SubRoute?>(null) }
+    var gitHubEncryptedTabActive by remember { mutableStateOf(false) }
+    val vaultUnlockState by container.privacyVaultManager.unlockState.collectAsState()
     // Hoisted above reader/tool sub-routes so exiting a remote PC video restores exact repository, filter & scroll!
     val bookshelfNavState = remember(context) { BookshelfViewState(context) }
+    val externalStore = remember(context) { ExternalSourceStore(context) }
+    val externalBrowserState = remember { ExternalBrowserState() }
+
+    val shouldSecureWindow = activeTab == PrimaryTab.VAULT ||
+        activeSubRoute == SubRoute.PrivacyVault ||
+        (activeSubRoute is SubRoute.GitHubSync && gitHubEncryptedTabActive) ||
+        (activeSubRoute is SubRoute.OpenItem && (
+            (activeSubRoute as SubRoute.OpenItem).item.isPrivate ||
+                (activeSubRoute as SubRoute.OpenItem).returnToVault ||
+                (activeSubRoute as SubRoute.OpenItem).returnToCloudVault ||
+                (activeSubRoute as SubRoute.OpenItem).remoteEncryptedStreamSpec != null
+            ))
+
+    DisposableEffect(activity, shouldSecureWindow) {
+        if (shouldSecureWindow) {
+            activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        onDispose {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
 
     fun selectPrimaryTab(target: PrimaryTab) {
         if (activeTab == PrimaryTab.VAULT && target != PrimaryTab.VAULT) {
@@ -222,8 +259,9 @@ fun MyReaderApp(
             lastOpenedAt = remote.lastOpenedAt
         )
 
-        if (type == MediaType.VIDEO || type == MediaType.IMAGE) {
+        if (type == MediaType.VIDEO || type == MediaType.IMAGE || type == MediaType.AUDIO) {
             // Direct HTTP Range streaming — ZERO local file written!
+            val authHeaders = container.lanSyncClient.authHeadersFor(baseUrl)
             activeSubRoute = SubRoute.OpenItem(
                 item = ephemeralEntity,
                 resolvedFile = File(""),
@@ -232,7 +270,8 @@ fun MyReaderApp(
                 remoteBaseUrl = baseUrl,
                 remoteDeviceId = matchedDeviceId,
                 remoteOriginalItemId = remote.id,
-                remoteStreamUrl = streamUrl
+                remoteStreamUrl = streamUrl,
+                remoteStreamHeaders = authHeaders
             )
         } else {
             // Non-HTTP-native readers (PDF / Word .docx / TXT / EPUB / PPTX / Comic) stream into ephemeral cache and wipe on exit!
@@ -335,8 +374,6 @@ fun MyReaderApp(
 
     fun openLanVaultLivePreview(baseUrl: String, remote: LanCatalogItem, vaultPassphrase: String) {
         val type = runCatching { MediaType.valueOf(remote.mediaType) }.getOrDefault(MediaType.PDF)
-        val streamUrl = container.lanSyncClient.buildVaultFileStreamUrl(baseUrl, remote.id)
-        val authHeaders = mapOf("X-Vault-Passphrase" to vaultPassphrase.trim())
         val ephemeralEntity = LibraryItemEntity(
             id = "lan_vault_${remote.id}",
             title = remote.title,
@@ -352,12 +389,12 @@ fun MyReaderApp(
             lastOpenedAt = remote.lastOpenedAt
         )
         if (type == MediaType.VIDEO) {
+            val spec = container.lanSyncClient.buildLanVaultEncryptedStreamSpec(baseUrl, remote.id, vaultPassphrase)
             activeSubRoute = SubRoute.OpenItem(
                 item = ephemeralEntity,
                 resolvedFile = File(""),
                 returnToLanSync = true,
-                remoteStreamUrl = streamUrl,
-                remoteStreamHeaders = authHeaders
+                remoteEncryptedStreamSpec = spec
             )
         } else {
             scope.launch {
@@ -400,6 +437,7 @@ fun MyReaderApp(
                     current.returnToVault -> if (activeTab == PrimaryTab.VAULT) null else SubRoute.PrivacyVault
                     current.returnToLanSync -> SubRoute.LanSync
                     current.returnToCloudVault -> SubRoute.GitHubSync(startEncryptedTab = true)
+                    current.returnToExternalSources -> SubRoute.ExternalSources
                     else -> null
                 }
             }
@@ -412,6 +450,7 @@ fun MyReaderApp(
                 activeSubRoute = null
             }
             is SubRoute.GitHubSync -> {
+                gitHubEncryptedTabActive = false
                 container.gitHubSyncManager.clearCloudThumbCache()
                 container.privacyVaultManager.wipeEphemeralCache()
                 activeSubRoute = null
@@ -419,6 +458,18 @@ fun MyReaderApp(
             else -> {
                 activeSubRoute = null
             }
+        }
+    }
+
+    LaunchedEffect(vaultUnlockState, activeSubRoute) {
+        val current = activeSubRoute
+        if (vaultUnlockState == null &&
+            current is SubRoute.OpenItem &&
+            current.item.isPrivate &&
+            !current.returnToCloudVault &&
+            !current.returnToLanSync
+        ) {
+            closeSubRoute()
         }
     }
 
@@ -464,23 +515,34 @@ fun MyReaderApp(
         Box(modifier = Modifier.fillMaxSize()) {
             when (val sub = activeSubRoute) {
             is SubRoute.OpenItem -> {
-                val remoteProgressCb = remember(sub.remoteBaseUrl, sub.remoteOriginalItemId) {
+                val externalProgress: ((Long, Long, Float) -> Unit)? = remember(sub.item.id, sub.returnToExternalSources) {
+                    if (sub.returnToExternalSources) {
+                        { position, total, fraction -> externalStore.saveProgress(sub.item.id, position, total, fraction) }
+                    } else null
+                }
+                val lanProgress = remember(sub.remoteBaseUrl, sub.remoteOriginalItemId) {
                     buildRemoteProgressCallback(sub)
                 }
+                val progressCallback = externalProgress ?: lanProgress
                 when (sub.item.resolvedType()) {
                     MediaType.PDF -> PdfReaderScreen(
                         item = sub.item,
                         resolvedFile = sub.resolvedFile,
                         isExpandedScreen = isExpanded,
                         database = container.database,
-                        onRemoteProgressUpdate = remoteProgressCb,
+                        onRemoteProgressUpdate = progressCallback,
+                        document = sub.document,
+                        persistLocalProgress = !sub.returnToExternalSources,
                         onBack = { closeSubRoute() }
                     )
                     MediaType.IMAGE -> ImageViewerScreen(
                         initialItem = sub.item,
                         initialResolvedFile = sub.resolvedFile,
-                        galleryItems = publicImages,
+                        galleryItems = if (sub.returnToExternalSources) emptyList() else publicImages,
                         remoteImageUrl = sub.remoteStreamUrl,
+                        remoteImageHeaders = sub.remoteStreamHeaders,
+                        document = sub.document,
+                        onImageRead = externalProgress?.let { { it(0L, 1L, 1f) } },
                         onBack = { closeSubRoute() }
                     )
                     MediaType.TEXT, MediaType.EPUB -> TextReaderScreen(
@@ -488,7 +550,9 @@ fun MyReaderApp(
                         resolvedFile = sub.resolvedFile,
                         isExpandedScreen = isExpanded,
                         database = container.database,
-                        onRemoteProgressUpdate = remoteProgressCb,
+                        onRemoteProgressUpdate = progressCallback,
+                        document = sub.document,
+                        persistLocalProgress = !sub.returnToExternalSources,
                         onBack = { closeSubRoute() }
                     )
                     MediaType.WORD -> WordEditorScreen(
@@ -496,6 +560,9 @@ fun MyReaderApp(
                         resolvedFile = sub.resolvedFile,
                         isExpandedScreen = isExpanded,
                         libraryManager = container.libraryManager,
+                        document = sub.document,
+                        readOnly = sub.returnToExternalSources,
+                        onProgress = externalProgress,
                         onBack = { closeSubRoute() }
                     )
                     MediaType.PPT -> PptxViewerScreen(
@@ -503,7 +570,9 @@ fun MyReaderApp(
                         resolvedFile = sub.resolvedFile,
                         isExpandedScreen = isExpanded,
                         database = container.database,
-                        onRemoteProgressUpdate = remoteProgressCb,
+                        onRemoteProgressUpdate = progressCallback,
+                        document = sub.document,
+                        persistLocalProgress = !sub.returnToExternalSources,
                         onBack = { closeSubRoute() }
                     )
                     MediaType.COMIC -> ComicReaderScreen(
@@ -511,7 +580,9 @@ fun MyReaderApp(
                         resolvedFile = sub.resolvedFile,
                         isExpandedScreen = isExpanded,
                         database = container.database,
-                        onRemoteProgressUpdate = remoteProgressCb,
+                        onRemoteProgressUpdate = progressCallback,
+                        document = sub.document,
+                        persistLocalProgress = !sub.returnToExternalSources,
                         onBack = { closeSubRoute() }
                     )
                     MediaType.VIDEO -> VideoPlayerScreen(
@@ -521,11 +592,38 @@ fun MyReaderApp(
                         remoteStreamUrl = sub.remoteStreamUrl,
                         remoteStreamHeaders = sub.remoteStreamHeaders,
                         remoteEncryptedStreamSpec = sub.remoteEncryptedStreamSpec,
-                        onRemoteProgressUpdate = remoteProgressCb,
+                        onRemoteProgressUpdate = progressCallback,
+                        documentUri = sub.document?.uri,
+                        persistLocalProgress = !sub.returnToExternalSources,
+                        onBack = { closeSubRoute() }
+                    )
+                    MediaType.AUDIO -> AudiobookPlayerScreen(
+                        item = sub.item,
+                        resolvedFile = sub.resolvedFile,
+                        database = container.database,
+                        remoteStreamUrl = sub.remoteStreamUrl,
+                        remoteStreamHeaders = sub.remoteStreamHeaders,
+                        onRemoteProgressUpdate = progressCallback,
+                        documentUri = sub.document?.uri,
+                        persistLocalProgress = !sub.returnToExternalSources,
                         onBack = { closeSubRoute() }
                     )
                 }
             }
+
+            SubRoute.ExternalSources -> ExternalSourcesScreen(
+                store = externalStore,
+                state = externalBrowserState,
+                onOpen = { reading ->
+                    activeSubRoute = SubRoute.OpenItem(
+                        item = reading.item,
+                        resolvedFile = reading.file ?: File(""),
+                        document = reading.document,
+                        returnToExternalSources = true
+                    )
+                },
+                onBack = { closeSubRoute() }
+            )
 
             SubRoute.ImageToPdf -> ImageToPdfScreen(
                 libraryManager = container.libraryManager,
@@ -592,6 +690,7 @@ fun MyReaderApp(
                 libraryManager = container.libraryManager,
                 vaultManager = container.privacyVaultManager,
                 initialEncryptedTab = sub.startEncryptedTab,
+                onEncryptedTabChanged = { gitHubEncryptedTabActive = it },
                 onCloudViewEncryptedItem = { item, pass -> openCloudEncryptedItem(item, pass) },
                 onBack = { closeSubRoute() }
             )
@@ -620,6 +719,7 @@ fun MyReaderApp(
                                         openLanLivePreview(baseUrl, remote, returnToLanSync = false)
                                     },
                                     onOpenLanSync = { activeSubRoute = SubRoute.LanSync },
+                                    onOpenExternalSources = { activeSubRoute = SubRoute.ExternalSources },
                                     onCompressPdf = { pdf -> activeSubRoute = SubRoute.PdfCompressor(preselectedItemId = pdf.id) }
                                 )
                             }

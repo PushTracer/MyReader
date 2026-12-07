@@ -1,6 +1,11 @@
 package com.myreader.feature.reader
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.provider.OpenableColumns
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
@@ -15,6 +20,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
@@ -29,6 +35,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -42,17 +49,39 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
+import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.TextFields
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.IntSize
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.FileOutputStream
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -85,6 +114,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -105,6 +135,8 @@ import com.myreader.core.effects.SkinBackgroundScaffold
 import com.myreader.core.skin.LocalSkinConfig
 import com.myreader.core.storage.BookmarkEntity
 import com.myreader.core.storage.LibraryItemEntity
+import com.myreader.core.storage.ReaderDocument
+import kotlinx.coroutines.CancellationException
 import com.myreader.core.storage.MediaType
 import com.myreader.core.storage.MyReaderDatabase
 import kotlinx.coroutines.delay
@@ -125,6 +157,71 @@ private val ReadingPresets = listOf(
     ReadingPalettePreset("柔黑夜读", Color(0xFF111318), Color(0xFFD5DAE3))
 )
 
+private fun paginateWithTextMeasurer(
+    title: String,
+    body: String,
+    textMeasurer: TextMeasurer,
+    textStyle: TextStyle,
+    maxWidthPx: Int,
+    maxHeightPx: Int
+): List<String> {
+    val cleanBody = body.replace("\r\n", "\n").replace('\r', '\n').trim()
+    if (cleanBody.isEmpty()) {
+        return listOf(if (title.isNotBlank()) "$title\n\n（本章暂无内容）" else "（本章暂无内容）")
+    }
+    val fullText = if (title.isNotBlank()) "$title\n\n$cleanBody" else cleanBody
+    if (maxWidthPx <= 80 || maxHeightPx <= 80 || fullText.length > 90_000) {
+        return SwipePageTurnLogic.paginateChapterText(title, body, 600)
+    }
+    val layout = textMeasurer.measure(
+        text = AnnotatedString(fullText),
+        style = textStyle,
+        constraints = Constraints(maxWidth = maxWidthPx)
+    )
+    if (layout.lineCount == 0) return listOf(fullText)
+    val pages = ArrayList<String>()
+    var startLine = 0
+    while (startLine < layout.lineCount) {
+        val topY = layout.getLineTop(startLine)
+        val maxY = topY + maxHeightPx.toFloat()
+        var endLine = startLine
+        while (endLine + 1 < layout.lineCount && layout.getLineBottom(endLine + 1) <= maxY) {
+            endLine++
+        }
+        val startOffset = layout.getLineStart(startLine)
+        val endOffset = layout.getLineEnd(endLine, visibleEnd = true).coerceAtLeast(startOffset + 1).coerceAtMost(fullText.length)
+        val slice = fullText.substring(startOffset, endOffset).trim()
+        if (slice.isNotEmpty()) pages.add(slice)
+        startLine = endLine + 1
+    }
+    return pages.ifEmpty { listOf(fullText) }
+}
+
+private fun buildHighlightedAnnotated(text: String, bookmarks: List<BookmarkEntity>): AnnotatedString {
+    if (text.isEmpty() || bookmarks.isEmpty()) return AnnotatedString(text)
+    val excerpts = bookmarks.mapNotNull { it.excerpt.trim().takeIf { ex -> ex.length >= 2 } }
+    if (excerpts.isEmpty()) return AnnotatedString(text)
+    return buildAnnotatedString {
+        append(text)
+        for (excerpt in excerpts) {
+            var idx = text.indexOf(excerpt)
+            var guard = 0
+            while (idx >= 0 && guard < 12) {
+                addStyle(
+                    style = SpanStyle(
+                        background = Color(0x40FFD54F),
+                        textDecoration = TextDecoration.Underline
+                    ),
+                    start = idx,
+                    end = (idx + excerpt.length).coerceAtMost(text.length)
+                )
+                idx = text.indexOf(excerpt, idx + excerpt.length)
+                guard++
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TextReaderScreen(
@@ -133,35 +230,51 @@ fun TextReaderScreen(
     isExpandedScreen: Boolean = false,
     database: MyReaderDatabase,
     onRemoteProgressUpdate: ((position: Long, total: Long, progress: Float) -> Unit)? = null,
+    document: ReaderDocument? = null,
+    persistLocalProgress: Boolean = true,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val skin = LocalSkinConfig.current
+    val prefs = remember(context) { TextReaderPrefs(context) }
+    val initialPrefs = remember { prefs.loadSettings() }
 
-    val engine = remember(resolvedFile.absolutePath) {
-        TextBookEngine(resolvedFile, isEpub = item.resolvedType() == MediaType.EPUB)
+    val engine = remember(item.id, resolvedFile.absolutePath) {
+        TextBookEngine(resolvedFile, isEpub = item.resolvedType() == MediaType.EPUB, document = document)
     }
 
     var chapters by remember { mutableStateOf<List<BookChapterRef>>(emptyList()) }
+    var tocEntries by remember { mutableStateOf<List<TocEntry>>(emptyList()) }
+    var richBlocks by remember { mutableStateOf<List<EpubRichBlock>>(emptyList()) }
     var indexing by remember { mutableStateOf(true) }
+    var readError by remember(item.id) { mutableStateOf<String?>(null) }
     var currentChapterIndex by remember(item.id) { mutableIntStateOf(item.lastPosition.toInt().coerceAtLeast(0)) }
     var chapterText by remember { mutableStateOf("") }
     var chapterDirection by remember { mutableIntStateOf(1) }
 
-    // Typography & reading controls
-    var fontSizeSp by remember { mutableFloatStateOf(18.5f) }
-    var lineHeightMultiplier by remember { mutableFloatStateOf(1.75f) }
-    var horizontalPaddingDp by remember { mutableFloatStateOf(22f) }
-    var useSerif by remember { mutableStateOf(true) }
-    var paletteIndex by remember { mutableIntStateOf(0) }
+    // Persisted typography & reading controls
+    var fontSizeSp by remember { mutableFloatStateOf(initialPrefs.fontSizeSp) }
+    var lineHeightMultiplier by remember { mutableFloatStateOf(initialPrefs.lineHeightMultiplier) }
+    var horizontalPaddingDp by remember { mutableFloatStateOf(initialPrefs.horizontalPaddingDp) }
+    var useSerif by remember { mutableStateOf(initialPrefs.useSerif) }
+    var paletteIndex by remember { mutableIntStateOf(initialPrefs.paletteIndex) }
+    var customFontPath by remember { mutableStateOf(initialPrefs.customFontPath) }
+    var scriptMode by remember { mutableStateOf(initialPrefs.scriptMode) }
     var manualCharsetIdx by remember { mutableIntStateOf(0) }
+    var customChapterRegex by remember(item.id) { mutableStateOf(prefs.loadChapterRegex(item.id)) }
     var autoScrollActive by remember { mutableStateOf(false) }
-    var horizontalPaging by remember { mutableStateOf(true) }
-    var currentPageInChapter by remember(item.id) { mutableIntStateOf(0) }
+    var horizontalPaging by remember { mutableStateOf(initialPrefs.horizontalPaging) }
+    val initialIntra = remember(item.id) { prefs.loadIntraChapterPosition(item.id, item.lastPosition.toInt().coerceAtLeast(0)) }
+    var currentPageInChapter by remember(item.id) { mutableIntStateOf(initialIntra.first) }
+    var pendingScrollY by remember(item.id) { mutableIntStateOf(initialIntra.second) }
+    var hasRestoredInitialIntra by remember(item.id) { mutableStateOf(false) }
     var landOnLastPageAfterChapterLoad by remember { mutableStateOf(false) }
     val swipeAnimX = remember { Animatable(0f) }
-    val config = LocalConfiguration.current
+    val textMeasurer = rememberTextMeasurer()
+    var bodyAreaSize by remember { mutableStateOf(IntSize.Zero) }
+
+    val bookmarks by database.bookmarkDao().observeForItem(item.id).collectAsState(initial = emptyList())
 
     // HUD & Panels
     var showHud by remember { mutableStateOf(true) }
@@ -170,8 +283,38 @@ fun TextReaderScreen(
     var showTypographySheet by remember { mutableStateOf(false) }
     var showSearchDialog by remember { mutableStateOf(false) }
     var showPurifyDialog by remember { mutableStateOf(false) }
+    var showBookmarkSheet by remember { mutableStateOf(false) }
+    var showAnnotateDialog by remember { mutableStateOf(false) }
+    var showRegexDialog by remember { mutableStateOf(false) }
+    var showTtsSettingsSheet by remember { mutableStateOf(false) }
     var purifyRules by remember { mutableStateOf<List<PurificationRule>>(emptyList()) }
     val focusRequester = remember { FocusRequester() }
+
+    val fontPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val savedPath = withContext(Dispatchers.IO) {
+                runCatching {
+                    val fontsDir = File(context.filesDir, "fonts").apply { mkdirs() }
+                    val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                        ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "custom_font.ttf"
+                    val out = File(fontsDir, "${System.currentTimeMillis()}_${name.replace(Regex("""[^\w.\-]"""), "_")}")
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(out).use { output -> input.copyTo(output) }
+                    } ?: return@runCatching null
+                    out.absolutePath
+                }.getOrNull()
+            }
+            if (savedPath != null) {
+                customFontPath = savedPath
+                Toast.makeText(context, "已导入并启用自定义字体", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "导入字体失败", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         runCatching { focusRequester.requestFocus() }
@@ -191,26 +334,90 @@ fun TextReaderScreen(
     }
     val isSpeaking by ttsManager.isSpeaking.collectAsState()
     val ttsRate by ttsManager.speechRate.collectAsState()
+    val ttsPitch by ttsManager.pitch.collectAsState()
+    val ttsEngines by ttsManager.engines.collectAsState()
+    val ttsVoices by ttsManager.voices.collectAsState()
+    val selectedEngine by ttsManager.selectedEngine.collectAsState()
+    val selectedVoice by ttsManager.selectedVoice.collectAsState()
+    val sleepMinutes by ttsManager.sleepRemainingMinutes.collectAsState()
+    var ttsPluginEndpoint by remember { mutableStateOf(initialPrefs.ttsPluginEndpoint) }
+    var ttsPluginVoice by remember { mutableStateOf(initialPrefs.ttsPluginVoice) }
+
+    LaunchedEffect(ttsManager) {
+        ttsManager.setRate(initialPrefs.ttsRate)
+        ttsManager.setPitch(initialPrefs.ttsPitch)
+        if (initialPrefs.ttsEnginePackage.isNotBlank()) ttsManager.initEngine(initialPrefs.ttsEnginePackage)
+        if (initialPrefs.ttsVoiceName.isNotBlank()) ttsManager.applyVoice(initialPrefs.ttsVoiceName)
+        ttsManager.setPluginConfig(TtsPluginConfig(initialPrefs.ttsPluginEndpoint, initialPrefs.ttsPluginVoice, initialPrefs.ttsRate, initialPrefs.ttsPitch))
+    }
 
     DisposableEffect(ttsManager) {
         onDispose { ttsManager.release() }
     }
 
-    LaunchedEffect(engine, manualCharsetIdx) {
+    LaunchedEffect(fontSizeSp, lineHeightMultiplier, horizontalPaddingDp, useSerif, paletteIndex, horizontalPaging, customFontPath, scriptMode, ttsRate, ttsPitch, selectedEngine, selectedVoice, ttsPluginEndpoint, ttsPluginVoice) {
+        prefs.saveSettings(
+            initialPrefs.copy(
+                fontSizeSp = fontSizeSp,
+                lineHeightMultiplier = lineHeightMultiplier,
+                horizontalPaddingDp = horizontalPaddingDp,
+                useSerif = useSerif,
+                paletteIndex = paletteIndex,
+                horizontalPaging = horizontalPaging,
+                customFontPath = customFontPath,
+                scriptMode = scriptMode,
+                ttsRate = ttsRate,
+                ttsPitch = ttsPitch,
+                ttsEnginePackage = selectedEngine,
+                ttsVoiceName = selectedVoice,
+                ttsPluginEndpoint = ttsPluginEndpoint,
+                ttsPluginVoice = ttsPluginVoice
+            )
+        )
+    }
+
+    LaunchedEffect(engine, manualCharsetIdx, customChapterRegex) {
         indexing = true
         val chosen = TextBookEngine.SupportedManualCharsets.getOrNull(manualCharsetIdx)?.second
-        val indexed = engine.openAndIndex(overrideCharset = chosen)
-        chapters = indexed
-        currentChapterIndex = currentChapterIndex.coerceIn(0, (indexed.size - 1).coerceAtLeast(0))
+        try {
+            readError = null
+            val indexed = engine.openAndIndex(overrideCharset = chosen, customChapterRegex = customChapterRegex)
+            chapters = indexed
+            tocEntries = engine.tocEntries
+            currentChapterIndex = currentChapterIndex.coerceIn(0, indexed.lastIndex.coerceAtLeast(0))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            chapters = emptyList()
+            tocEntries = emptyList()
+            readError = e.message ?: "无法读取文件"
+        }
         indexing = false
     }
 
     LaunchedEffect(currentChapterIndex, chapters, purifyRules) {
         if (chapters.isNotEmpty()) {
-            chapterText = engine.loadChapterContent(currentChapterIndex, purifyRules)
-            scrollState.scrollTo(0)
+            try {
+                chapterText = engine.loadChapterContent(currentChapterIndex, purifyRules)
+                richBlocks = if (item.resolvedType() == MediaType.EPUB) {
+                    engine.loadEpubRichBlocks(currentChapterIndex, purifyRules)
+                } else emptyList()
+                readError = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                readError = e.message ?: "无法读取章节"
+                return@LaunchedEffect
+            }
+            if (!hasRestoredInitialIntra && pendingScrollY > 0) {
+                hasRestoredInitialIntra = true
+                scrollState.scrollTo(pendingScrollY)
+            } else {
+                hasRestoredInitialIntra = true
+                scrollState.scrollTo(0)
+            }
             val progress = ((currentChapterIndex + 1).toFloat() / chapters.size.toFloat()).coerceIn(0f, 1f)
-            database.libraryDao().updateProgress(
+            if (persistLocalProgress) database.libraryDao().updateProgress(
                 id = item.id,
                 position = currentChapterIndex.toLong(),
                 total = chapters.size.toLong(),
@@ -218,8 +425,21 @@ fun TextReaderScreen(
             )
             onRemoteProgressUpdate?.invoke(currentChapterIndex.toLong(), chapters.size.toLong(), progress)
             if (isSpeaking) {
-                ttsManager.speakText(chapterText)
+                val titleForTts = ChineseScriptConverter.convert(
+                    chapters.getOrNull(currentChapterIndex)?.title ?: item.title,
+                    scriptMode
+                )
+                ttsManager.speakText(
+                    ChineseScriptConverter.convert(chapterText, scriptMode),
+                    "$titleForTts · ${item.title}"
+                )
             }
+        }
+    }
+
+    LaunchedEffect(currentChapterIndex, currentPageInChapter, scrollState.value) {
+        if (hasRestoredInitialIntra) {
+            prefs.saveIntraChapterPosition(item.id, currentChapterIndex, currentPageInChapter, scrollState.value)
         }
     }
 
@@ -240,21 +460,28 @@ fun TextReaderScreen(
 
     val preset = ReadingPresets[paletteIndex]
     val textColor = preset.text ?: MaterialTheme.colorScheme.onBackground
-    val currentTitle = chapters.getOrNull(currentChapterIndex)?.title ?: item.title
-    val pageUnitsBudget = remember(
-        config.screenWidthDp, config.screenHeightDp, horizontalPaddingDp, fontSizeSp, lineHeightMultiplier, isExpandedScreen, showTabletTocRail
-    ) {
-        val effectiveW = if (isExpandedScreen && showTabletTocRail) (config.screenWidthDp - 268).coerceAtLeast(320) else config.screenWidthDp
-        SwipePageTurnLogic.estimateVisualUnitsPerPage(
-            viewportWidthDp = effectiveW.toFloat(),
-            viewportHeightDp = config.screenHeightDp.toFloat(),
-            horizontalPaddingDp = horizontalPaddingDp,
-            fontSizeSp = fontSizeSp,
-            lineHeightMultiplier = lineHeightMultiplier
+    val activeFontFamily = remember(useSerif, customFontPath) {
+        TextReaderPrefs.resolveFontFamily(useSerif, customFontPath)
+    }
+    val rawTitle = chapters.getOrNull(currentChapterIndex)?.title ?: item.title
+    val currentTitle = remember(rawTitle, scriptMode) { ChineseScriptConverter.convert(rawTitle, scriptMode) }
+    val displayChapterText = remember(chapterText, scriptMode) { ChineseScriptConverter.convert(chapterText, scriptMode) }
+    val bodyTextStyle = remember(activeFontFamily, fontSizeSp, lineHeightMultiplier) {
+        TextStyle(
+            fontFamily = activeFontFamily,
+            fontSize = fontSizeSp.sp,
+            lineHeight = (fontSizeSp * lineHeightMultiplier).sp
         )
     }
-    val chapterPages = remember(currentTitle, chapterText, pageUnitsBudget) {
-        SwipePageTurnLogic.paginateChapterText(currentTitle, chapterText, pageUnitsBudget)
+    val chapterPages = remember(currentTitle, displayChapterText, bodyAreaSize, bodyTextStyle) {
+        paginateWithTextMeasurer(
+            title = currentTitle,
+            body = displayChapterText,
+            textMeasurer = textMeasurer,
+            textStyle = bodyTextStyle,
+            maxWidthPx = bodyAreaSize.width,
+            maxHeightPx = bodyAreaSize.height
+        )
     }
 
     LaunchedEffect(chapterPages, currentChapterIndex) {
@@ -330,21 +557,24 @@ fun TextReaderScreen(
                         .fillMaxHeight()
                 ) {
                     Column(modifier = Modifier.statusBarsPadding().padding(top = 68.dp, start = 14.dp, end = 14.dp)) {
-                        Text("目录 (${chapters.size} 章)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text("目录 (${tocEntries.size} 项)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.height(8.dp))
                         LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
-                            items(chapters, key = { it.index }) { chap ->
-                                val active = chap.index == currentChapterIndex
+                            items(tocEntries) { toc ->
+                                val active = toc.chapterIndex == currentChapterIndex
                                 Text(
-                                    text = chap.title,
+                                    text = ChineseScriptConverter.convert(toc.title, scriptMode),
                                     color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable { currentChapterIndex = chap.index }
-                                        .padding(vertical = 10.dp)
+                                        .clickable {
+                                            currentPageInChapter = 0
+                                            currentChapterIndex = toc.chapterIndex
+                                        }
+                                        .padding(start = (toc.depth * 14).dp, top = 10.dp, bottom = 10.dp)
                                 )
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
                             }
@@ -363,6 +593,8 @@ fun TextReaderScreen(
                     Spacer(Modifier.height(12.dp))
                     Text("正在高速解析章节索引…", color = textColor)
                 }
+            } else if (readError != null) {
+                Text(readError.orEmpty(), modifier = Modifier.align(Alignment.Center).padding(16.dp), color = textColor)
             } else if (horizontalPaging) {
                 val safePageIdx = currentPageInChapter.coerceIn(0, chapterPages.lastIndex.coerceAtLeast(0))
                 val pageText = chapterPages.getOrElse(safePageIdx) { "（本章暂无内容）" }
@@ -427,14 +659,24 @@ fun TextReaderScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         Spacer(Modifier.height(14.dp))
-                        Text(
-                            text = pageText,
-                            fontFamily = if (useSerif) FontFamily.Serif else FontFamily.SansSerif,
-                            fontSize = fontSizeSp.sp,
-                            lineHeight = (fontSizeSp * lineHeightMultiplier).sp,
-                            color = textColor.copy(alpha = 0.93f),
-                            modifier = Modifier.weight(1f)
-                        )
+                        val chapterBookmarks = remember(bookmarks, currentChapterIndex) {
+                            bookmarks.filter { it.position.toInt() == currentChapterIndex }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .onSizeChanged { bodyAreaSize = it }
+                        ) {
+                            Text(
+                                text = buildHighlightedAnnotated(pageText, chapterBookmarks),
+                                fontFamily = activeFontFamily,
+                                fontSize = fontSizeSp.sp,
+                                lineHeight = (fontSizeSp * lineHeightMultiplier).sp,
+                                color = textColor.copy(alpha = 0.93f),
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -523,21 +765,77 @@ fun TextReaderScreen(
                                 .graphicsLayer { translationX = swipeAnimX.value }
                         ) {
                         Text(
-                            text = chapTitle,
-                            fontFamily = if (useSerif) FontFamily.Serif else FontFamily.SansSerif,
+                            text = chapTitle.let { ChineseScriptConverter.convert(it, scriptMode) },
+                            fontFamily = activeFontFamily,
                             fontSize = (fontSizeSp + 4f).sp,
                             fontWeight = FontWeight.SemiBold,
                             color = textColor,
                             lineHeight = ((fontSizeSp + 4f) * 1.4f).sp
                         )
                         Spacer(Modifier.height(22.dp))
-                        Text(
-                            text = bodyText.ifBlank { "（本章暂无内容）" },
-                            fontFamily = if (useSerif) FontFamily.Serif else FontFamily.SansSerif,
-                            fontSize = fontSizeSp.sp,
-                            lineHeight = (fontSizeSp * lineHeightMultiplier).sp,
-                            color = textColor.copy(alpha = 0.92f)
-                        )
+                        val chapBookmarks = remember(bookmarks, chapIdx) {
+                            bookmarks.filter { it.position.toInt() == chapIdx }
+                        }
+                        if (item.resolvedType() == MediaType.EPUB && richBlocks.isNotEmpty() && chapIdx == currentChapterIndex) {
+                            richBlocks.forEach { block ->
+                                when (block) {
+                                    is EpubRichBlock.Image -> {
+                                        var imgBmp by remember(block.entryName) { mutableStateOf<Bitmap?>(null) }
+                                        LaunchedEffect(block.entryName) {
+                                            imgBmp = withContext(Dispatchers.IO) {
+                                                engine.loadEpubImageBytes(block.entryName)?.let { bytes ->
+                                                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                                }
+                                            }
+                                        }
+                                        imgBmp?.let { bmp ->
+                                            Image(
+                                                bitmap = bmp.asImageBitmap(),
+                                                contentDescription = block.alt,
+                                                contentScale = ContentScale.Fit,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(max = 360.dp)
+                                                    .padding(vertical = 8.dp)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                            )
+                                        }
+                                    }
+                                    is EpubRichBlock.Paragraph -> {
+                                        val rendered = ChineseScriptConverter.convert(block.text, scriptMode)
+                                        Text(
+                                            text = buildHighlightedAnnotated(rendered, chapBookmarks),
+                                            fontFamily = activeFontFamily,
+                                            fontSize = if (block.isHeading) (fontSizeSp + (4 - block.headingLevel).coerceIn(1, 5)).sp else fontSizeSp.sp,
+                                            fontWeight = if (block.isHeading || block.isBold) FontWeight.SemiBold else FontWeight.Normal,
+                                            fontStyle = if (block.isItalic || block.isQuote) FontStyle.Italic else FontStyle.Normal,
+                                            lineHeight = (fontSizeSp * lineHeightMultiplier).sp,
+                                            color = if (block.isQuote) textColor.copy(alpha = 0.74f) else textColor.copy(alpha = 0.92f),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(
+                                                    start = if (block.isQuote) 12.dp else 0.dp,
+                                                    top = if (block.isHeading) 10.dp else 4.dp,
+                                                    bottom = 8.dp
+                                                )
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            SelectionContainer {
+                                Text(
+                                    text = buildHighlightedAnnotated(
+                                        ChineseScriptConverter.convert(bodyText.ifBlank { "（本章暂无内容）" }, scriptMode),
+                                        chapBookmarks
+                                    ),
+                                    fontFamily = activeFontFamily,
+                                    fontSize = fontSizeSp.sp,
+                                    lineHeight = (fontSizeSp * lineHeightMultiplier).sp,
+                                    color = textColor.copy(alpha = 0.92f)
+                                )
+                            }
+                        }
                         Spacer(Modifier.height(44.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -593,6 +891,12 @@ fun TextReaderScreen(
                         IconButton(onClick = { showPurifyDialog = true }) {
                             Icon(Icons.Rounded.CleaningServices, "内容净化")
                         }
+                        IconButton(onClick = { showAnnotateDialog = true }) {
+                            Icon(Icons.Rounded.EditNote, "划线批注")
+                        }
+                        IconButton(onClick = { showBookmarkSheet = true }) {
+                            Icon(Icons.Rounded.Bookmark, "书签与笔记")
+                        }
                         IconButton(onClick = {
                             scope.launch {
                                 database.bookmarkDao().insert(
@@ -606,7 +910,7 @@ fun TextReaderScreen(
                                 Toast.makeText(context, "已加入书签", Toast.LENGTH_SHORT).show()
                             }
                         }) {
-                            Icon(Icons.Rounded.BookmarkAdd, "书签")
+                            Icon(Icons.Rounded.BookmarkAdd, "快速书签")
                         }
                     }
                 }
@@ -669,8 +973,15 @@ fun TextReaderScreen(
                                 label = if (isSpeaking) "停听书" else "听书",
                                 active = isSpeaking,
                                 onClick = {
-                                    if (isSpeaking) ttsManager.stop() else ttsManager.speakText(chapterText)
+                                    if (isSpeaking) ttsManager.stop()
+                                    else ttsManager.speakText(displayChapterText, "$currentTitle · ${item.title}")
                                 }
+                            )
+                            ReaderActionPill(
+                                icon = Icons.Rounded.TextFields,
+                                label = "声源",
+                                active = showTtsSettingsSheet || sleepMinutes > 0,
+                                onClick = { showTtsSettingsSheet = true }
                             )
                             ReaderActionPill(
                                 icon = if (autoScrollActive) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
@@ -693,26 +1004,27 @@ fun TextReaderScreen(
     if (showTocSheet) {
         ModalBottomSheet(onDismissRequest = { showTocSheet = false }) {
             Column(modifier = Modifier.padding(horizontal = 18.dp)) {
-                Text("目录 (${chapters.size} 章)", style = MaterialTheme.typography.titleLarge)
+                Text("目录 (${tocEntries.size} 项)", style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.height(10.dp))
                 LazyColumn(
                     modifier = Modifier.height(420.dp),
                     contentPadding = PaddingValues(bottom = 24.dp)
                 ) {
-                    items(chapters, key = { it.index }) { chap ->
-                        val active = chap.index == currentChapterIndex
+                    items(tocEntries) { toc ->
+                        val active = toc.chapterIndex == currentChapterIndex
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
-                                    currentChapterIndex = chap.index
+                                    currentPageInChapter = 0
+                                    currentChapterIndex = toc.chapterIndex
                                     showTocSheet = false
                                 }
-                                .padding(vertical = 12.dp),
+                                .padding(start = (toc.depth * 14).dp, top = 12.dp, bottom = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = chap.title,
+                                text = ChineseScriptConverter.convert(toc.title, scriptMode),
                                 color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                                 maxLines = 1,
@@ -775,15 +1087,46 @@ fun TextReaderScreen(
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    FilterChip(selected = useSerif, onClick = { useSerif = true }, label = { Text("典雅宋体/衬线") })
-                    FilterChip(selected = !useSerif, onClick = { useSerif = false }, label = { Text("现代黑体/无衬线") })
+                    FilterChip(
+                        selected = customFontPath == null && useSerif,
+                        onClick = { customFontPath = null; useSerif = true },
+                        label = { Text("典雅宋体/衬线") }
+                    )
+                    FilterChip(
+                        selected = customFontPath == null && !useSerif,
+                        onClick = { customFontPath = null; useSerif = false },
+                        label = { Text("现代黑体/无衬线") }
+                    )
+                    OutlinedButton(onClick = { fontPicker.launch(arrayOf("font/*", "application/octet-stream")) }) {
+                        Text(if (customFontPath != null) "更换自定义字体" else "导入 TTF/OTF")
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("简繁：", style = MaterialTheme.typography.bodyMedium)
+                    ChineseScriptMode.entries.forEach { m ->
+                        FilterChip(
+                            selected = scriptMode == m,
+                            onClick = { scriptMode = m },
+                            label = { Text(m.label) }
+                        )
+                    }
                 }
 
                 if (item.resolvedType() == MediaType.TEXT) {
-                    Text(
-                        text = "文本编码（当前：${engine.detectedCharset.name()}）",
-                        style = MaterialTheme.typography.bodyMedium
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "文本编码（${engine.detectedCharset.name()}）",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        TextButton(onClick = { showRegexDialog = true }) {
+                            Text("自定义分章正则")
+                        }
+                    }
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         itemsIndexed(TextBookEngine.SupportedManualCharsets) { idx, (label, _) ->
                             FilterChip(
@@ -891,6 +1234,249 @@ fun TextReaderScreen(
                 }) { Text("清空规则") }
             }
         )
+    }
+
+    // Bookmark & Underline Annotation Manager Sheet
+    if (showBookmarkSheet) {
+        var bmTab by remember { mutableIntStateOf(0) }
+        val notes = remember(bookmarks) { bookmarks.filter { it.note.isNotBlank() || it.label.startsWith("[划线]") } }
+        val marks = remember(bookmarks) { bookmarks.filterNot { it.label.startsWith("[划线]") } }
+        ModalBottomSheet(onDismissRequest = { showBookmarkSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(420.dp)
+                    .padding(horizontal = 18.dp)
+            ) {
+                TabRow(selectedTabIndex = bmTab) {
+                    Tab(selected = bmTab == 0, onClick = { bmTab = 0 }, text = { Text("书签 (${marks.size})") })
+                    Tab(selected = bmTab == 1, onClick = { bmTab = 1 }, text = { Text("划线笔记 (${notes.size})") })
+                }
+                Spacer(Modifier.height(8.dp))
+                val shown = if (bmTab == 0) marks else notes
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (shown.isEmpty()) {
+                        item {
+                            Text(
+                                if (bmTab == 0) "暂无书签，点击右上角书签即可添加。" else "暂无划线与批注，点击右上角笔记图标可对摘录添加下划线与批注。",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 14.dp)
+                            )
+                        }
+                    }
+                    items(shown, key = { it.id }) { bm ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    currentPageInChapter = 0
+                                    currentChapterIndex = bm.position.toInt().coerceIn(0, chapters.lastIndex.coerceAtLeast(0))
+                                    showBookmarkSheet = false
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(bm.label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                                    if (bm.excerpt.isNotBlank()) {
+                                        Text(bm.excerpt, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    if (bm.note.isNotBlank()) {
+                                        Text("批注：${bm.note}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface)
+                                    }
+                                }
+                                IconButton(onClick = { scope.launch { database.bookmarkDao().delete(bm) } }) {
+                                    Icon(Icons.Rounded.DeleteOutline, "删除")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Add Highlight + Note Dialog
+    if (showAnnotateDialog) {
+        val pagePreview = chapterPages.getOrNull(currentPageInChapter).orEmpty().take(48).replace('\n', ' ').trim()
+        var excerptInput by remember(currentChapterIndex, currentPageInChapter) { mutableStateOf(pagePreview) }
+        var noteInput by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showAnnotateDialog = false },
+            title = { Text("添加下划线高亮与批注") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = excerptInput,
+                        onValueChange = { excerptInput = it },
+                        label = { Text("要高亮下划线的原文片段") },
+                        maxLines = 3
+                    )
+                    OutlinedTextField(
+                        value = noteInput,
+                        onValueChange = { noteInput = it },
+                        label = { Text("批注笔记（可选）") },
+                        maxLines = 3
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val ex = excerptInput.trim()
+                    if (ex.isNotEmpty()) {
+                        scope.launch {
+                            database.bookmarkDao().insert(
+                                BookmarkEntity(
+                                    itemId = item.id,
+                                    label = "[划线] $currentTitle",
+                                    position = currentChapterIndex.toLong(),
+                                    excerpt = ex,
+                                    note = noteInput.trim()
+                                )
+                            )
+                            Toast.makeText(context, "已保存划线批注", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    showAnnotateDialog = false
+                }) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAnnotateDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
+    // Custom TXT Chapter Split Regex Dialog
+    if (showRegexDialog) {
+        var regexDraft by remember { mutableStateOf(customChapterRegex) }
+        AlertDialog(
+            onDismissRequest = { showRegexDialog = false },
+            title = { Text("自定义 TXT 分章正则表达式") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("留空恢复默认中文/英文章节识别；自定义正则将对整行匹配并重新构建目录。", style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(
+                        value = regexDraft,
+                        onValueChange = { regexDraft = it },
+                        label = { Text("例如：^第[0-9]+节.*$") },
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val trimmed = regexDraft.trim()
+                    if (trimmed.isNotEmpty() && runCatching { Regex(trimmed) }.isFailure) {
+                        Toast.makeText(context, "正则表达式语法无效", Toast.LENGTH_SHORT).show()
+                    } else {
+                        customChapterRegex = trimmed
+                        prefs.saveChapterRegex(item.id, trimmed)
+                        showRegexDialog = false
+                    }
+                }) { Text("应用分章") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    customChapterRegex = ""
+                    prefs.saveChapterRegex(item.id, "")
+                    showRegexDialog = false
+                }) { Text("恢复默认") }
+            }
+        )
+    }
+
+    // Enhanced TTS Engine / Voice / Pitch / Sleep / HTTP-Edge Plugin Settings Sheet
+    if (showTtsSettingsSheet) {
+        ModalBottomSheet(onDismissRequest = { showTtsSettingsSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .padding(horizontal = 20.dp, vertical = 10.dp)
+                    .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("TTS 听书引擎与音色设置", style = MaterialTheme.typography.titleLarge)
+
+                Text("语速：${"%.2f".format(ttsRate)}x", style = MaterialTheme.typography.bodyMedium)
+                Slider(value = ttsRate, onValueChange = { ttsManager.setRate(it) }, valueRange = 0.6f..2.2f)
+
+                Text("音调：${"%.2f".format(ttsPitch)}", style = MaterialTheme.typography.bodyMedium)
+                Slider(value = ttsPitch, onValueChange = { ttsManager.setPitch(it) }, valueRange = 0.6f..1.8f)
+
+                Text(
+                    if (sleepMinutes > 0) "定时关闭：剩余 $sleepMinutes 分钟" else "定时关闭：已关闭",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(0 to "关闭", 15 to "15分", 30 to "30分", 60 to "60分").forEach { (min, lbl) ->
+                        FilterChip(
+                            selected = sleepMinutes == min,
+                            onClick = { ttsManager.setSleepTimerMinutes(min) },
+                            label = { Text(lbl) }
+                        )
+                    }
+                }
+
+                if (ttsEngines.isNotEmpty()) {
+                    Text("系统 TTS 引擎 (${ttsEngines.size})", style = MaterialTheme.typography.bodyMedium)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(ttsEngines, key = { it.packageName }) { eng ->
+                            FilterChip(
+                                selected = selectedEngine == eng.packageName || (selectedEngine.isBlank() && ttsEngines.firstOrNull() == eng),
+                                onClick = { ttsManager.initEngine(eng.packageName) },
+                                label = { Text(eng.label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            )
+                        }
+                    }
+                }
+
+                if (ttsVoices.isNotEmpty()) {
+                    Text("音色 (${ttsVoices.size})", style = MaterialTheme.typography.bodyMedium)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(ttsVoices.take(24), key = { it.name }) { v ->
+                            FilterChip(
+                                selected = selectedVoice == v.name,
+                                onClick = { ttsManager.applyVoice(v.name) },
+                                label = { Text("${v.localeTag} · ${v.name.takeLast(14)}") }
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+                Text("自定义 HTTP / Edge-TTS 插件接口（可选）", style = MaterialTheme.typography.titleSmall)
+                OutlinedTextField(
+                    value = ttsPluginEndpoint,
+                    onValueChange = { ttsPluginEndpoint = it },
+                    label = { Text("HTTP POST 音频合成接口 URL（留空用系统引擎）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = ttsPluginVoice,
+                    onValueChange = { ttsPluginVoice = it },
+                    label = { Text("插件音色 ID（如 zh-CN-XiaoxiaoNeural）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(
+                    onClick = {
+                        ttsManager.setPluginConfig(TtsPluginConfig(ttsPluginEndpoint, ttsPluginVoice, ttsRate, ttsPitch))
+                        showTtsSettingsSheet = false
+                        Toast.makeText(context, "TTS 听书设置已应用", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("应用设置")
+                }
+                Spacer(Modifier.height(10.dp))
+            }
+        }
     }
 }
 

@@ -61,7 +61,7 @@ class ReadingStatsManager(context: Context) {
     private val prefs = context.getSharedPreferences("myreader_reading_stats", Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true }
 
-    private val _summary = MutableStateFlow(computeSummary(loadStore()))
+    private val _summary = MutableStateFlow(computeSummary(withPeerTotals(loadStore())))
     val summary: StateFlow<ReadingStatsSummary> = _summary.asStateFlow()
 
     private fun loadStore(): ReadingStatsStore {
@@ -71,9 +71,10 @@ class ReadingStatsManager(context: Context) {
 
     private fun saveStore(store: ReadingStatsStore) {
         prefs.edit().putString("stats_json", json.encodeToString(store)).apply()
-        _summary.value = computeSummary(store)
+        _summary.value = computeSummary(withPeerTotals(store))
     }
 
+    @Synchronized
     fun recordSession(
         itemId: String,
         title: String,
@@ -87,8 +88,47 @@ class ReadingStatsManager(context: Context) {
         saveStore(updated)
     }
 
+    @Synchronized
     fun refresh() {
-        _summary.value = computeSummary(loadStore())
+        _summary.value = computeSummary(withPeerTotals(loadStore()))
+    }
+
+    @Synchronized
+    internal fun localTotalsForSync(): ReadingStatsStore = loadStore().copy(recentSessions = emptyList())
+
+    @Synchronized
+    internal fun mergePeerTotals(deviceId: String, incoming: ReadingStatsStore) {
+        val clean = ReadingStatsStore(
+            daily = incoming.daily.filter { (date, bucket) ->
+                date.matches(Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}")) &&
+                    bucket.seconds in 0..31_536_000L && bucket.sessions in 0..100_000
+            }.mapValues { (date, bucket) -> bucket.copy(date = date) },
+            byMediaType = incoming.byMediaType.filter { (media, seconds) ->
+                media.length in 1..24 && seconds in 0..31_536_000_000L
+            }
+        )
+        if (clean.daily.size > 4000 || clean.byMediaType.size > 24) return
+        val key = "peer_stats.$deviceId"
+        val encoded = json.encodeToString(clean)
+        if (runCatching { prefs.getString(key, null) }.getOrNull() == encoded) return
+        prefs.edit().putString(key, encoded).apply()
+        refresh()
+    }
+
+    private fun withPeerTotals(local: ReadingStatsStore): ReadingStatsStore {
+        val daily = local.daily.toMutableMap()
+        val formats = local.byMediaType.toMutableMap()
+        for ((key, raw) in prefs.all) {
+            if (!key.startsWith("peer_stats.") || raw !is String) continue
+            val peer = runCatching { json.decodeFromString<ReadingStatsStore>(raw) }.getOrNull() ?: continue
+            for ((date, bucket) in peer.daily) {
+                val previous = daily[date] ?: DailyReadingBucket(date)
+                daily[date] = previous.copy(seconds = previous.seconds + bucket.seconds,
+                    sessions = previous.sessions + bucket.sessions)
+            }
+            for ((media, seconds) in peer.byMediaType) formats[media] = (formats[media] ?: 0L) + seconds
+        }
+        return local.copy(daily = daily, byMediaType = formats)
     }
 
     companion object {

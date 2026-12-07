@@ -80,6 +80,7 @@ import androidx.exifinterface.media.ExifInterface
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.myreader.core.storage.LibraryItemEntity
+import com.myreader.core.storage.ReaderDocument
 import com.myreader.core.storage.LocalLibraryManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -101,6 +102,9 @@ fun ImageViewerScreen(
     initialResolvedFile: File,
     galleryItems: List<LibraryItemEntity>,
     remoteImageUrl: String? = null,
+    remoteImageHeaders: Map<String, String> = emptyMap(),
+    document: ReaderDocument? = null,
+    onImageRead: (() -> Unit)? = null,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -132,12 +136,14 @@ fun ImageViewerScreen(
     var showExifSheet by remember { mutableStateOf(false) }
     var exifSummary by remember { mutableStateOf<ImageExifSummary?>(null) }
 
-    LaunchedEffect(activeFile.absolutePath, remoteImageUrl) {
+    LaunchedEffect(activeFile.absolutePath, remoteImageUrl, document) {
         scale = 1f
         panOffset = Offset.Zero
         rotationDeg = 0f
         exifSummary = if (remoteImageUrl.isNullOrBlank()) {
-            withContext(Dispatchers.IO) { readExifSummary(activeFile) }
+            withContext(Dispatchers.IO) {
+                runCatching { readExifSummary(activeFile, document, activeItem.fileSizeBytes) }.getOrNull()
+            }
         } else {
             ImageExifSummary(
                 width = 0,
@@ -247,10 +253,16 @@ fun ImageViewerScreen(
         ) {
             AsyncImage(
                 model = ImageRequest.Builder(context)
-                    .data(if (!remoteImageUrl.isNullOrBlank()) remoteImageUrl else activeFile)
+                    .data(remoteImageUrl?.takeIf { it.isNotBlank() } ?: document?.uri ?: activeFile)
+                    .apply {
+                        if (!remoteImageUrl.isNullOrBlank()) {
+                            remoteImageHeaders.forEach { (k, v) -> addHeader(k, v) }
+                        }
+                    }
                     .crossfade(false)
                     .build(),
                 contentDescription = activeItem.title,
+                onSuccess = { onImageRead?.invoke() },
                 contentScale = if (fillCrop) ContentScale.Crop else ContentScale.Fit,
                 modifier = Modifier
                     .fillMaxSize()
@@ -438,14 +450,14 @@ private fun ExifRow(label: String, value: String) {
     }
 }
 
-private fun readExifSummary(file: File): ImageExifSummary {
+private fun readExifSummary(file: File, document: ReaderDocument?, documentSize: Long): ImageExifSummary {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    if (document == null) BitmapFactory.decodeFile(file.absolutePath, bounds)
+    else document.openStream().use { BitmapFactory.decodeStream(it, null, bounds) }
     var camera = ""
     var date = ""
     var exposure = ""
-    runCatching {
-        val exif = ExifInterface(file)
+    fun readExif(exif: ExifInterface) {
         val make = exif.getAttribute(ExifInterface.TAG_MAKE).orEmpty().trim()
         val model = exif.getAttribute(ExifInterface.TAG_MODEL).orEmpty().trim()
         camera = listOf(make, model).filter { it.isNotBlank() }.distinct().joinToString(" ")
@@ -456,10 +468,14 @@ private fun readExifSummary(file: File): ImageExifSummary {
         val exp = exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)?.let { "${it}s" }.orEmpty()
         exposure = listOf(fStop, exp, iso).filter { it.isNotBlank() }.joinToString(" · ")
     }
+    runCatching {
+        if (document == null) readExif(ExifInterface(file))
+        else document.openStream().use { readExif(ExifInterface(it)) }
+    }
     return ImageExifSummary(
         width = bounds.outWidth.coerceAtLeast(0),
         height = bounds.outHeight.coerceAtLeast(0),
-        fileSizeText = LocalLibraryManager.formatBytes(file.length()),
+        fileSizeText = LocalLibraryManager.formatBytes(if (document == null) file.length() else documentSize),
         camera = camera,
         dateTaken = date,
         exposure = exposure

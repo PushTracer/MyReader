@@ -4,6 +4,8 @@ import argparse
 import ctypes
 import json
 import os
+import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -66,12 +68,15 @@ def _write_cli(message, *, error=False):
 
 def run_smoke_test(storage_dirs=None):
     """Check the bundled UI and API with a fresh loopback server."""
+    import qrcode.image.svg  # noqa: F401
+    import zeroconf  # noqa: F401
     with tempfile.TemporaryDirectory(prefix="myreader-smoke-") as temp_dir:
         server_handle = start_embedded_server(storage_dirs or [temp_dir], port=0, enable_beacon=False,
                                               config_file=Path(temp_dir) / "config.json")
         try:
             for path in ("/", "/api/info", "/api/version", "/api/progress", "/api/storage/location",
                          "/static/app.js", "/static/readers.js", "/static/styles.css",
+                         "/static/vault_crypto.js", "/static/vault_sw.js", "/vault-sw.js",
                          "/static/vendor/pdfjs/pdf.min.mjs", "/static/vendor/pdfjs/pdf.worker.min.mjs"):
                 with closing(HTTPConnection("127.0.0.1", server_handle.port, timeout=5)) as connection:
                     connection.request("GET", path)
@@ -85,8 +90,8 @@ def run_smoke_test(storage_dirs=None):
                             raise RuntimeError("The server did not expose library and progress versions")
                         if path.endswith(".mjs") and response.headers.get_content_type() not in {"text/javascript", "application/javascript"}:
                             raise RuntimeError(f"Incorrect JavaScript module MIME type for {path}")
-                        asset = "index.html" if path == "/" else path.removeprefix("/static/")
-                        if (path == "/" or path.startswith("/static/")) and body != (STATIC_DIR / asset).read_bytes():
+                        asset = "index.html" if path == "/" else "vault_sw.js" if path == "/vault-sw.js" else path.removeprefix("/static/")
+                        if (path == "/" or path == "/vault-sw.js" or path.startswith("/static/")) and body != (STATIC_DIR / asset).read_bytes():
                             raise RuntimeError(f"Served content differs from the bundled {asset}")
         finally:
             server_handle.stop()
@@ -145,6 +150,38 @@ def _show_message(message, flags=0):
         _write_cli(message, error=True)
 
 
+def resolve_webview_data_dir(primary_dir):
+    """Resolve the user cache and publish a complete copy of the legacy profile if needed."""
+    if sys.platform == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        cache_root = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
+        destination = cache_root / "MyReader" / "WebView2"
+    else:
+        destination = Path.home() / ".cache" / "myreader" / "webview"
+
+    legacy = Path(primary_dir) / ".myreader_webview"
+
+    def is_link(path):
+        info = path.lstat()
+        return stat.S_ISLNK(info.st_mode) or bool(
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+    def ignore_links(directory, names):
+        return [name for name in names if is_link(Path(directory) / name)]
+
+    try:
+        if not destination.exists() and legacy.is_dir() and not is_link(legacy):
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".webview-migration-", dir=destination.parent) as stage:
+                profile = Path(stage) / "profile"
+                shutil.copytree(legacy, profile, ignore=ignore_links)
+                if not destination.exists():
+                    profile.rename(destination)
+    except OSError:
+        pass  # The runtime can initialize a fresh profile if the old files are locked or unavailable.
+    return destination
+
+
 def run_desktop(storage_dirs, port, device_name, enable_beacon):
     enable_high_dpi()
     storage_dirs = configured_storage_dirs(storage_dirs)
@@ -152,7 +189,7 @@ def run_desktop(storage_dirs, port, device_name, enable_beacon):
         server_handle = startup.submit(start_embedded_server, storage_dirs, port, device_name, enable_beacon).result()
     try:
         primary_dir = server_handle.index.primary_dir if server_handle.index else Path(storage_dirs[0]).resolve()
-        webview_data_dir = primary_dir / ".myreader_webview"
+        webview_data_dir = resolve_webview_data_dir(primary_dir)
         try:
             _run_native_window(server_handle.url, webview_data_dir)
         except Exception as exc:
@@ -172,10 +209,11 @@ def run_desktop(storage_dirs, port, device_name, enable_beacon):
 
 
 def main():
-    if sys.argv[1:] == ["--internal-regex-worker"]:
+    if sys.argv[1:] in (["--internal-regex-worker"], ["--internal-regex-worker-loop"]):
+        worker = pc_regex_worker.run_loop if sys.argv[1].endswith("-loop") else pc_regex_worker.run
         with closing(sys.stdin.buffer if sys.stdin else _windows_stream(-10, "rb")) as stdin:
             with closing(sys.stdout.buffer if sys.stdout else _windows_stream(-11, "wb")) as stdout:
-                pc_regex_worker.run(stdin, stdout)
+                worker(stdin, stdout)
         return 0
 
     parser = argparse.ArgumentParser(description=TITLE)

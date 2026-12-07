@@ -1,12 +1,15 @@
 import base64
 import gzip
+import hashlib
 import http.client
 import importlib.util
 import io
+import ipaddress
 import json
 import os
 import re
 import socket
+import sqlite3
 import ssl
 import struct
 import sys
@@ -31,12 +34,16 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 import myreader_desktop
 import myreader_pc_server
 import pc_engines
+import pc_lan_sync
+import pc_library_state
+import pc_remote_library
 from myreader_pc_server import PcLibraryIndex, ThreadingHTTPServer, launch_desktop_window, make_handler, start_embedded_server
 from pc_engines import (
     ComicArchiveParser, DocxParser, ImageExifReader, PcBackgroundTaskManager, PcLanPeerManager,
     PcPdfToolkit, PcStorageAnalyzer, PcWebNovelScraper, PptxParser, TextBookParser, staged_path,
     parse_legado_sources,
 )
+from pc_storage import DB_NAME, LEGACY_NAME, PcMetadataStore
 
 
 def setUpModule():
@@ -45,6 +52,14 @@ def setUpModule():
     config = patch.dict(os.environ, {"MYREADER_CONFIG_FILE": str(Path(temp.name) / "config.json")})
     config.start()
     unittest.addModuleCleanup(config.stop)
+
+
+def allow_loopback_lan():
+    return patch.object(
+        PcLanPeerManager,
+        "LAN_NETWORKS",
+        PcLanPeerManager.LAN_NETWORKS + (ipaddress.ip_network("127.0.0.0/8"),),
+    )
 
 
 class HttpTests(unittest.TestCase):
@@ -195,6 +210,69 @@ class EmbeddedServerTests(unittest.TestCase):
                 with suppress(ConnectionResetError):
                     self.assertEqual(b"", client.recv(1))
 
+    def test_sse_broadcasts_changes_and_releases_stream_on_stop(self):
+        with (patch.object(ThreadingHTTPServer, "MAX_WORKERS", 1),
+              patch.object(ThreadingHTTPServer, "MAX_EVENT_STREAMS", 1),
+              patch.object(ThreadingHTTPServer, "SSE_HEARTBEAT_SECONDS", 0.1)):
+            handle = self.start_server(port=0, enable_beacon=False)
+            origin = f"http://127.0.0.1:{handle.port}"
+            headers = {"Origin": origin, "Sec-Fetch-Site": "same-origin"}
+            with closing(http.client.HTTPConnection("127.0.0.1", handle.port, timeout=3)) as connection:
+                connection.request("GET", "/api/events", headers=headers)
+                with connection.getresponse() as response:
+                    self.assertEqual((200, "text/event-stream"), (response.status, response.headers.get_content_type()))
+                    self.assertEqual(b": connected\n", response.readline())
+                    self.assertEqual(b"\n", response.readline())
+                    self.assertEqual(b": heartbeat\n", response.readline())
+                    self.assertEqual(b"\n", response.readline())
+                    self.assertEqual(503, self.get(handle.port, "/api/events")[0])
+                    self.assertEqual(200, self.get(handle.port, "/api/info")[0])
+
+                    (handle.index.primary_dir / "Reading.txt").write_bytes(b"Reading")
+                    item, = handle.index.rescan()
+                    self.assertTrue(handle.index.update_progress({"itemId": item["id"], "lastPosition": 4,
+                                    "totalUnits": 8, "progress": 0.5, "lastOpenedAt": item["lastOpenedAt"] + 100}))
+                    handle.index.tasks.enqueue("TEST", "Refresh test", "", lambda reporter: None)
+                    handle.index._save_paired_peers([{"host": "192.168.1.8", "port": 18923, "deviceId": "fixture"}])
+
+                    versions = {}
+                    expected = {"library", "progress", "tasks", "peers", "handoff"}
+                    deadline = time.monotonic() + 3
+                    while expected - versions.keys() and time.monotonic() < deadline:
+                        line = response.readline()
+                        if line.startswith(b"event: "):
+                            topic = line.decode("ascii").split(": ", 1)[1].strip()
+                            data = response.readline().removeprefix(b"data: ")
+                            version = json.loads(data)["version"]
+                            self.assertGreater(version, versions.get(topic, 0))
+                            versions[topic] = version
+                    self.assertEqual(expected, versions.keys())
+                    handle.stop()
+                    response.read()
+                    self.assertTrue(response.isclosed())
+            self.assert_server_stopped(handle.port)
+
+    def test_sse_only_accepts_same_origin_loopback(self):
+        handle = self.start_server(port=0, enable_beacon=False)
+
+        def request(headers):
+            with closing(http.client.HTTPConnection("127.0.0.1", handle.port, timeout=2)) as connection:
+                connection.request("GET", "/api/events", headers=headers)
+                with connection.getresponse() as response:
+                    return response.status
+
+        self.assertEqual(403, request({"Host": "192.168.1.8"}))
+        self.assertEqual(403, request({"Origin": "https://example.com"}))
+        self.assertEqual(403, request({"Sec-Fetch-Site": "cross-site"}))
+        accept = myreader_pc_server.EmbeddedHTTPServer.get_request
+
+        def receive_lan_request(server):
+            client, (_, port) = accept(server)
+            return client, ("192.168.1.8", port)
+
+        with patch.object(myreader_pc_server.EmbeddedHTTPServer, "get_request", receive_lan_request):
+            self.assertEqual(403, request({"Host": "localhost", "Origin": "http://localhost"}))
+
     def test_embedded_server_reuses_existing_myreader_without_owning_it(self):
         owner = self.start_server(port=0, enable_beacon=False)
         unused = self.root / "unused"
@@ -213,21 +291,137 @@ class EmbeddedServerTests(unittest.TestCase):
         self.assertFalse((self.root / ".myreader_webview").exists())
 
     def test_desktop_fallback_serves_until_the_browser_exits(self):
+        webview_cache = self.root / "profile"
+
         def open_fallback(url, *, browser_profile, on_default_browser):
-            self.assertEqual(self.root.resolve() / ".myreader_webview" / "fallback-browser", browser_profile)
+            self.assertEqual(webview_cache / "fallback-browser", browser_profile)
             self.assertTrue(callable(on_default_browser))
             opened_ports.append(int(url.rsplit(":", 1)[1]))
             self.assertEqual(200, self.get(opened_ports[0], "/api/info")[0])
             return True
 
         opened_ports = []
-        with patch.object(myreader_desktop, "_run_native_window", side_effect=RuntimeError("WebView2 unavailable")), \
-             patch.object(myreader_desktop, "launch_desktop_window", side_effect=open_fallback):
+        with (patch.object(myreader_desktop, "resolve_webview_data_dir", return_value=webview_cache),
+              patch.object(myreader_desktop, "_run_native_window", side_effect=RuntimeError("WebView2 unavailable")),
+              patch.object(myreader_desktop, "launch_desktop_window", side_effect=open_fallback)):
             self.assertEqual(0, myreader_desktop.run_desktop([self.root], 0, None, False))
         self.assert_server_stopped(opened_ports[0])
 
 
 class PcServerTests(HttpTests):
+    def test_catalog_returns_legacy_array_and_opt_in_filtered_pages(self):
+        base = self.root / "Reference"
+        nested = base / "Notes"
+        sibling = self.root / "References"
+        nested.mkdir(parents=True)
+        sibling.mkdir()
+        fixtures = {
+            "Alpha.pdf": (base, 8), "Beta.pdf": (nested, 4), "Gamma.txt": (nested, 12),
+            "Excluded.pdf": (sibling, 16), "Minutes.docx": (base, 2),
+        }
+        for name, (folder, length) in fixtures.items():
+            (folder / name).write_bytes(b"x" * length)
+        self.index.rescan()
+
+        def load(**query):
+            suffix = "?" + urlencode(query) if query else ""
+            return self.json_request("GET", "/api/catalog" + suffix)
+
+        def titles(items):
+            return [item["title"] for item in items]
+
+        self.assertIsInstance(load(), list)
+        self.assertCountEqual(["Alpha", "Beta", "Gamma", "Excluded", "Minutes"], titles(load()))
+        self.assertEqual(["Alpha", "Beta", "Gamma", "Minutes"], titles(load(folder="Reference", sort="title")))
+        self.assertEqual(["Beta", "Gamma"], titles(load(folder="Reference/Notes", sort="title")))
+        self.assertEqual(["Beta"], titles(load(q="bEtA", type="PDF", folder="Reference")))
+        self.assertEqual(["Minutes"], titles(load(type="DOCX")))
+        self.assertEqual(["Gamma"], titles(load(type="TXT")))
+        self.assertEqual([], load(q="missing"))
+
+        page = dict(limit=1, type="PDF", folder="Reference", sort="title")
+        first = load(**page)
+        self.assertEqual(["Alpha"], titles(first["items"]))
+        self.assertEqual((2, 1, 1, True), (first["total"], first["page"], first["limit"], first["hasMore"]))
+        self.assertIn("Reference", first["folders"])
+        second = load(page=2, **page)
+        self.assertEqual(["Beta"], titles(second["items"]))
+        self.assertEqual((2, 2, 1, False), (second["total"], second["page"], second["limit"], second["hasMore"]))
+        third = load(page=3, **page)
+        self.assertEqual(([], 2, False), (third["items"], third["total"], third["hasMore"]))
+        self.assertEqual(["Beta"], titles(load(paged=1, q="BETA", type="PDF", folder="Reference", sort="size")["items"]))
+        self.assertEqual(500, load(limit=900)["limit"])
+
+    def test_http11_reuses_connection_for_json_and_range_responses(self):
+        item, _, data = self.add_sample()
+        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)) as connection:
+            connection.request("GET", "/api/catalog")
+            with connection.getresponse() as response:
+                self.assertEqual((200, 11, False), (response.status, response.version, response.will_close))
+                self.assertEqual([item], json.load(response))
+            original = connection.sock
+            self.assertIsNotNone(original)
+
+            connection.request("GET", f"/api/file/{item['id']}", headers={"Range": "bytes=3-12"})
+            with connection.getresponse() as response:
+                self.assertEqual((206, "10", False), (response.status, response.getheader("Content-Length"), response.will_close))
+                self.assertEqual(data[3:13], response.read())
+            self.assertIs(original, connection.sock)
+
+            connection.request("GET", "/api/version")
+            with connection.getresponse() as response:
+                self.assertEqual(200, response.status)
+                self.assertEqual(2, json.load(response)["libraryVersion"])
+            self.assertIs(original, connection.sock)
+
+    def test_local_video_range_connection_reset_closes_file_and_preserves_server(self):
+        path = self.root / "Streaming.mp4"
+        with path.open("wb") as video:
+            video.write(b"x" * 16)
+            video.truncate(16 * 1024 * 1024)
+        item, = self.index.rescan()
+        route = f"/api/file/{item['id']}"
+        released = threading.Event()
+        open_file = self.index.open_file
+
+        class ObservedStream:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def __getattr__(self, name):
+                return getattr(self.stream, name)
+
+            def __enter__(self):
+                self.stream.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                try:
+                    return self.stream.__exit__(*args)
+                finally:
+                    released.set()
+
+        def open_observed(item_id):
+            path, stream = open_file(item_id)
+            return path, ObservedStream(stream)
+
+        with (patch.object(self.index, "open_file", side_effect=open_observed),
+              patch.object(ThreadingHTTPServer, "handle_error") as server_error):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=3) as client:
+                client.sendall(f"GET {route} HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-\r\n\r\n".encode())
+                with client.makefile("rb") as stream:
+                    self.assertIn(b" 206 ", stream.readline())
+                    while (line := stream.readline()) not in (b"\r\n", b""):
+                        pass
+                    self.assertEqual(b"x", stream.read(1))
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                  struct.pack("HH" if sys.platform == "win32" else "ii", 1, 0))
+            self.assertTrue(released.wait(3), "File stream remained open after the client reset")
+            status, _, body = self.request("GET", route, headers={"Range": "bytes=0-9"})
+            self.assertEqual((206, b"x" * 10), (status, body))
+            self.assertEqual([item], self.json_request("GET", "/api/catalog"))
+            server_error.assert_not_called()
+
     def test_library_version_is_ram_only_and_tracks_upload_and_rescan(self):
         version_route = "/api/library/version"
         with patch.object(self.index, "rescan", side_effect=AssertionError("Version endpoint rescanned storage")), \
@@ -542,6 +736,11 @@ def wait_for(condition, timeout=5):
             return result
         time.sleep(0.01)
     raise AssertionError("Timed out waiting for test condition")
+
+
+def library_files(*roots):
+    return {path: (path.read_bytes(), path.stat().st_mtime_ns) if path.is_file() else None
+            for root in roots for path in root.rglob("*") if path not in PcMetadataStore.files(root)}
 
 
 def check_pdf_xref(test, payload, pages):
@@ -1034,6 +1233,89 @@ class DesktopApiTests(HttpTests):
         self.assertIs(self.post(route, {"hideCovers": False})["hideCovers"], False)
         self.assertIs(self.json_request("GET", route)["hideCovers"], False)
 
+    def test_legacy_json_migrates_all_sections_to_wal_and_keeps_exact_backup(self):
+        root = self.base / "legacy-metadata"
+        root.mkdir()
+        book = root / "book.txt"
+        book.write_bytes(b"text")
+        old_name = book.with_name("previous-name.txt")
+        item_id = "legacy-item-id"
+        marks = [{"id": "a", "position": 44, "label": "Chapter", "note": "Note", "createdAt": 10},
+                 {"position": 45, "label": "Imported bookmark", "createdAt": 15}]
+        source, = parse_legado_sources(json.dumps({"bookSourceName": "Legacy", "bookSourceUrl": "https://example.org",
+                                                   "bookSourceType": 2, "enabled": False}))
+        read = {"key": f"{source['id']}|https://example.org/book", "sourceId": source["id"],
+                "title": "Followed", "isFavorite": True, "lastChapterIndex": 2, "updatedAt": 20}
+        peers = [{"host": "192.168.0.7", "port": 18923, "deviceId": "phone", "deviceName": "Phone",
+                  "pairedAt": 11, "connectionMode": "direct", "inboundToken": "retained-fixture-token"}]
+        stats = {"daily": {"2026-12-07": {"seconds": 30, "units": 2, "sessions": 1}},
+                 "byMediaType": {"TEXT": 30}, "recentSessions": [{"itemId": item_id, "seconds": 30, "units": 2}]}
+        settings = {"novelSourcesSeeded": True, "novelSourcesSeededVersion": 2, "fontScale": 1.25,
+                    "hideCovers": True, "preset": {"name": "Reader"}}
+        progress = {"lastPosition": 44, "totalUnits": 100, "progress": 0.44, "lastOpenedAt": 1700000000000,
+                    "title": "My book", "folderTag": "Reference", "otherField": "kept"}
+        legacy = root / LEGACY_NAME
+        payload = json.dumps({"deviceId": "legacy-device", "pathIds": {str(book): item_id, str(old_name): item_id},
+                              "progress": {item_id: progress}, "bookmarks": {item_id: marks}, "novelSources": [source],
+                              "onlineReads": {read["key"]: read}, "pairedPeers": peers, "readingStats": stats,
+                              "settings": settings}).encode("utf-8")
+        legacy.write_bytes(payload)
+        with closing(sqlite3.connect(root / DB_NAME)):
+            pass
+
+        backup = root / f"{LEGACY_NAME}.bak"
+        with closing(PcLibraryIndex(root, [], "Legacy PC", config_file=self.config_file)) as index:
+            store = index._store
+            for pragma, expected in (("journal_mode", "wal"), ("synchronous", 1),
+                                     ("foreign_keys", 1), ("busy_timeout", 5000)):
+                self.assertEqual([(expected,)], store.rows(f"PRAGMA {pragma}"))
+            self.assertEqual(["item_id", "created_at"], [row[2] for row in store.rows("PRAGMA index_info(bookmarks_item_created)")])
+            self.assertEqual(["enabled", "source_type"], [row[2] for row in store.rows("PRAGMA index_info(novel_sources_enabled_type)")])
+            self.assertEqual("legacy-device", index.device_id)
+            self.assertEqual({os.path.normcase(path): item_id for path in (str(book), str(old_name))}, store.path_ids())
+            item, = index.catalog_dtos()
+            self.assertEqual(item_id, item["id"])
+            dto_progress = {key: value for key, value in progress.items() if key != "otherField"}
+            self.assertEqual(dto_progress, {key: item[key] for key in dto_progress})
+            self.assertEqual(progress, store.item_fields(item_id))
+            self.assertEqual(marks, index.get_bookmarks(item_id))
+            self.assertEqual([source], index.novel_sources())
+            self.assertEqual([read], index.online_reads())
+            self.assertEqual(peers, index._paired_peers())
+            self.assertEqual(stats, store.stats())
+            self.assertEqual(settings, store.settings())
+            self.assertEqual(payload, backup.read_bytes())
+            self.assertFalse(legacy.exists())
+            self.assertTrue(index.update_progress({"itemId": item_id, "lastPosition": 51, "totalUnits": 100,
+                                                  "progress": 0.51, "lastOpenedAt": progress["lastOpenedAt"] + 1}))
+            index.delete_novel_source(source["id"])
+
+        # A retry after the database committed but the legacy rename was interrupted must not reimport stale data.
+        legacy.write_bytes(payload)
+        with closing(PcLibraryIndex(root, [], "Reopened PC", config_file=self.config_file)) as reopened:
+            self.assertEqual(51, reopened.catalog_dtos()[0]["lastPosition"])
+            self.assertEqual([], reopened.novel_sources())
+            self.assertEqual(marks, reopened.get_bookmarks(item_id))
+        self.assertFalse(legacy.exists())
+        self.assertEqual(payload, backup.read_bytes())
+
+    def test_legacy_json_migration_rolls_back_before_backing_up_on_validation_failure(self):
+        root = self.base / "failed-migration"
+        root.mkdir()
+        legacy = root / LEGACY_NAME
+        payload = b'{"deviceId":"legacy-device","settings":{"fontScale":1.25}}'
+        legacy.write_bytes(payload)
+        with patch.object(PcMetadataStore, "verify", side_effect=OSError("integrity check failed")):
+            with self.assertRaisesRegex(OSError, "integrity check failed"):
+                PcMetadataStore(root)
+        self.assertEqual(payload, legacy.read_bytes())
+        self.assertFalse((root / f"{LEGACY_NAME}.bak").exists())
+        with closing(sqlite3.connect(root / DB_NAME)) as database:
+            self.assertEqual([], database.execute("SELECT * FROM settings").fetchall())
+        with closing(PcMetadataStore(root)) as store:
+            self.assertEqual("legacy-device", store.setting("deviceId", scope="library"))
+            self.assertEqual(1.25, store.setting("fontScale"))
+
     def test_storage_relocation_moves_indexed_files_and_vault_and_restores_ids_on_restart(self):
         (self.root / "nested").mkdir()
         book = self.root / "nested" / "book.txt"
@@ -1091,7 +1373,14 @@ class DesktopApiTests(HttpTests):
                          json.loads(self.config_file.read_text(encoding="utf-8")))
         self.assertEqual([target, self.extra], myreader_pc_server.configured_storage_dirs(config_file=self.config_file))
         self.assertEqual([self.root], myreader_pc_server.configured_storage_dirs([self.root], self.config_file))
-        self.assertEqual(peers, json.loads((target / ".myreader_pc_meta.json").read_text(encoding="utf-8"))["pairedPeers"])
+        self.assertEqual(peers, self.index._paired_peers())
+        self.assertTrue((target / DB_NAME).is_file())
+        self.assertFalse(any(path.exists() for path in PcMetadataStore.files(self.root)))
+        with closing(sqlite3.connect(target / DB_NAME)) as database:
+            self.assertEqual([("ok",)], database.execute("PRAGMA integrity_check").fetchall())
+            self.assertEqual((os.path.normcase(str(target / "nested" / "renamed.txt")), 25, 50, 0.5),
+                             database.execute("SELECT path_norm, lastPosition, totalUnits, progress FROM items WHERE id=?",
+                                              (book_id,)).fetchone())
         self.assertIn(source["id"], {entry["id"] for entry in self.index.novel_sources()})
         wait_for(lambda: (target / ".myreader_pc_tasks.json").is_file())
         with patch.dict(os.environ, {"MYREADER_CONFIG_FILE": str(self.config_file)}):
@@ -1105,12 +1394,13 @@ class DesktopApiTests(HttpTests):
                 restarted.stop()
 
     def test_storage_relocation_without_migration_leaves_old_files_and_carries_settings(self):
-        self.upload("untouched.mp4", b"old file")
+        item = self.upload("untouched.mp4", b"old file")
         self.post("/api/settings", {"fontScale": 1.2})
         self.post("/api/vault/config", {"initialized": True})
         peers = [{"host": "192.168.0.25", "port": 18923, "deviceName": "Phone", "pairedAt": 1}]
         self.index._save_paired_peers(peers)
-        previous = {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        previous = {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob("*")
+                    if path.is_file() and path not in PcMetadataStore.files(self.root)}
         target = self.base / "new"
         target.mkdir()
         (target / "existing.txt").write_text("new file", encoding="utf-8")
@@ -1118,7 +1408,11 @@ class DesktopApiTests(HttpTests):
         task = wait_for(lambda: self.task_finished(result["taskId"]))
         self.assertEqual("COMPLETED", task["status"], task)
         self.assertEqual(previous, {path.relative_to(self.root): path.read_bytes()
-                                    for path in self.root.rglob("*") if path.is_file()})
+                                    for path in self.root.rglob("*")
+                                    if path.is_file() and path not in PcMetadataStore.files(self.root)})
+        with closing(PcMetadataStore(self.root)) as old_store:
+            self.assertEqual(1.2, old_store.setting("fontScale"))
+            self.assertEqual(item["id"], old_store.path_ids()[os.path.normcase(item["savedPath"])])
         self.assertEqual({"existing"}, set(self.catalog()))
         self.assertEqual(1.2, self.json_request("GET", "/api/settings")["fontScale"])
         self.assertFalse(self.json_request("GET", "/api/vault/config")["initialized"])
@@ -1141,6 +1435,30 @@ class DesktopApiTests(HttpTests):
             self.assertEqual(str(target), self.post("/api/storage/pick-folder")["path"])
         self.assertFalse(target.exists())
         self.assertFalse(self.config_file.exists())
+
+    def test_storage_move_refuses_existing_sqlite_legacy_metadata_or_vault(self):
+        item, file, content = self.add_sample()
+        target = self.base / "occupied"
+        target.mkdir()
+        with closing(PcMetadataStore(target)) as other:
+            other.set_settings({"fontScale": 1.5})
+
+        route = "/api/storage/relocate"
+        move = {"targetDir": str(target), "migrateFiles": True}
+        self.post(route, move, expected=409)
+        with closing(PcMetadataStore(target)) as other:
+            self.assertEqual(1.5, other.setting("fontScale"))
+        (target / DB_NAME).unlink()
+        with (target / LEGACY_NAME).open("w", encoding="utf-8") as legacy:
+            json.dump({"deviceId": "other-library"}, legacy)
+        self.post(route, move, expected=409)
+        (target / LEGACY_NAME).unlink()
+        (target / ".myreader_vault").mkdir()
+        self.post(route, move, expected=409)
+
+        self.assertFalse(self.config_file.exists())
+        self.assertEqual(content, file.read_bytes())
+        self.assertEqual([item], self.json_request("GET", "/api/catalog"))
 
     def test_storage_migration_rolls_back_on_config_failure_and_stays_readable_while_copying(self):
         item, source, content = self.add_sample()
@@ -1186,8 +1504,8 @@ class DesktopApiTests(HttpTests):
         self.assertEqual(Counter({0: 4, 2: 2}), Counter(source["sourceType"] for source in initial))
         self.assertTrue(all(source["format"] == "legado" and source["enabled"] and not source["usesJs"]
                             for source in initial))
-        self.assertTrue(json.loads(self.index.meta_file.read_text(encoding="utf-8"))["settings"]["novelSourcesSeeded"])
-        self.assertEqual(2, json.loads(self.index.meta_file.read_text(encoding="utf-8"))["settings"]["novelSourcesSeededVersion"])
+        self.assertIs(self.index._store.setting("novelSourcesSeeded"), True)
+        self.assertEqual(2, self.index._store.setting("novelSourcesSeededVersion"))
         custom_export = {"bookSourceName": "Custom", "bookSourceUrl": "https://example.org", "enabled": False}
         imported = self.post("/api/novel/import-legado", {"jsonText": json.dumps(custom_export)})
         custom, = [source for source in imported["sources"] if source["name"] == "Custom"]
@@ -1213,7 +1531,9 @@ class DesktopApiTests(HttpTests):
         with closing(PcLibraryIndex(legacy, [], "Legacy PC", config_file=self.config_file)) as upgraded:
             self.assertEqual([custom, *initial], upgraded.novel_sources())
             self.assertEqual({"skin": "paper_light", "hideCovers": False, "videoSpeed": 1.0}, upgraded.settings())
-        self.assertTrue(json.loads(meta.read_text(encoding="utf-8"))["settings"]["novelSourcesSeeded"])
+            self.assertIs(upgraded._store.setting("novelSourcesSeeded"), True)
+        self.assertFalse(meta.exists())
+        self.assertTrue(meta.with_suffix(".json.bak").is_file())
 
     def test_v1_novel_source_seed_upgrade_preserves_existing_sources_and_preferences(self):
         current = {source["id"]: source for source in PcWebNovelScraper.default_sources()}
@@ -1238,7 +1558,7 @@ class DesktopApiTests(HttpTests):
                                      {source["id"]: source for source in upgraded.novel_sources()})
                     self.assertEqual({"skin": "paper_light", "hideCovers": False, "videoSpeed": 1.0},
                                      upgraded.settings({"novelSourcesSeededVersion": 1}))
-                    self.assertEqual(2, json.loads(meta.read_text(encoding="utf-8"))["settings"]["novelSourcesSeededVersion"])
+                    self.assertEqual(2, upgraded._store.setting("novelSourcesSeededVersion"))
                     self.assertEqual(2, upgraded.restore_builtin_sources()["restored"])
                     self.assertEqual(set(current) | {source["id"] for source in imported},
                                      {source["id"] for source in upgraded.novel_sources()})
@@ -1718,33 +2038,41 @@ class DesktopApiTests(HttpTests):
 
         port = self.start_server(DemoSite)
         base = f"http://127.0.0.1:{port}"
-        sources = self.json_request("GET", "/api/novel/sources")["sources"]
-        for source in sources:
-            self.post("/api/novel/sources/toggle", {"id": source["id"], "enabled": False})
-        template = base + "/search?q={query}"
-        custom = self.post("/api/novel/sources", {
-            "name": "Demo", "searchUrlTemplate": template,
-            "resultPattern": r'<a href="(?P<url>[^"]+)">(?P<title>.*?)</a>',
-            "chapterPattern": r'<li><a href="(?P<url>[^"]+)">(?P<title>.*?)</a>',
-            "contentPattern": r"<article>(?P<content>.*?)</article>",
-        })
-        second = self.post("/api/novel/sources", {"name": "Other", "searchUrlTemplate": template})
-        results = self.post("/api/novel/search", {"query": "The & Book"})["results"]
-        self.assertEqual({"Demo", "Other"}, {hit["sourceName"] for hit in results})
-        self.assertEqual(["The & Book"] * 2, [hit["title"] for hit in results])
-        self.assertEqual(base, custom["baseUrl"])
-        self.assertEqual({custom["id"], second["id"]}, {hit["sourceId"] for hit in results})
-        chapter, = self.post("/api/novel/chapters", {"bookUrl": base + "/book", "sourceId": custom["id"]})["chapters"]
-        content = self.post("/api/novel/chapter-content", {"chapterUrl": chapter["url"], "sourceId": custom["id"]})["content"]
-        self.assertEqual("Chapter text.\n\nSecond paragraph.", content)
-        self.post("/api/novel/chapter-content", {"chapterUrl": "file:///etc/passwd", "sourceId": custom["id"]}, expected=400)
-        saved = self.post("/api/novel/save-book", {"title": "Saved book: Chapter one",
-                                                   "chapters": [dict(chapter, content=content)]})
-        self.assertEqual("Saved book: Chapter one", saved["title"])
-        self.assertTrue((self.root / "Saved book_ Chapter one.txt").exists())
-        self.assertEqual(content, self.json_request("GET", f"/api/reader/text/{saved['id']}/chapter/0")["content"])
-        self.json_request("DELETE", f"/api/novel/sources/{custom['id']}")
-        self.assertNotIn(custom["id"], {s["id"] for s in self.index.novel_sources()})
+        original_addresses = pc_engines._public_addresses
+
+        def allow_demo_site(host, target_port):
+            if host == "127.0.0.1" and target_port == port:
+                return socket.getaddrinfo("127.0.0.1", port, type=socket.SOCK_STREAM)
+            return original_addresses(host, target_port)
+
+        with patch.object(pc_engines, "_public_addresses", side_effect=allow_demo_site):
+            sources = self.json_request("GET", "/api/novel/sources")["sources"]
+            for source in sources:
+                self.post("/api/novel/sources/toggle", {"id": source["id"], "enabled": False})
+            template = base + "/search?q={query}"
+            custom = self.post("/api/novel/sources", {
+                "name": "Demo", "searchUrlTemplate": template,
+                "resultPattern": r'<a href="(?P<url>[^"]+)">(?P<title>.*?)</a>',
+                "chapterPattern": r'<li><a href="(?P<url>[^"]+)">(?P<title>.*?)</a>',
+                "contentPattern": r"<article>(?P<content>.*?)</article>",
+            })
+            second = self.post("/api/novel/sources", {"name": "Other", "searchUrlTemplate": template})
+            results = self.post("/api/novel/search", {"query": "The & Book"})["results"]
+            self.assertEqual({"Demo", "Other"}, {hit["sourceName"] for hit in results})
+            self.assertEqual(["The & Book"] * 2, [hit["title"] for hit in results])
+            self.assertEqual(base, custom["baseUrl"])
+            self.assertEqual({custom["id"], second["id"]}, {hit["sourceId"] for hit in results})
+            chapter, = self.post("/api/novel/chapters", {"bookUrl": base + "/book", "sourceId": custom["id"]})["chapters"]
+            content = self.post("/api/novel/chapter-content", {"chapterUrl": chapter["url"], "sourceId": custom["id"]})["content"]
+            self.assertEqual("Chapter text.\n\nSecond paragraph.", content)
+            self.post("/api/novel/chapter-content", {"chapterUrl": "file:///etc/passwd", "sourceId": custom["id"]}, expected=400)
+            saved = self.post("/api/novel/save-book", {"title": "Saved book: Chapter one",
+                                                       "chapters": [dict(chapter, content=content)]})
+            self.assertEqual("Saved book: Chapter one", saved["title"])
+            self.assertTrue((self.root / "Saved book_ Chapter one.txt").exists())
+            self.assertEqual(content, self.json_request("GET", f"/api/reader/text/{saved['id']}/chapter/0")["content"])
+            self.json_request("DELETE", f"/api/novel/sources/{custom['id']}")
+            self.assertNotIn(custom["id"], {s["id"] for s in self.index.novel_sources()})
 
     def test_lan_probe_catalog_download_with_bookmarks_and_bidirectional_sync(self):
         remote_root = self.base / "peer"
@@ -1759,27 +2087,28 @@ class DesktopApiTests(HttpTests):
         initial = int(time.time() * 1000) + 10_000
         remote.update_progress(dict(itemId=item["id"], lastOpenedAt=initial, lastPosition=10, totalUnits=20, progress=0.5))
         remote.add_bookmark(item["id"], {"label": "Page 3", "position": 3, "excerpt": "Lines"})
-        self.assertEqual("Peer PC", self.post("/api/lan/peers/add", peer)["deviceName"])
-        self.assertEqual(1, len(self.json_request("GET", "/api/lan/peers")["peers"]))
-        route = f"/api/lan/peer-catalog?host=127.0.0.1&port={remote_port}"
-        self.assertEqual(item["id"], self.json_request("GET", route)["items"][0]["id"])
-        task_id = self.post("/api/lan/pull", dict(peer, itemId=item["id"]))["taskId"]
-        task = wait_for(lambda: self.task_finished(task_id))
-        self.assertEqual("COMPLETED", task["status"], task)
-        local = self.catalog()["Shared"]
-        local_id = task["resultId"]
-        self.assertEqual(local_id, local["id"])
-        self.assertEqual((0.5, 10, payload), (local["progress"], local["lastPosition"], (self.root / "Shared.txt").read_bytes()))
-        self.assertEqual("Page 3", self.json_request("GET", f"/api/bookmarks/{local_id}")[0]["label"])
-        self.post("/api/progress", dict(itemId=local_id, lastOpenedAt=initial + 1, lastPosition=12, totalUnits=20, progress=0.6))
-        synced = self.post("/api/lan/sync-progress", peer)
-        self.assertEqual((1, 0, 1), (synced["pushed"], synced["pulled"], synced["updated"]))
-        self.assertEqual(12, remote.catalog_dtos()[0]["lastPosition"])
-        remote.update_progress(dict(itemId=item["id"], lastOpenedAt=initial + 2, lastPosition=14,
-                                    totalUnits=20, progress=0.7))
-        self.assertEqual(1, self.post("/api/lan/sync-progress", peer)["pulled"])
-        self.assertEqual(14, self.catalog()["Shared"]["lastPosition"])
-        self.post("/api/lan/peers/add", {"host": "127.0.0.1", "port": self.port}, expected=400)
+        with allow_loopback_lan():
+            self.assertEqual("Peer PC", self.post("/api/lan/peers/add", peer | {"pairingCode": remote.lan.pairing_code})["deviceName"])
+            self.assertEqual(1, len(self.json_request("GET", "/api/lan/peers")["peers"]))
+            route = f"/api/lan/peer-catalog?host=127.0.0.1&port={remote_port}"
+            self.assertEqual(item["id"], self.json_request("GET", route)["items"][0]["id"])
+            task_id = self.post("/api/lan/pull", dict(peer, itemId=item["id"]))["taskId"]
+            task = wait_for(lambda: self.task_finished(task_id))
+            self.assertEqual("COMPLETED", task["status"], task)
+            local = self.catalog()["Shared"]
+            local_id = task["resultId"]
+            self.assertEqual(local_id, local["id"])
+            self.assertEqual((0.5, 10, payload), (local["progress"], local["lastPosition"], (self.root / "Shared.txt").read_bytes()))
+            self.assertEqual("Page 3", self.json_request("GET", f"/api/bookmarks/{local_id}")[0]["label"])
+            self.post("/api/progress", dict(itemId=local_id, lastOpenedAt=initial + 1, lastPosition=12, totalUnits=20, progress=0.6))
+            synced = self.post("/api/lan/sync-progress", peer)
+            self.assertEqual((1, 0, 1), (synced["pushed"], synced["pulled"], synced["updated"]))
+            self.assertEqual(12, remote.catalog_dtos()[0]["lastPosition"])
+            remote.update_progress(dict(itemId=item["id"], lastOpenedAt=initial + 2, lastPosition=14,
+                                        totalUnits=20, progress=0.7))
+            self.assertEqual(1, self.post("/api/lan/sync-progress", peer)["pulled"])
+            self.assertEqual(14, self.catalog()["Shared"]["lastPosition"])
+            self.post("/api/lan/peers/add", {"host": "127.0.0.1", "port": self.port}, expected=400)
 
     def test_desktop_launcher_arguments_and_browser_fallback(self):
         url = "http://127.0.0.1:18923/"
@@ -1963,7 +2292,24 @@ class FlagshipApiTests(HttpTests):
             self.assertTrue(data.startswith(b"\xff\xd8\xff"))
             shell.assert_called_once_with(path)
             ffmpeg.assert_called_once_with(path)
-        code, headers, lan_data = self.request("GET", route, headers={"Host": "192.168.1.8", "User-Agent": "MyReader Android"})
+        code, _, _ = self.request("GET", route, headers={"Host": "192.168.1.8", "User-Agent": "MyReader Android"})
+        self.assertEqual(401, code)
+        paired = self.json_request(
+            "POST",
+            "/api/handshake",
+            json.dumps({
+                "deviceId": "thumb-phone",
+                "deviceName": "Thumb Phone",
+                "port": 18923,
+                "pairingCode": self.index.lan.pairing_code,
+            }),
+            {"Content-Type": "application/json", "Host": "192.168.1.8"},
+        )
+        code, headers, lan_data = self.request("GET", route, headers={
+            "Host": "192.168.1.8",
+            "User-Agent": "MyReader Android",
+            "Authorization": f"Bearer {paired['authToken']}",
+        })
         self.assertEqual((200, "image/jpeg", data), (code, headers["Content-Type"], lan_data))
 
     def test_vector_pdf_and_office_use_shell_when_no_embedded_cover(self):
@@ -2098,7 +2444,7 @@ class FlagshipApiTests(HttpTests):
             reloaded = PcLibraryIndex(self.root, [self.extra], "Reloaded PC")
             self.addCleanup(reloaded.close)
             self.assertEqual(result, reloaded.reading_stats())
-            saved = json.loads((self.root / ".myreader_pc_meta.json").read_text(encoding="utf-8"))["readingStats"]
+            saved = reloaded._store.stats()
             self.assertEqual({"seconds": 43_200, "units": 3, "sessions": 1}, saved["daily"]["2026-04-07"])
         with on_day(9):
             self.assertEqual(0, self.json_request("GET", route)["streakDays"])
@@ -2109,7 +2455,7 @@ class FlagshipApiTests(HttpTests):
         stats = self.json_request("GET", "/api/stats")
         self.assertEqual(42, stats["totalSessions"])
         self.assertEqual([str(i) for i in range(41, 1, -1)], [session["itemId"] for session in stats["recentSessions"]])
-        with patch.object(self.index, "_save_meta", side_effect=OSError("disk full")):
+        with patch.object(self.index._store, "record_session", side_effect=OSError("disk full")):
             self.post_json("/api/stats/session", dict(itemId="new", title="Book", mediaType="COMIC", seconds=12, units=0),
                            expected=500)
         self.assertEqual(stats, self.json_request("GET", "/api/stats"))
@@ -2181,32 +2527,41 @@ class FlagshipApiTests(HttpTests):
         local, _, _ = self.add_sample()
         timestamp = local["lastOpenedAt"]
         winner = {"id": "chapter / 3", "lastOpenedAt": timestamp + 2, "title": "Phone book", "lastPosition": 9}
-        phone_port = self.mock_peer("Phone", [winner, {"id": "bad", "lastOpenedAt": "bad timestamp"}])
-        self.mock_peer("Tablet", [{"id": "other", "lastOpenedAt": timestamp + 1}])
-        self.assertEqual({"available": True, "peer": {"deviceName": "Phone", "host": "127.0.0.1",
-                                                      "port": phone_port, "isPcHost": False}, "item": winner,
-                          "streamUrl": f"http://127.0.0.1:{phone_port}/api/file/chapter%20%2F%203"},
-                         self.json_request("GET", route))
-        self.post_json("/api/progress", {"itemId": local["id"], "lastOpenedAt": timestamp + 2, "lastPosition": 3})
-        self.assertEqual({"available": False}, self.json_request("GET", route))
+        with allow_loopback_lan():
+            phone_port = self.mock_peer("Phone", [winner, {"id": "bad", "lastOpenedAt": "bad timestamp"}])
+            self.mock_peer("Tablet", [{"id": "other", "lastOpenedAt": timestamp + 1}])
+            self.assertEqual({"available": True, "peer": {"deviceName": "Phone", "host": "127.0.0.1",
+                                                          "port": phone_port, "isPcHost": False}, "item": winner,
+                              "streamUrl": f"http://127.0.0.1:{phone_port}/api/file/chapter%20%2F%203"},
+                             self.json_request("GET", route))
+            self.post_json("/api/progress", {"itemId": local["id"], "lastOpenedAt": timestamp + 2, "lastPosition": 3})
+            self.assertEqual({"available": False}, self.json_request("GET", route))
 
     def test_lan_handoff_queries_peers_in_parallel_and_skips_timeouts(self):
         release = threading.Event()
         self.addCleanup(release.set)
-        self.mock_peer("Slow phone 1", [], block=release)
-        self.mock_peer("Slow phone 2", [], block=release)
-        winner = {"id": "new", "lastOpenedAt": 1}
-        self.mock_peer("Responsive phone", [winner])
-        started = time.monotonic()
-        try:
-            result = self.json_request("GET", "/api/lan/handoff")
-            self.assertLess(time.monotonic() - started, 2.7)
-            self.assertEqual((True, winner), (result["available"], result["item"]))
-        finally:
-            release.set()
+        with allow_loopback_lan():
+            self.mock_peer("Slow phone 1", [], block=release)
+            self.mock_peer("Slow phone 2", [], block=release)
+            winner = {"id": "new", "lastOpenedAt": 1}
+            self.mock_peer("Responsive phone", [winner])
+            started = time.monotonic()
+            try:
+                result = self.json_request("GET", "/api/lan/handoff")
+                self.assertLess(time.monotonic() - started, 2.7)
+                self.assertEqual((True, winner), (result["available"], result["item"]))
+            finally:
+                release.set()
 
 
 class RemoteRepositoryTests(HttpTests):
+    def setUp(self):
+        super().setUp()
+        self._original_lan_networks = PcLanPeerManager.LAN_NETWORKS
+        loopback_patch = allow_loopback_lan()
+        loopback_patch.start()
+        self.addCleanup(loopback_patch.stop)
+
     def post(self, path, payload, expected=200):
         return self.json_request("POST", path, json.dumps(payload), {"Content-Type": "application/json"},
                                  expected=expected)
@@ -2309,7 +2664,7 @@ class RemoteRepositoryTests(HttpTests):
         self.assertEqual(added["pairedAt"], self.post(peers_url + "/add", peer)["pairedAt"])
         other_added = self.post(peers_url + "/add", other)
         metadata = self.index.meta_file
-        saved = json.loads(metadata.read_text(encoding="utf-8"))["pairedPeers"]
+        saved = self.index._paired_peers()
         self.assertCountEqual([dict(info | peer, pairedAt=added["pairedAt"]),
                                dict(other_info | other, pairedAt=other_added["pairedAt"])], saved)
         self.index.close()
@@ -2325,39 +2680,41 @@ class RemoteRepositoryTests(HttpTests):
         self.json_request("GET", "/api/lan/peer-catalog?" + urlencode(peer))
         self.assertTrue(next(p for p in restarted.lan.list_peers() if p["port"] == peer["port"])["online"])
 
-        with patch.object(restarted, "_save_meta", side_effect=OSError("disk full")):
+        with patch.object(restarted._store, "save_peers", side_effect=OSError("disk full")):
             self.post(peers_url + "/remove", peer, expected=500)
-        self.assertEqual(saved, json.loads(metadata.read_text(encoding="utf-8"))["pairedPeers"])
+        self.assertEqual(saved, restarted._paired_peers())
         self.assertEqual(2, len(restarted.lan.list_peers()))
         self.assertTrue(self.post(peers_url + "/remove", peer)["removed"])
         self.assertTrue(self.json_request("DELETE", peers_url + "?" + urlencode(other))["removed"])
-        self.assertEqual([], json.loads(metadata.read_text(encoding="utf-8"))["pairedPeers"])
+        self.assertEqual([], restarted._paired_peers())
         self.assertEqual({"peers": []}, self.json_request("GET", peers_url))
         self.assertFalse(self.post(peers_url + "/remove", peer)["removed"])
         with closing(PcLibraryIndex(self.root, [self.extra], "Test PC")) as reloaded:
             self.assertEqual([], reloaded.lan.list_peers())
-        self.assertEqual({metadata}, set(self.root.iterdir()))
+        self.assertTrue(metadata.is_file())
+        self.assertFalse(set(self.root.iterdir()) - set(PcMetadataStore.files(self.root)))
 
     def test_proxy_blocks_non_lan_addresses_before_any_upstream_request(self):
-        with patch.object(self.index.lan, "open_peer") as upstream:
-            routes = ("file", "thumb", "reader/docx", "reader/text/chapters", "reader/text/chapter/0",
-                      "reader/text/search", "reader/pptx", "reader/pptx/media/photo.png", "reader/comic",
-                      "reader/comic/page/0")
-            for route in routes:
-                with self.subTest(route=route):
-                    self.json_request("GET", self.proxy_url(route, 80, host="8.8.8.8"), expected=403)
-            for host in ("100.64.0.1", "0.0.0.0", "172.32.0.1", "192.0.2.1", "203.0.113.10", "224.0.0.1",
-                         "::ffff:127.0.0.1", "127.1", "localhost", "public.example"):
-                with self.subTest(host=host):
-                    self.json_request("GET", self.proxy_url("file", 80, host=host), expected=403)
-            for port in ("", 0, 65536, -1, "abc", "80.5"):
-                self.json_request("GET", self.proxy_url("file", port), expected=400)
-            self.post("/api/lan/proxy/progress", {"host": "8.8.8.8", "port": 80, "itemId": "id"}, expected=403)
-            self.post("/api/lan/peers/add", {"host": "8.8.8.8", "port": 80}, expected=403)
-            self.json_request("GET", self.proxy_url("file", 80), headers={"Sec-Fetch-Site": "cross-site"}, expected=403)
-            upstream.assert_not_called()
-        for host in ("127.255.10.1", "10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.0.1", "169.254.0.1"):
-            self.assertEqual((host, 65535), self.index.lan.proxy_target(host, "65535"))
+        with patch.object(PcLanPeerManager, "LAN_NETWORKS", self._original_lan_networks):
+            with patch.object(self.index.lan, "open_peer") as upstream:
+                routes = ("file", "thumb", "reader/docx", "reader/text/chapters", "reader/text/chapter/0",
+                          "reader/text/search", "reader/pptx", "reader/pptx/media/photo.png", "reader/comic",
+                          "reader/comic/page/0")
+                for route in routes:
+                    with self.subTest(route=route):
+                        self.json_request("GET", self.proxy_url(route, 80, host="8.8.8.8"), expected=403)
+                for host in ("100.64.0.1", "0.0.0.0", "172.32.0.1", "192.0.2.1", "203.0.113.10", "224.0.0.1",
+                             "127.255.10.1", "169.254.0.1", "::1", "::ffff:127.0.0.1", "127.1", "localhost", "public.example"):
+                    with self.subTest(host=host):
+                        self.json_request("GET", self.proxy_url("file", 80, host=host), expected=403)
+                for port in ("", 0, 65536, -1, "abc", "80.5"):
+                    self.json_request("GET", self.proxy_url("file", port), expected=400)
+                self.post("/api/lan/proxy/progress", {"host": "8.8.8.8", "port": 80, "itemId": "id"}, expected=403)
+                self.post("/api/lan/peers/add", {"host": "8.8.8.8", "port": 80}, expected=403)
+                self.json_request("GET", self.proxy_url("file", 80), headers={"Sec-Fetch-Site": "cross-site"}, expected=403)
+                upstream.assert_not_called()
+            for host in ("10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.0.1"):
+                self.assertEqual((host, 65535), self.index.lan.proxy_target(host, "65535"))
 
     def test_paired_hostname_is_pinned_and_public_rebinding_and_redirects_are_blocked(self):
         requests = []
@@ -2389,11 +2746,11 @@ class RemoteRepositoryTests(HttpTests):
             self.json_request("GET", self.proxy_url("file", port, "redirect", host=name), expected=502)
             dns_address = "8.8.8.8"
             self.json_request("GET", self.proxy_url("file", port, host=name), expected=403)
-        self.assertEqual([name] * 5, dns_requests)
+        self.assertEqual([name] * 4, dns_requests)
         self.assertEqual(["/api/info", "/api/handshake", "/api/file/remote", "/api/file/redirect"], requests)
 
     def test_proxy_streams_range_and_head_without_a_preview_file(self):
-        initial_files = {path.name: path.read_bytes() for path in self.root.iterdir()}
+        initial_files = library_files(self.root)
         chunk = pc_engines.CHUNK_SIZE
         data = bytes(range(256)) * (chunk * 3 // 256)
         start, end = 17, chunk * 2 + 16
@@ -2451,7 +2808,7 @@ class RemoteRepositoryTests(HttpTests):
                           ("GET", "/api/file/video%201%2F2", f"bytes={total_size}-")], sent_ranges)
         self.json_request("GET", self.proxy_url("thumb", port), expected=404)
         self.assertIsNone(self.index.remote_previews._temp)
-        self.assertEqual(initial_files, {path.name: path.read_bytes() for path in self.root.iterdir()})
+        self.assertEqual(initial_files, library_files(self.root))
 
     def test_client_reset_during_range_closes_upstream_without_server_error(self):
         closed = threading.Event()
@@ -2563,8 +2920,9 @@ class RemoteRepositoryTests(HttpTests):
                 request.reply(404)
 
         port = self.start_phone(serve_phone)
-        before = {path: (path.read_bytes(), path.stat().st_mtime_ns)
-                  for root in (self.root, self.extra) for path in root.rglob("*")}
+        before = library_files(self.root, self.extra)
+        with closing(sqlite3.connect(self.root / DB_NAME)) as database:
+            initial_metadata = list(database.iterdump())
 
         def read(route, item_id, **query):
             return self.json_request("GET", self.proxy_url("reader/" + route, port, item_id, **query))
@@ -2604,8 +2962,9 @@ class RemoteRepositoryTests(HttpTests):
         self.assertEqual([], self.json_request("GET", "/api/lan/peers")["peers"])
         self.index.close()
         self.assertFalse(cache_dir.exists())
-        self.assertEqual(before, {path: (path.read_bytes(), path.stat().st_mtime_ns)
-                                  for root in (self.root, self.extra) for path in root.rglob("*")})
+        self.assertEqual(before, library_files(self.root, self.extra))
+        with closing(sqlite3.connect(self.root / DB_NAME)) as database:
+            self.assertEqual(initial_metadata, list(database.iterdump()))
 
     def test_cache_bounds_and_retries_failed_downloads(self):
         calls = Counter()
@@ -2661,7 +3020,7 @@ class RemoteRepositoryTests(HttpTests):
         self.assertEqual(1, len(list(cache_dir.iterdir())))
 
     def test_proxy_pushes_progress_including_legacy_android_catalog_fields(self):
-        initial_files = {path.name: path.read_bytes() for path in self.root.iterdir()}
+        initial_files = library_files(self.root)
         item = {"id": "old-phone-book", "title": "Phone book", "mediaType": "VIDEO", "fileSizeBytes": 19999}
         received = []
 
@@ -2688,7 +3047,7 @@ class RemoteRepositoryTests(HttpTests):
         self.assertEqual({"updated": True}, self.post(route, peer | next_legacy))
         metadata = {key: item[key] for key in ("title", "mediaType", "fileSizeBytes")}
         self.assertEqual([progress, legacy, legacy | metadata, next_legacy | metadata], received)
-        self.assertEqual(initial_files, {path.name: path.read_bytes() for path in self.root.iterdir()})
+        self.assertEqual(initial_files, library_files(self.root))
 
 
 class InterconnectTests(HttpTests):
@@ -2743,7 +3102,7 @@ class InterconnectTests(HttpTests):
             connection, (host, port) = get_request(server)
             return connection, ("10.234.180.48", port)
 
-        def probe(target, path, *, deadline):
+        def probe(target, path, *, deadline, authenticate=True):
             self.assertEqual("/api/info", path)
             self.assertLessEqual(deadline - time.monotonic(), 1.5)
             if target[0] == "10.234.180.48":
@@ -2755,20 +3114,27 @@ class InterconnectTests(HttpTests):
 
         with (patch.object(ThreadingHTTPServer, "get_request", get_phone_request),
               patch.object(self.index.lan, "_json_request", side_effect=probe) as upstream):
-            result = self.post("/api/handshake", dict(phone, candidateUrls=candidates))
+            result = self.post("/api/handshake", dict(phone, candidateUrls=candidates, pairingCode=self.index.lan.pairing_code))
             self.assertEqual([("10.234.180.48", 18923), ("10.234.180.49", 18923), ("192.168.0.8", 18923)],
                              [call.args[0] for call in upstream.call_args_list])
+        token = result.pop("authToken", "")
+        self.assertTrue(len(token) >= 16)
         self.assertEqual({"ok": True, "directReachable": True, "reachableUrl": "http://192.168.0.8:18923",
-                          "bridgeSupported": False}, result)
-        saved, = json.loads(self.index.meta_file.read_text(encoding="utf-8"))["pairedPeers"]
+                          "bridgeSupported": False, "deviceId": self.index.device_id}, result)
+        saved, = self.index._paired_peers()
         peer, = self.json_request("GET", "/api/lan/peers")["peers"]
         self.assertEqual(("phone-1", "direct", "direct", False),
                          (saved["deviceId"], saved["connectionMode"], peer["linkMode"], peer["bridgeActive"]))
 
         with patch.object(self.index.lan, "_json_request") as upstream:
-            result = self.post("/api/handshake", dict(phone, candidateUrls=candidates[:6]))
+            result = self.json_request(
+                "POST", "/api/handshake", json.dumps(dict(phone, candidateUrls=candidates[:6])),
+                {"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+            )
             upstream.assert_not_called()
-        self.assertEqual({"ok": True, "directReachable": False, "bridgeSupported": False}, result)
+        result.pop("authToken", "")
+        self.assertEqual({"ok": True, "directReachable": False, "reachableUrl": None,
+                          "bridgeSupported": False, "deviceId": self.index.device_id}, result)
 
     def test_diagnostics_and_firewall_action_only_from_loopback_ui(self):
         status = {"supported": True, "profiles": ["Public"], "tcpAllowed": False, "udpAllowed": False}
@@ -2886,87 +3252,90 @@ class InterconnectTests(HttpTests):
             self.assertEqual(req_id, response_id)
             return received_headers, received_body
 
-        with patch.object(myreader_pc_server, "detect_local_ipv4s", return_value=["10.234.92.131"]):
-            paired = self.post("/api/lan/peers/add", phone)
-        self.assertEqual("bridge", paired["linkMode"])
-        payload = handshakes.get(timeout=5)
-        expected_info = self.index.lan_device_info()
-        self.assertEqual((self.port, [f"http://10.234.92.131:{self.port}"]),
-                         (payload.pop("port"), payload.pop("candidateUrls")))
-        self.assertTrue(0 < payload["freeSpaceBytes"] <= payload["totalSpaceBytes"])
-        self.assertEqual({key: value for key, value in expected_info.items() if key != "freeSpaceBytes"},
-                         {key: value for key, value in payload.items() if key != "freeSpaceBytes"})
-        for _ in range(4):  # Three workers plus immediate repoll after 204.
-            poll = polls.get(timeout=5)
-            self.assertEqual({name: value for name, value in expected_info.items() if not name.endswith("Bytes")},
-                             {name: value for name, value in poll.items() if not name.endswith("Bytes")})
-            self.assertTrue(0 < poll["freeSpaceBytes"] <= poll["totalSpaceBytes"])
-        self.assertEqual(3, len(workers()))
-        self.assertTrue(all(worker.daemon for worker in workers()))
+        with allow_loopback_lan():
+            with patch.object(myreader_pc_server, "detect_local_ipv4s", return_value=["10.234.92.131"]):
+                paired = self.post("/api/lan/peers/add", phone)
+            self.assertEqual("bridge", paired["linkMode"])
+            payload = handshakes.get(timeout=5)
+            peer_token = payload.pop("peerToken", "")
+            self.assertTrue(len(peer_token) >= 16)
+            expected_info = self.index.lan_device_info()
+            self.assertEqual((self.port, [f"http://10.234.92.131:{self.port}"]),
+                             (payload.pop("port"), payload.pop("candidateUrls")))
+            self.assertTrue(0 < payload["freeSpaceBytes"] <= payload["totalSpaceBytes"])
+            self.assertEqual({key: value for key, value in expected_info.items() if key != "freeSpaceBytes"},
+                             {key: value for key, value in payload.items() if key != "freeSpaceBytes"})
+            for _ in range(4):  # Three workers plus immediate repoll after 204.
+                poll = polls.get(timeout=5)
+                self.assertEqual({name: value for name, value in expected_info.items() if not name.endswith("Bytes")},
+                                 {name: value for name, value in poll.items() if not name.endswith("Bytes")})
+                self.assertTrue(0 < poll["freeSpaceBytes"] <= poll["totalSpaceBytes"])
+            self.assertEqual(3, len(workers()))
+            self.assertTrue(all(worker.daemon for worker in workers()))
 
-        headers, body = dispatch("catalog", "GET", "/api/catalog")
-        self.assertEqual(("200", [item]), (headers["X-Bridge-Status"], json.loads(body)))
-        with patch.object(pc_engines.PcThumbnailManager, "_windows_shell_thumbnail", return_value=JPEG) as extract:
-            headers, body = dispatch("video-thumb", "GET", f"/api/thumb/{item['id']}")
-            self.assertEqual(("200", "image/jpeg", str(len(body))),
-                             (headers["X-Bridge-Status"], headers["X-Bridge-Content-Type"], headers["Content-Length"]))
-            self.assertTrue(body.startswith(b"\xff\xd8\xff"))
-            extract.assert_called_once_with(self.root / "bridge.mp4")
-        route = f"/api/file/{item['id']}?from=bridge"
-        headers, body = dispatch("range", "GET", route, {"rAnGe": "bytes=10-29", "Host": "untrusted.example"})
-        self.assertEqual(("206", "video/mp4", f"bytes 10-29/{len(content)}", "bytes", "20", content[10:30]),
-                         (headers["X-Bridge-Status"], headers["X-Bridge-Content-Type"],
-                          headers["X-Bridge-Content-Range"], headers["X-Bridge-Accept-Ranges"],
-                          headers["Content-Length"], body))
-        end = pc_engines.CHUNK_SIZE * 2 + 9
-        headers, body = dispatch("multi-chunk", "GET", route, {"Range": f"bytes=10-{end}"})
-        self.assertEqual(("206", str(end - 9), content[10:end + 1]),
-                         (headers["X-Bridge-Status"], headers["Content-Length"], body))
-        headers, body = dispatch("head", "HEAD", route, {"Range": "bytes=10-29"})
-        self.assertEqual(("206", "0", b""), (headers["X-Bridge-Status"], headers["Content-Length"], body))
-        for req_id, blocked in (("blocked", "/static/app.js"), ("local-only", "/api/%6Can/fix-firewall"),
-                                ("storage-only", "/api/storage/%72elocate")):
-            headers, body = dispatch(req_id, "POST", blocked)
-            self.assertEqual(("403", b""), (headers["X-Bridge-Status"], body))
-        progress = {"itemId": item["id"], "progress": 0.5, "lastPosition": 20, "totalUnits": 40,
-                    "lastOpenedAt": myreader_pc_server.now_ms() + 1000}
-        headers, body = dispatch("progress", "POST", "/api/progress", {"Content-Type": "application/json"},
-                                 json.dumps(progress).encode())
-        self.assertEqual(("200", {"updated": True}), (headers["X-Bridge-Status"], json.loads(body)))
-        start_version = self.json_request("GET", "/api/library/version")["version"]
-        metadata = {"peerBaseUrl": "", "itemId": "mobile-video", "fileName": "bridge-pulled.mp4",
-                    "fileSizeBytes": len(content), "title": "Bridge pull"}
-        headers, body = dispatch("pull", "POST", "/api/lan/pull-item", body=json.dumps(metadata).encode())
-        self.assertEqual(("200", len(content)), (headers["X-Bridge-Status"], json.loads(body)["savedBytes"]))
-        self.assertEqual(content, (self.root / "移动端转存" / "bridge-pulled.mp4").read_bytes())
-        headers, body = dispatch("upload", "POST", "/api/upload", {"X-File-Name": "bridge-small.txt"}, b"small")
-        self.assertEqual(("200", 5), (headers["X-Bridge-Status"], json.loads(body)["savedBytes"]))
-        self.assertEqual(start_version + 2, self.json_request("GET", "/api/library/version")["version"])
-        self.assertTrue(self.json_request("GET", "/api/lan/peers")["peers"][0]["bridgeActive"])
-        self.assertEqual([phone | {"mode": "bridge", "state": "connected"}], self.index.bridges.diagnostics())
+            headers, body = dispatch("catalog", "GET", "/api/catalog")
+            self.assertEqual(("200", [item]), (headers["X-Bridge-Status"], json.loads(body)))
+            with patch.object(pc_engines.PcThumbnailManager, "_windows_shell_thumbnail", return_value=JPEG) as extract:
+                headers, body = dispatch("video-thumb", "GET", f"/api/thumb/{item['id']}")
+                self.assertEqual(("200", "image/jpeg", str(len(body))),
+                                 (headers["X-Bridge-Status"], headers["X-Bridge-Content-Type"], headers["Content-Length"]))
+                self.assertTrue(body.startswith(b"\xff\xd8\xff"))
+                extract.assert_called_once_with(self.root / "bridge.mp4")
+            route = f"/api/file/{item['id']}?from=bridge"
+            headers, body = dispatch("range", "GET", route, {"rAnGe": "bytes=10-29", "Host": "untrusted.example"})
+            self.assertEqual(("206", "video/mp4", f"bytes 10-29/{len(content)}", "bytes", "20", content[10:30]),
+                             (headers["X-Bridge-Status"], headers["X-Bridge-Content-Type"],
+                              headers["X-Bridge-Content-Range"], headers["X-Bridge-Accept-Ranges"],
+                              headers["Content-Length"], body))
+            end = pc_engines.CHUNK_SIZE * 2 + 9
+            headers, body = dispatch("multi-chunk", "GET", route, {"Range": f"bytes=10-{end}"})
+            self.assertEqual(("206", str(end - 9), content[10:end + 1]),
+                             (headers["X-Bridge-Status"], headers["Content-Length"], body))
+            headers, body = dispatch("head", "HEAD", route, {"Range": "bytes=10-29"})
+            self.assertEqual(("206", "0", b""), (headers["X-Bridge-Status"], headers["Content-Length"], body))
+            for req_id, blocked in (("blocked", "/static/app.js"), ("local-only", "/api/%6Can/fix-firewall"),
+                                    ("storage-only", "/api/storage/%72elocate")):
+                headers, body = dispatch(req_id, "POST", blocked)
+                self.assertEqual(("403", b""), (headers["X-Bridge-Status"], body))
+            progress = {"itemId": item["id"], "progress": 0.5, "lastPosition": 20, "totalUnits": 40,
+                        "lastOpenedAt": myreader_pc_server.now_ms() + 1000}
+            headers, body = dispatch("progress", "POST", "/api/progress", {"Content-Type": "application/json"},
+                                     json.dumps(progress).encode())
+            self.assertEqual(("200", {"updated": True}), (headers["X-Bridge-Status"], json.loads(body)))
+            start_version = self.json_request("GET", "/api/library/version")["version"]
+            metadata = {"peerBaseUrl": "", "itemId": "mobile-video", "fileName": "bridge-pulled.mp4",
+                        "fileSizeBytes": len(content), "title": "Bridge pull"}
+            headers, body = dispatch("pull", "POST", "/api/lan/pull-item", body=json.dumps(metadata).encode())
+            self.assertEqual(("200", len(content)), (headers["X-Bridge-Status"], json.loads(body)["savedBytes"]))
+            self.assertEqual(content, (self.root / "移动端转存" / "bridge-pulled.mp4").read_bytes())
+            headers, body = dispatch("upload", "POST", "/api/upload", {"X-File-Name": "bridge-small.txt"}, b"small")
+            self.assertEqual(("200", 5), (headers["X-Bridge-Status"], json.loads(body)["savedBytes"]))
+            self.assertEqual(start_version + 2, self.json_request("GET", "/api/library/version")["version"])
+            self.assertTrue(self.json_request("GET", "/api/lan/peers")["peers"][0]["bridgeActive"])
+            self.assertEqual([phone | {"mode": "bridge", "state": "connected"}], self.index.bridges.diagnostics())
 
-        offline.set()
-        wait_for(lambda: not self.index.lan.list_peers()[0]["bridgeActive"])
-        offline.clear()
-        headers, body = dispatch("reconnected", "GET", "/api/catalog")
-        self.assertEqual("200", headers["X-Bridge-Status"])
-        self.assertIn(item["id"], {record["id"] for record in json.loads(body)})
-        self.assertTrue(self.index.lan.list_peers()[0]["bridgeActive"])
+            offline.set()
+            wait_for(lambda: not self.index.lan.list_peers()[0]["bridgeActive"])
+            offline.clear()
+            headers, body = dispatch("reconnected", "GET", "/api/catalog")
+            self.assertEqual("200", headers["X-Bridge-Status"])
+            self.assertIn(item["id"], {record["id"] for record in json.loads(body)})
+            self.assertTrue(self.index.lan.list_peers()[0]["bridgeActive"])
 
-        direct.set()
-        peer = self.post("/api/lan/handshake-peer", phone)["peer"]
-        self.assertEqual(("direct", False, []), (peer["linkMode"], peer["bridgeActive"], workers()))
-        direct.clear()
-        self.assertEqual("bridge", self.post("/api/lan/handshake-peer", phone)["peer"]["linkMode"])
-        self.assertEqual(3, len(workers()))
-        self.assertTrue(self.post("/api/lan/peers/remove", phone)["removed"])
-        self.assertEqual([], workers())
+            direct.set()
+            peer = self.post("/api/lan/handshake-peer", phone)["peer"]
+            self.assertEqual(("direct", False, []), (peer["linkMode"], peer["bridgeActive"], workers()))
+            direct.clear()
+            self.assertEqual("bridge", self.post("/api/lan/handshake-peer", phone)["peer"]["linkMode"])
+            self.assertEqual(3, len(workers()))
+            self.assertTrue(self.post("/api/lan/peers/remove", phone)["removed"])
+            self.assertEqual([], workers())
 
-        self.post("/api/lan/peers/add", phone)
-        self.assertEqual(3, len(workers()))
-        self.index.close()
-        self.assertEqual([], workers())
-        self.assertEqual([], self.index.bridges.diagnostics())
+            self.post("/api/lan/peers/add", phone)
+            self.assertEqual(3, len(workers()))
+            self.index.close()
+            self.assertEqual([], workers())
+            self.assertEqual([], self.index.bridges.diagnostics())
 
     def test_embedded_startup_handshakes_saved_peers_using_bound_port(self):
         received = Queue()
@@ -2990,19 +3359,26 @@ class InterconnectTests(HttpTests):
                 self.send_json({"ok": True, "directReachable": True, "bridgeSupported": True})
 
         phone_port = self.start_server(Phone)
-        self.index.lan.probe_peer("127.0.0.1", phone_port)
-        with patch.object(myreader_pc_server, "detect_local_ipv4s", return_value=["10.234.92.131"]):
-            handle = start_embedded_server([self.root], port=0, enable_beacon=False)
-            self.addCleanup(handle.stop)
-            path, payload = received.get(timeout=5)
-        self.assertEqual(("/api/handshake", handle.port, [f"http://10.234.92.131:{handle.port}"]),
-                         (path, payload["port"], payload["candidateUrls"]))
-        wait_for(lambda: handle.index.lan.list_peers()[0]["linkMode"] == "direct")
-        handle.stop()
-        self.assertFalse(handle.index._handshake_thread.is_alive())
+        with allow_loopback_lan():
+            self.index.lan.probe_peer("127.0.0.1", phone_port)
+            with patch.object(myreader_pc_server, "detect_local_ipv4s", return_value=["10.234.92.131"]):
+                handle = start_embedded_server([self.root], port=0, enable_beacon=False)
+                self.addCleanup(handle.stop)
+                path, payload = received.get(timeout=5)
+            self.assertEqual(("/api/handshake", handle.port, [f"http://10.234.92.131:{handle.port}"]),
+                             (path, payload["port"], payload["candidateUrls"]))
+            wait_for(lambda: handle.index.lan.list_peers()[0]["linkMode"] == "direct")
+            handle.stop()
+            self.assertFalse(handle.index._handshake_thread.is_alive())
 
 
 class SprintAApiTests(HttpTests):
+    def setUp(self):
+        super().setUp()
+        loopback_patch = allow_loopback_lan()
+        loopback_patch.start()
+        self.addCleanup(loopback_patch.stop)
+
     def post(self, route, body, expected=200):
         return self.json_request("POST", route, json.dumps(body), {"Content-Type": "application/json"}, expected=expected)
 
@@ -3380,6 +3756,7 @@ class SprintBApiTests(HttpTests):
 
     def test_background_scan_updates_external_changes_and_stops_with_embedded_server(self):
         with (patch.object(PcLibraryIndex, "SCAN_INTERVAL_SECONDS", 0.05),
+              patch("pc_watcher._WindowsApi", side_effect=OSError("Directory notifications unavailable")),
               patch.object(myreader_pc_server, "DISCOVERY_UDP_PORT", 0)):
             handle = start_embedded_server([self.root], port=0, enable_beacon=False, config_file=self.config_file)
             self.addCleanup(handle.stop)
@@ -3403,6 +3780,56 @@ class SprintBApiTests(HttpTests):
             self.assertEqual(initial["progressVersion"], self.json_request("GET", "/api/version")["progressVersion"])
             handle.stop()
             self.assertFalse(handle.index._scan_thread.is_alive())
+
+    @unittest.skipUnless(sys.platform == "win32", "ReadDirectoryChangesW requires Windows")
+    def test_windows_directory_watcher_updates_subtree_without_full_scan(self):
+        startup_reconciled = threading.Event()
+        refresh = self.index._refresh_index
+
+        def reconcile(**kwargs):
+            refresh(**kwargs)
+            startup_reconciled.set()
+
+        with patch.object(self.index, "_refresh_index", side_effect=reconcile):
+            self.index.start_index_refresh()
+            self.assertTrue(startup_reconciled.wait(2))
+        watcher = self.index._watcher
+        self.assertEqual({self.root, self.extra}, watcher.active_roots)
+
+        with patch.object(self.index, "_collect_scan", wraps=self.index._collect_scan) as scan:
+            folder = self.root / "Changes" / "Nested"
+            folder.mkdir(parents=True)
+            source = folder / "Added.txt"
+            source.write_bytes(b"hello")
+            hidden = folder / ".hidden"
+            hidden.mkdir()
+            (hidden / "Hidden.txt").write_bytes(b"ignored")
+            vault = self.root / ".myreader_vault"
+            vault.mkdir(exist_ok=True)
+            (vault / "Ignored.txt").write_bytes(b"ignored")
+
+            def items():
+                return {item["title"]: item for item in self.index.catalog_dtos()}
+
+            added = wait_for(lambda: items().get("Added"))
+            self.assertEqual("Changes/Nested", added["folderTag"])
+            source.write_bytes(b"hello again")
+            wait_for(lambda: items().get("Added", {}).get("fileSizeBytes") == len(b"hello again"))
+            self.assertEqual(added["id"], items()["Added"]["id"])
+            renamed = folder / "Renamed.txt"
+            source.rename(renamed)
+            wait_for(lambda: set(items()) == {"Renamed"})
+            renamed.unlink()
+            wait_for(lambda: not items())
+
+            self.assertGreaterEqual(scan.call_count, 4)
+            self.assertTrue(all(call.kwargs.get("starts") for call in scan.call_args_list), scan.call_args_list)
+
+        started = time.monotonic()
+        self.index.close()
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertFalse(watcher.active_roots)
+        self.assertFalse(self.index._scan_thread.is_alive())
 
     def test_reading_progress_has_its_own_version_and_incremental_response(self):
         (self.root / "First.pdf").write_bytes(b"first")
@@ -3537,15 +3964,20 @@ class SprintBApiTests(HttpTests):
             connection, address = accept(server)
             return connection, (source[0], address[1])
 
-        def handshake():
-            return self.json_request("POST", "/api/handshake", json.dumps(info), {"Content-Type": "application/json"})
+        def handshake(body=None, headers=None):
+            req_headers = {"Content-Type": "application/json"}
+            if headers:
+                req_headers.update(headers)
+            return self.json_request("POST", "/api/handshake", json.dumps(body or info), req_headers)
 
         with (patch.object(ThreadingHTTPServer, "get_request", receive_request),
               patch.object(self.index.lan, "_json_request", return_value=info) as upstream):
-            self.assertEqual(f"http://{first_host}:{port}", handshake()["reachableUrl"])
+            first_res = handshake(info | {"pairingCode": self.index.lan.pairing_code})
+            auth_token = first_res["authToken"]
+            self.assertEqual(f"http://{first_host}:{port}", first_res["reachableUrl"])
             original, = self.index.lan.list_peers()
             source[0] = second_host
-            self.assertEqual(f"http://{second_host}:{port}", handshake()["reachableUrl"])
+            self.assertEqual(f"http://{second_host}:{port}", handshake(headers={"Authorization": f"Bearer {auth_token}"})["reachableUrl"])
             self.assertEqual([(first_host, port), (second_host, port)], [call.args[0] for call in upstream.call_args_list])
         paired, = self.json_request("GET", "/api/lan/peers")["peers"]
         self.assertEqual((second_host, original["pairedAt"], True), (paired["host"], paired["pairedAt"], paired["paired"]))
@@ -3554,12 +3986,17 @@ class SprintBApiTests(HttpTests):
             self.index.lan._remember(third_host, port, info)
         self.assertEqual([paired], self.json_request("GET", "/api/lan/peers")["peers"])
 
-        # Same payload delivered by the discovery listener after its datagram has been decoded.
+        # Token-paired peers reject unauthenticated UDP beacon moves; moving IP requires authenticated handshake.
         latest = info | {"itemCount": 2}
         with patch.object(self.index.lan, "_json_request", return_value=latest):
             self.index.lan._remember(third_host, port, latest | {"app": "MyReaderLAN"})
-            moved = wait_for(lambda: next((peer for peer in self.index.lan.list_peers() if peer["host"] == third_host), None))
-        self.assertEqual([moved], self.json_request("GET", "/api/lan/peers")["peers"])
+        self.assertEqual([paired], self.json_request("GET", "/api/lan/peers")["peers"])
+        source[0] = third_host
+        with (patch.object(ThreadingHTTPServer, "get_request", receive_request),
+              patch.object(self.index.lan, "_json_request", return_value=latest)):
+            self.assertEqual(f"http://{third_host}:{port}",
+                             handshake(latest, {"Authorization": f"Bearer {auth_token}"})["reachableUrl"])
+        moved, = self.json_request("GET", "/api/lan/peers")["peers"]
         self.assertEqual((info["deviceId"], third_host, f"http://{third_host}:{port}", 2, original["pairedAt"]),
                          (moved["deviceId"], moved["host"], moved["baseUrl"], moved["itemCount"], moved["pairedAt"]))
 
@@ -3617,6 +4054,1350 @@ class SprintBApiTests(HttpTests):
             self.index.lan._remember(*next_target, info)
             self.assertTrue(polls.empty())
             self.assertFalse(new_bridge._stop.is_set())
+
+
+class SecurityAndVaultP0Tests(HttpTests):
+    def test_no_wildcard_cors_across_desktop_lan_and_static_routes(self):
+        item, _, _ = self.add_sample()
+        (self.static / "app.js").parent.mkdir(parents=True, exist_ok=True)
+        (self.static / "app.js").write_bytes(b"console.log('ok');")
+        same_origin = f"http://127.0.0.1:{self.port}"
+        for route in ("/api/info", "/api/catalog", f"/api/file/{item['id']}", "/static/app.js"):
+            with self.subTest(origin=same_origin, route=route):
+                status, headers, _ = self.request("GET", route, headers={"Origin": same_origin})
+                self.assertEqual(200, status)
+                self.assertIsNone(headers.get("Access-Control-Allow-Origin"))
+            with self.subTest(origin="https://evil.example", route=route):
+                status, headers, _ = self.request("GET", route, headers={"Origin": "https://evil.example"})
+                self.assertEqual(200 if route == "/api/info" else (401 if route.startswith("/api/") else 403), status)
+                self.assertIsNone(headers.get("Access-Control-Allow-Origin"))
+
+    def test_pairing_code_bearer_auth_rate_limit_rotation_and_loopback_isolation(self):
+        item, _, _ = self.add_sample()
+        lan_headers = {"Host": "192.168.1.50", "Origin": "https://attacker.example"}
+        self.assertEqual(401, self.request("GET", "/api/catalog", headers=lan_headers)[0])
+        self.assertEqual(401, self.request("GET", f"/api/file/{item['id']}", headers=lan_headers)[0])
+
+        valid_code = self.index.lan.pairing_code
+        wrong_code = "000000" if valid_code != "000000" else "999999"
+        for _ in range(5):
+            code, _, _ = self.request(
+                "POST",
+                "/api/handshake",
+                json.dumps({"deviceId": "bad-phone", "deviceName": "Bad", "port": 18923, "pairingCode": wrong_code}),
+                {"Content-Type": "application/json", "Host": "192.168.1.50"},
+            )
+            self.assertEqual(401, code)
+        # 6th attempt from same source is blocked even with the valid pairing code during lockout backoff.
+        self.assertEqual(401, self.request(
+            "POST",
+            "/api/handshake",
+            json.dumps({"deviceId": "bad-phone", "deviceName": "Bad", "port": 18923, "pairingCode": valid_code}),
+            {"Content-Type": "application/json", "Host": "192.168.1.50"},
+        )[0])
+
+        self.index.lan._pairing_failures.clear()
+        rotated = self.json_request("POST", "/api/lan/pairing-code/rotate", "{}", {"Content-Type": "application/json"})
+        new_code = rotated["pairingCode"]
+        self.assertRegex(new_code, r"^\d{6}$")
+        self.assertNotEqual(valid_code, new_code)
+        self.assertEqual(401, self.request(
+            "POST",
+            "/api/handshake",
+            json.dumps({"deviceId": "good-phone", "deviceName": "Good", "port": 18923, "pairingCode": valid_code}),
+            {"Content-Type": "application/json", "Host": "192.168.1.50"},
+        )[0])
+        paired = self.json_request(
+            "POST",
+            "/api/handshake",
+            json.dumps({"deviceId": "good-phone", "deviceName": "Good", "port": 18923, "pairingCode": new_code}),
+            {"Content-Type": "application/json", "Host": "192.168.1.50"},
+        )
+        token = paired["authToken"]
+        self.assertEqual(200, self.request("GET", "/api/catalog", headers={"Host": "192.168.1.50", "Authorization": f"Bearer {token}"})[0])
+
+        auth_lan = {"Host": "192.168.1.50", "Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        for method, route in (
+            ("DELETE", f"/api/file/{item['id']}"),
+            ("POST", f"/api/reader/docx/{item['id']}"),
+            ("GET", "/api/vault/items"),
+            ("GET", "/api/notes"),
+            ("POST", "/api/settings"),
+            ("GET", "/api/storage/analyze"),
+            ("POST", "/api/library/rescan"),
+            ("GET", f"/api/reader/pptx/{item['id']}"),
+        ):
+            with self.subTest(method=method, route=route):
+                self.assertEqual(403, self.request(method, route, body=b"{}" if method == "POST" else None, headers=auth_lan)[0])
+
+    def test_reverse_bridge_allowlist_and_production_lan_networks_rejection(self):
+        item, _, _ = self.add_sample()
+        for bad_ip in ("127.0.0.1", "127.255.10.1", "::1", "169.254.169.254"):
+            with self.subTest(bad_ip=bad_ip):
+                with self.assertRaises(pc_engines.PeerAddressForbidden):
+                    self.index.lan._lan_target(bad_ip, 18923)
+
+        responded = []
+
+        class MockBridge(pc_engines.PcReverseBridge):
+            def _respond(self, req_id, status, upstream=None, *, head_only=False):
+                payload = upstream.read() if upstream is not None and not head_only else b""
+                responded.append((req_id, status, payload))
+
+        bridge = MockBridge(("192.168.1.8", 18923), ("192.168.1.8", 18923), self.port, {"deviceId": "bridge-allow"})
+        for req_id, method, route in (
+            ("vault", "GET", "/api/vault/items"),
+            ("settings", "POST", "/api/settings"),
+            ("delete", "DELETE", f"/api/file/{item['id']}"),
+        ):
+            bridge._forward({"reqId": req_id, "method": method, "path": route})
+        self.assertEqual([("vault", 403, b""), ("settings", 403, b""), ("delete", 403, b"")], responded)
+
+        paired = self.json_request(
+            "POST",
+            "/api/handshake",
+            json.dumps({"deviceId": "bridge-allow", "deviceName": "Phone", "port": 18923, "pairingCode": self.index.lan.pairing_code}),
+            {"Content-Type": "application/json", "Host": "192.168.1.8"},
+        )
+        authed_bridge = MockBridge(
+            ("192.168.1.8", 18923), ("192.168.1.8", 18923), self.port, {"deviceId": "bridge-allow"},
+            inbound_token=paired["authToken"],
+        )
+        authed_bridge._respond = bridge._respond
+        responded.clear()
+        authed_bridge._forward({"reqId": "cat-ok", "method": "GET", "path": "/api/catalog"})
+        authed_bridge._forward({"reqId": "file-ok", "method": "GET", "path": f"/api/file/{item['id']}"})
+        self.assertEqual(200, responded[0][1])
+        self.assertEqual([item], json.loads(responded[0][2]))
+        self.assertEqual(200, responded[1][1])
+
+    def test_web_novel_scraper_blocks_ssrf_and_preserves_clash_fake_ip_for_public_domains(self):
+        for forbidden in ("http://127.0.0.1:18923/", "http://169.254.169.254/latest/meta-data/"):
+            with self.subTest(forbidden=forbidden):
+                with self.assertRaises(pc_engines.PeerAddressForbidden):
+                    PcWebNovelScraper._fetch(forbidden, {"baseUrl": forbidden, "headers": {}}, time.monotonic() + 5)
+
+        source = {"baseUrl": "https://clash.example.org", "headers": {}}
+
+        class FakeSock:
+            def settimeout(self, _timeout):
+                pass
+
+        class FakeResp:
+            status = 200
+            headers = Message()
+            headers["Content-Type"] = "text/plain; charset=utf-8"
+
+            def __init__(self):
+                self._done = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def isclosed(self):
+                return self._done
+
+            def read1(self, _cap=None):
+                if self._done:
+                    return b""
+                self._done = True
+                return b"fake-ip-ok"
+
+        class FakeConnection:
+            def __init__(self, host, port, **_):
+                self.host = host
+                self.port = port
+                self.sock = FakeSock()
+
+            def connect(self):
+                pass
+
+            def request(self, *_args, **_kwargs):
+                pass
+
+            def getresponse(self):
+                return FakeResp()
+
+            def close(self):
+                pass
+
+        fake_dns = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("198.18.0.1", 443))]
+        with (patch.object(socket, "getaddrinfo", return_value=fake_dns),
+              patch.object(pc_engines, "HTTPSConnection", FakeConnection)):
+            final_url, text = PcWebNovelScraper._fetch("https://clash.example.org/book", source, time.monotonic() + 5)
+        self.assertEqual(("https://clash.example.org/book", "fake-ip-ok"), (final_url, text))
+
+    def test_vault_sw_encrypted_meta_migration_and_chunked_preview_sessions(self):
+        self.static.mkdir(parents=True, exist_ok=True)
+        (self.static / "vault_sw.js").write_bytes(b"self.addEventListener('fetch', () => {});")
+        for sw_path in ("/vault-sw.js", "/static/vault_sw.js"):
+            status, headers, _ = self.request("GET", sw_path)
+            self.assertEqual(200, status)
+            self.assertEqual("/", headers.get("Service-Worker-Allowed"))
+
+        opaque_meta = base64.b64encode(os.urandom(36)).decode("ascii")
+        uploaded = self.json_request(
+            "POST",
+            "/api/vault/upload",
+            b"encrypted-blob-bytes",
+            {
+                "X-File-Name": "SecretNovel.epub",
+                "X-Title": "My Secret Title",
+                "X-Media-Type": "EPUB",
+                "X-Encrypted-Meta": opaque_meta,
+            },
+        )
+        raw_index = (self.root / ".myreader_vault" / "index.json").read_text(encoding="utf-8")
+        self.assertNotIn("SecretNovel", raw_index)
+        self.assertNotIn("My Secret Title", raw_index)
+        self.assertIn(opaque_meta, raw_index)
+        self.assertEqual(opaque_meta, uploaded["encMeta"])
+
+        legacy = self.json_request(
+            "POST",
+            "/api/vault/upload",
+            b"legacy-blob",
+            {
+                "X-File-Name": "LegacyDoc.docx",
+                "X-Title": "Legacy Secret",
+                "X-Media-Type": "WORD",
+                "X-Original-Size": "11",
+            },
+        )
+        migrated = self.json_request(
+            "POST",
+            "/api/vault/migrate-meta",
+            json.dumps({"items": [{"id": legacy["id"], "encMeta": opaque_meta}]}),
+            {"Content-Type": "application/json"},
+        )
+        self.assertEqual({"ok": True, "migrated": 1}, migrated)
+        migrated_index = (self.root / ".myreader_vault" / "index.json").read_text(encoding="utf-8")
+        self.assertNotIn("Legacy Secret", migrated_index)
+        self.assertNotIn("LegacyDoc", migrated_index)
+        for media, name in (("EPUB", "a.epub"), ("WORD", "b.docx"), ("PPT", "c.pptx"), ("COMIC", "d.cbz")):
+            entry = self.json_request(
+                "POST",
+                "/api/vault/upload",
+                b"blob",
+                {"X-File-Name": name, "X-Title": name, "X-Media-Type": media, "X-Original-Size": "4"},
+            )
+            self.assertEqual(media, entry["mediaType"])
+
+        text_payload = b"Chapter 1\n\nSecret paragraph inside encrypted vault.\n"
+        part1, part2 = text_payload[:20], text_payload[20:]
+        session = self.json_request(
+            "POST",
+            "/api/vault/preview-session",
+            part1,
+            {"X-Media-Type": "TEXT", "X-File-Name": "secret.txt", "X-Total-Size": str(len(text_payload))},
+        )
+        sid = session["sessionId"]
+        self.json_request(
+            "POST",
+            f"/api/vault/preview-session/{sid}",
+            part2,
+            {"X-Offset": str(len(part1))},
+        )
+        chapter = self.json_request("GET", f"/api/vault/preview-reader/{sid}/text/chapter/0")
+        self.assertIn("Secret paragraph inside encrypted vault.", chapter["content"])
+        preview_dir = self.index.vault._previews[sid][1].parent
+        self.assertTrue(preview_dir.exists())
+        self.json_request("POST", "/api/vault/lock", "{}", {"Content-Type": "application/json"})
+        self.assertFalse(preview_dir.exists())
+        self.assertEqual(404, self.request("GET", f"/api/vault/preview-reader/{sid}/text/chapter/0")[0])
+
+        session2 = self.json_request(
+            "POST",
+            "/api/vault/preview-session",
+            text_payload,
+            {"X-Media-Type": "TEXT", "X-File-Name": "secret2.txt", "X-Total-Size": str(len(text_payload))},
+        )
+        sid2 = session2["sessionId"]
+        dir2 = self.index.vault._previews[sid2][1].parent
+        self.json_request("DELETE", f"/api/vault/preview-session/{sid2}")
+        self.assertFalse(dir2.exists())
+
+    def test_persistent_regex_worker_reuses_pid_and_recovers_after_timeout(self):
+        pc_engines._REGEX_WORKER.close()
+        self.addCleanup(pc_engines._REGEX_WORKER.close)
+        first = PcWebNovelScraper._matches(r"(?P<title>\w+)", "alpha beta", time.monotonic() + 5, 10)
+        pid_one = pc_engines._REGEX_WORKER.process.pid
+        second = PcWebNovelScraper._matches(r"(?P<title>\w+)", "gamma", time.monotonic() + 5, 10)
+        pid_two = pc_engines._REGEX_WORKER.process.pid
+        self.assertEqual([["alpha", ["alpha"], {"title": "alpha"}], ["beta", ["beta"], {"title": "beta"}]], first)
+        self.assertEqual([["gamma", ["gamma"], {"title": "gamma"}]], second)
+        self.assertEqual(pid_one, pid_two)
+
+        # Simulate timeout and verify clean kill + respawn on next call.
+        with patch.object(pc_engines._REGEX_WORKER._responses, "get", side_effect=Empty):
+            with self.assertRaises(TimeoutError):
+                PcWebNovelScraper._matches(r"(?P<title>\w+)", "slow", time.monotonic() + 5, 10)
+        self.assertIsNone(pc_engines._REGEX_WORKER.process)
+        recovered = PcWebNovelScraper._matches(r"(?P<title>\w+)", "delta", time.monotonic() + 5, 10)
+        self.assertEqual([["delta", ["delta"], {"title": "delta"}]], recovered)
+        self.assertNotEqual(pid_one, pc_engines._REGEX_WORKER.process.pid)
+
+
+class DesktopPerformanceTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.library = self.base / "library"
+        self.library.mkdir()
+
+    def test_webview_migrates_legacy_profile_to_local_app_data_once(self):
+        legacy = self.library / ".myreader_webview" / "Default"
+        legacy.mkdir(parents=True)
+        preferences = legacy / "Preferences"
+        preferences.write_bytes(b"old profile")
+        local = self.base / "Local"
+        expected = local / "MyReader" / "WebView2"
+
+        with (patch.object(myreader_desktop.sys, "platform", "win32"),
+              patch.dict(os.environ, {"LOCALAPPDATA": str(local)})):
+            self.assertEqual(expected, myreader_desktop.resolve_webview_data_dir(self.library))
+            migrated = expected / "Default" / "Preferences"
+            self.assertEqual(b"old profile", migrated.read_bytes())
+            migrated.write_bytes(b"new profile")
+            self.assertEqual(expected, myreader_desktop.resolve_webview_data_dir(self.library))
+        self.assertEqual(b"new profile", migrated.read_bytes())
+        self.assertEqual(b"old profile", preferences.read_bytes())
+
+    def test_webview_uses_home_cache_and_can_retry_partial_copy(self):
+        legacy = self.library / ".myreader_webview"
+        legacy.mkdir()
+        (legacy / "Preferences").write_bytes(b"legacy")
+        expected = self.base / ".cache" / "myreader" / "webview"
+
+        def fail_copy(source, destination, **kwargs):
+            destination.mkdir()
+            (destination / "partial").write_bytes(b"interrupted")
+            raise OSError("The legacy WebView2 is in use")
+
+        with (patch.object(myreader_desktop.sys, "platform", "linux"),
+              patch.object(Path, "home", return_value=self.base)):
+            with patch.object(myreader_desktop.shutil, "copytree", side_effect=fail_copy):
+                self.assertEqual(expected, myreader_desktop.resolve_webview_data_dir(self.library))
+                self.assertEqual([], list(expected.parent.iterdir()))
+            self.assertEqual(expected, myreader_desktop.resolve_webview_data_dir(self.library))
+        self.assertEqual(b"legacy", (expected / "Preferences").read_bytes())
+
+    def test_pdf_cover_requests_share_render_even_when_cache_cannot_be_written(self):
+        from concurrent.futures import Future
+
+        path = self.library / "shared.pdf"
+        path.write_bytes(b"%PDF-1.4\n%%EOF\n")
+        manager = pc_engines.PcThumbnailManager(self.base / "unavailable" / "thumbs")
+        started, waiting, finish = threading.Event(), threading.Event(), threading.Event()
+
+        class TrackedRender(Future):
+            def result(self, timeout=None):
+                waiting.set()
+                return super().result(timeout)
+
+        def render(path):
+            started.set()
+            self.assertTrue(finish.wait(3))
+            return JPEG
+
+        with (patch.object(pc_engines, "Future", TrackedRender),
+              patch.object(pc_engines, "Image", None),
+              patch.object(pc_engines.PcThumbnailManager, "_windows_shell_thumbnail", return_value=None),
+              patch.object(pc_engines.PcThumbnailManager, "_windows_pdf_thumbnail", side_effect=render) as fallback,
+              ThreadPoolExecutor(max_workers=2) as pool):
+            first = pool.submit(manager.get_thumbnail, path, "PDF")
+            try:
+                self.assertTrue(started.wait(2))
+                second = pool.submit(manager.get_thumbnail, path, "PDF")
+                self.assertTrue(waiting.wait(2))
+            finally:
+                finish.set()
+            self.assertEqual((JPEG, "image/jpeg"), first.result(2))
+            self.assertEqual(first.result(2), second.result(2))
+        fallback.assert_called_once_with(path)
+
+    def test_pdf_cover_caps_parallel_fallback_and_skips_unchanged_failures(self):
+        paths = [self.library / f"Broken {number}.pdf" for number in range(5)]
+        for path in paths:
+            path.write_bytes(b"%PDF-1.4\n%%EOF\n")
+        manager = pc_engines.PcThumbnailManager(self.library / ".myreader_thumbs")
+        lock = threading.Lock()
+        two_active, overflow, finish = threading.Event(), threading.Event(), threading.Event()
+        active = peak = 0
+
+        def render(path):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+                if active == 2:
+                    two_active.set()
+                if active > 2:
+                    overflow.set()
+            try:
+                self.assertTrue(finish.wait(3))
+                return None
+            finally:
+                with lock:
+                    active -= 1
+
+        with (patch.object(pc_engines.PcThumbnailManager, "_windows_shell_thumbnail", return_value=None),
+              patch.object(pc_engines.PcThumbnailManager, "_windows_pdf_thumbnail", side_effect=render) as fallback,
+              ThreadPoolExecutor(max_workers=len(paths)) as pool):
+            jobs = [pool.submit(manager.get_thumbnail, path, "PDF") for path in paths]
+            try:
+                self.assertTrue(two_active.wait(2))
+                self.assertFalse(overflow.wait(0.15))
+            finally:
+                finish.set()
+            self.assertEqual([None] * len(paths), [job.result(2) for job in jobs])
+            self.assertEqual(2, peak)
+            self.assertEqual([None] * len(paths), [manager.get_thumbnail(path, "PDF") for path in paths])
+            self.assertEqual(len(paths), fallback.call_count)
+            paths[0].write_bytes(b"%PDF-1.4\nUpdated\n%%EOF\n")
+            self.assertIsNone(manager.get_thumbnail(paths[0], "PDF"))
+            after = paths[1].stat()
+            os.utime(paths[1], ns=(after.st_atime_ns, after.st_mtime_ns + 2_000_000_000))
+            self.assertIsNone(manager.get_thumbnail(paths[1], "PDF"))
+            self.assertEqual(len(paths) + 2, fallback.call_count)
+
+
+class Stage3InterconnectAndEcosystemTests(RemoteRepositoryTests):
+    def test_pairing_qr_one_time_token_and_discovery_address_filter(self):
+        with patch.object(myreader_pc_server, "detect_local_ipv4s", return_value=["192.168.1.50"]):
+            head_code, head_headers, head_body = self.request("HEAD", "/api/lan/pairing-qr")
+            self.assertEqual((200, "image/svg+xml", "no-store", b""), (
+                head_code,
+                head_headers.get_content_type(),
+                head_headers.get("Cache-Control"),
+                head_body,
+            ))
+            self.assertIsNone(self.index.lan._pairing_token)
+
+            seeded = self.index.lan.issue_pairing_token()
+            self.request("HEAD", "/api/lan/pairing-qr")
+            self.assertEqual(seeded, self.index.lan._pairing_token)
+
+            get_code, get_headers, get_body = self.request("GET", "/api/lan/pairing-qr")
+            self.assertEqual((200, "image/svg+xml", "no-store"), (
+                get_code,
+                get_headers.get_content_type(),
+                get_headers.get("Cache-Control"),
+            ))
+            self.assertIn(b"<svg", get_body)
+            qr_token = self.index.lan._pairing_token
+            self.assertTrue(qr_token)
+
+        auth_body = json.dumps({
+            "deviceId": "qr-phone-1",
+            "deviceName": "QR Phone",
+            "port": 18923,
+            "pairingCode": qr_token,
+        })
+        first = self.json_request("POST", "/api/handshake", auth_body, {"Content-Type": "application/json"})
+        self.assertTrue(first["ok"])
+        self.assertTrue(first["authToken"])
+        self.json_request("POST", "/api/handshake", auth_body, {"Content-Type": "application/json"}, expected=401)
+
+        self.assertTrue(PcLanPeerManager._is_discovery_address("192.168.1.20"))
+        self.assertTrue(PcLanPeerManager._is_discovery_address("10.0.0.5"))
+        self.assertFalse(PcLanPeerManager._is_discovery_address("127.0.0.1"))
+        self.assertFalse(PcLanPeerManager._is_discovery_address("169.254.1.2"))
+        self.assertFalse(PcLanPeerManager._is_discovery_address("198.18.0.1"))
+
+    def test_content_fingerprint_bidirectional_sync_conflicts_and_offline_queue(self):
+        payload = bytes((i * 31) % 251 for i in range(180_000))
+        original = self.base / "original_name.txt"
+        original.write_bytes(payload)
+        fp = pc_lan_sync.content_fingerprint(original)
+        renamed_src = self.base / "renamed_source.txt"
+        original.rename(renamed_src)
+        self.assertEqual(fp, pc_lan_sync.content_fingerprint(renamed_src))
+
+        local_book = self.root / "Desktop Book.txt"
+        local_book.write_bytes(payload)
+        self.index.rescan()
+        local_item, = self.json_request("GET", "/api/catalog")
+        self.assertEqual(fp, local_item["contentFingerprint"])
+
+        pairs = list(pc_lan_sync.match_items(
+            [local_item],
+            [{"id": "remote-1", "title": "Phone Renamed", "mediaType": "TEXT",
+              "fileSizeBytes": len(payload), "contentFingerprint": fp}],
+        ))
+        self.assertEqual([(local_item["id"], "remote-1")], [(a["id"], b["id"]) for a, b in pairs])
+
+        legacy_pairs = list(pc_lan_sync.match_items(
+            [{"id": "l1", "title": "Legacy", "mediaType": "WORD", "fileSizeBytes": 42}],
+            [{"id": "r1", "title": "Legacy", "mediaType": "DOCX", "fileSizeBytes": 42}],
+        ))
+        self.assertEqual([("l1", "r1")], [(a["id"], b["id"]) for a, b in legacy_pairs])
+
+        self.index.update_progress({
+            "itemId": local_item["id"],
+            "lastPosition": 100,
+            "totalUnits": 1000,
+            "progress": 0.1,
+            "lastOpenedAt": 2000,
+        })
+        self.index.apply_item_metadata(local_item["id"], {
+            "folderTag": "DesktopFolder",
+            "metadataUpdatedAt": 1000,
+            "bookmarks": [{"label": "Local Mark", "position": 100, "excerpt": "", "note": "", "createdAt": 10}],
+        })
+
+        remote_state = {
+            "progress": 0.8,
+            "lastPosition": 800,
+            "totalUnits": 1000,
+            "lastOpenedAt": 1500,
+            "folderTag": "PhoneFolder",
+            "metadataUpdatedAt": 1500,
+            "bookmarks": [{"label": "Phone Mark", "position": 800, "excerpt": "", "note": "Keep", "createdAt": 20}],
+            "progress_updates": [],
+            "metadata_updates": [],
+        }
+
+        def serve_phone(request):
+            path = urlsplit(request.path).path
+            if path == "/api/info":
+                request.reply_json({
+                    "deviceId": "sync-phone-1",
+                    "deviceName": "Sync Phone",
+                    "port": request.server.server_port,
+                    "itemCount": 1,
+                    "isPcHost": False,
+                    "metadataSyncVersion": 1,
+                    "libraryStateVersion": 1,
+                })
+            elif path == "/api/handshake":
+                request.reply_json({"ok": True, "deviceId": "sync-phone-1", "authToken": "phone-token"})
+            elif path == "/api/catalog":
+                request.reply_json([{
+                    "id": "remote-1",
+                    "title": "Phone Renamed",
+                    "mediaType": "TEXT",
+                    "fileSizeBytes": len(payload),
+                    "contentFingerprint": fp,
+                    "lastPosition": remote_state["lastPosition"],
+                    "totalUnits": remote_state["totalUnits"],
+                    "progress": remote_state["progress"],
+                    "lastOpenedAt": remote_state["lastOpenedAt"],
+                    "folderTag": remote_state["folderTag"],
+                    "metadataUpdatedAt": remote_state["metadataUpdatedAt"],
+                    "bookmarkCount": len(remote_state["bookmarks"]),
+                }])
+            elif path == "/api/metadata/remote-1":
+                if request.command == "GET":
+                    request.reply_json({
+                        "itemId": "remote-1",
+                        "title": "Phone Renamed",
+                        "folderTag": remote_state["folderTag"],
+                        "metadataUpdatedAt": remote_state["metadataUpdatedAt"],
+                        "bookmarks": remote_state["bookmarks"],
+                        "contentFingerprint": fp,
+                    })
+                else:
+                    body = json.loads(request.rfile.read(int(request.headers["Content-Length"])))
+                    remote_state["metadata_updates"].append(body)
+                    request.reply_json({"updated": True})
+            elif path == "/api/progress":
+                body = json.loads(request.rfile.read(int(request.headers["Content-Length"])))
+                remote_state["progress_updates"].append(body)
+                remote_state["lastPosition"] = body.get("lastPosition", remote_state["lastPosition"])
+                remote_state["progress"] = body.get("progress", remote_state["progress"])
+                remote_state["lastOpenedAt"] = body.get("lastOpenedAt", remote_state["lastOpenedAt"])
+                request.reply_json({"updated": True})
+            else:
+                request.reply(404)
+
+        phone_port = self.start_phone(serve_phone)
+        self.post("/api/lan/peers/add", {"host": "127.0.0.1", "port": phone_port})
+
+        # Latest strategy: local lastOpenedAt (2000) > remote lastOpenedAt (1500), remote metadata (1500) > local (1000).
+        self.assertEqual({"lanAutoSync": True, "lanConflictRule": "latest"}, self.json_request("GET", "/api/lan/sync-settings"))
+        res_latest = self.index.sync_peer(("127.0.0.1", phone_port), device_id="sync-phone-1")
+        self.assertGreaterEqual(res_latest["pushed"], 1)
+        self.assertEqual(1, res_latest["metadataUpdated"])
+        self.assertEqual("PhoneFolder", self.index.item_metadata(local_item["id"])["folderTag"])
+        conflicts = self.json_request("GET", "/api/lan/conflicts")["items"]
+        self.assertTrue(any(c["kind"] == "progress" and c["rule"] == "latest" and c["chosen"] == "desktop" for c in conflicts))
+
+        # Furthest strategy: remote progress (0.95) > local progress (0.1) even with older timestamp.
+        self.post("/api/lan/sync-settings", {"lanAutoSync": False, "lanConflictRule": "furthest"})
+        self.assertEqual({"lanAutoSync": False, "lanConflictRule": "furthest"}, self.json_request("GET", "/api/lan/sync-settings"))
+        remote_state["progress"] = 0.95
+        remote_state["lastPosition"] = 950
+        remote_state["lastOpenedAt"] = 1800
+        self.index.update_progress({
+            "itemId": local_item["id"],
+            "lastPosition": 100,
+            "totalUnits": 1000,
+            "progress": 0.1,
+            "lastOpenedAt": 2500,
+        })
+        res_furthest = self.index.sync_peer(("127.0.0.1", phone_port), device_id="sync-phone-1")
+        self.assertGreaterEqual(res_furthest["pulled"], 1)
+        self.assertAlmostEqual(0.95, self.index.catalog_dtos()[0]["progress"], places=4)
+        conflicts = self.json_request("GET", "/api/lan/conflicts")["items"]
+        self.assertTrue(any(c["kind"] == "progress" and c["rule"] == "furthest" and c["chosen"] == "peer" for c in conflicts))
+
+        # Offline progress retry queue when paired peer is unreachable, then replay on reconnect.
+        with patch.object(self.index.lan, "push_progress", side_effect=OSError("peer offline")):
+            queued = self.index.save_remote_progress(("127.0.0.1", phone_port), {
+                "itemId": "remote-1",
+                "lastPosition": 990,
+                "totalUnits": 1000,
+                "progress": 0.99,
+                "lastOpenedAt": 3000,
+            })
+            self.assertEqual({"updated": False, "queued": True}, queued)
+        replayed = self.index._replay_lan_progress(("127.0.0.1", phone_port), "sync-phone-1")
+        self.assertTrue(replayed.get("updated"))
+        self.assertEqual(990, remote_state["progress_updates"][-1]["lastPosition"])
+        self.assertEqual([], self.index._store.pending_lan_progress("sync-phone-1"))
+
+    def test_library_state_exchange_and_combined_stats(self):
+        info = self.json_request("GET", "/api/info")
+        self.assertEqual(1, info["libraryStateVersion"])
+
+        paired = self.json_request(
+            "POST",
+            "/api/handshake",
+            json.dumps({
+                "deviceId": "state-phone-1",
+                "deviceName": "State Phone",
+                "port": 18923,
+                "pairingCode": self.index.lan.pairing_code,
+            }),
+            {"Content-Type": "application/json", "Host": "192.168.1.9"},
+        )
+        token = paired["authToken"]
+
+        payload = {
+            "deviceId": "state-phone-1",
+            "sources": [
+                {
+                    "id": "remote-src-ok",
+                    "bookSourceName": "Shareable Novel",
+                    "bookSourceUrl": "https://novel.example.com",
+                    "bookSourceType": 0,
+                    "enabled": True,
+                    "updatedAt": int(time.time() * 1000),
+                    "searchUrl": "/search?q={{key}}",
+                    "ruleSearch": {"bookList": ".item", "name": ".title", "bookUrl": "a@href"},
+                    "ruleToc": {"chapterList": ".ch", "chapterName": "a", "chapterUrl": "a@href"},
+                    "ruleContent": {"content": "#content"},
+                },
+                {
+                    "id": "remote-src-header",
+                    "bookSourceName": "Private Header Source",
+                    "bookSourceUrl": "https://private.example.com",
+                    "header": "{\"Cookie\":\"secret\"}",
+                    "updatedAt": int(time.time() * 1000),
+                },
+                {
+                    "id": "remote-src-secret-url",
+                    "bookSourceName": "Secret Token Source",
+                    "bookSourceUrl": "https://secret.example.com?token=abc",
+                    "updatedAt": int(time.time() * 1000),
+                },
+            ],
+            "onlineReads": [
+                {
+                    "key": "remote-src-ok|https://novel.example.com/book/1",
+                    "sourceId": "remote-src-ok",
+                    "bookUrl": "https://novel.example.com/book/1",
+                    "sourceType": 0,
+                    "title": "Remote Book",
+                    "lastChapterIndex": 12,
+                    "totalChapters": 50,
+                    "lastOffset": 0,
+                    "isFavorite": True,
+                    "updatedAt": int(time.time() * 1000),
+                }
+            ],
+            "stats": {
+                "daily": {"2026-12-07": {"seconds": 120, "sessions": 2}},
+                "byMediaType": {"EPUB": 120},
+            },
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "Host": "192.168.1.9",
+            "Authorization": f"Bearer {token}",
+        }
+        self.json_request("POST", "/api/lan/library-state", json.dumps(payload), headers={"Content-Type": "application/json"}, expected=403)
+        self.json_request("POST", "/api/lan/library-state", json.dumps(payload), headers={"Content-Type": "application/json", "Host": "192.168.1.9"}, expected=401)
+        exchanged = self.json_request("POST", "/api/lan/library-state", json.dumps(payload), headers=headers)
+        self.assertEqual(self.index.device_id, exchanged["deviceId"])
+
+        sources = self.json_request("GET", "/api/novel/sources")["sources"]
+        names = {s["bookSourceName"] for s in sources}
+        self.assertIn("Shareable Novel", names)
+        self.assertNotIn("Private Header Source", names)
+        self.assertNotIn("Secret Token Source", names)
+
+        reads = self.json_request("GET", "/api/novel/reading-list")["items"]
+        self.assertTrue(any(r["bookUrl"] == "https://novel.example.com/book/1" and r["lastChapterIndex"] == 12 for r in reads))
+
+        stats = self.json_request("GET", "/api/stats")
+        self.assertGreaterEqual(stats["totalSeconds"], 120)
+        self.assertGreaterEqual(stats["byMediaType"].get("EPUB", 0), 120)
+
+        merged = pc_library_state.combined_stats(
+            {"daily": {"2026-12-07": {"seconds": 30, "sessions": 1, "units": 5}}, "byMediaType": {"EPUB": 30}},
+            {"peer-a": {"daily": {"2026-12-07": {"seconds": 45, "sessions": 2}}, "byMediaType": {"EPUB": 45}}},
+        )
+        self.assertEqual(75, merged["daily"]["2026-12-07"]["seconds"])
+        self.assertEqual(75, merged["byMediaType"]["EPUB"])
+
+    def test_resumable_chunked_upload_and_download(self):
+        data = bytes((i * 17) % 251 for i in range(180_000))
+        total = len(data)
+        fp = hashlib.sha256(data[:65536] + data[-65536:] + total.to_bytes(8, "big")).hexdigest()
+        transfer_id = "chunk_transfer_0123456789abcdef"
+
+        base_headers = {
+            "X-File-Name": quote_plus("resumed_book.txt"),
+            "X-Folder-Tag": quote_plus("Uploads"),
+            "X-MyReader-Transfer-Id": transfer_id,
+            "X-Content-Fingerprint": fp,
+        }
+
+        part1 = self.json_request(
+            "POST", "/api/upload", data[:65536],
+            {**base_headers, "Content-Range": f"bytes 0-65535/{total}"},
+        )
+        self.assertEqual({"ok": True, "savedBytes": 65536, "complete": False}, part1)
+
+        out_of_order = self.json_request(
+            "POST", "/api/upload", data[70000:100000],
+            {**base_headers, "Content-Range": f"bytes 70000-99999/{total}"},
+            expected=409,
+        )
+        self.assertEqual(65536, out_of_order["savedBytes"])
+
+        overlap = self.json_request(
+            "POST", "/api/upload", data[32768:100000],
+            {**base_headers, "Content-Range": f"bytes 32768-99999/{total}"},
+        )
+        self.assertEqual({"ok": True, "savedBytes": 100000, "complete": False}, overlap)
+
+        bad_fp_headers = {**base_headers, "X-MyReader-Transfer-Id": "chunk_transfer_bad_fp_0123456789", "X-Content-Fingerprint": "0" * 64}
+        self.json_request("POST", "/api/upload", data[:100000], {**bad_fp_headers, "Content-Range": f"bytes 0-99999/{total}"})
+        self.json_request(
+            "POST", "/api/upload", data[100000:],
+            {**bad_fp_headers, "Content-Range": f"bytes 100000-{total - 1}/{total}"},
+            expected=400,
+        )
+
+        transfer_id_ok = "chunk_transfer_ok_0123456789abcdef"
+        ok_headers = {**base_headers, "X-MyReader-Transfer-Id": transfer_id_ok}
+        self.json_request("POST", "/api/upload", data[:100000], {**ok_headers, "Content-Range": f"bytes 0-99999/{total}"})
+        done = self.json_request(
+            "POST", "/api/upload", data[100000:],
+            {**ok_headers, "Content-Range": f"bytes 100000-{total - 1}/{total}"},
+        )
+        self.assertTrue(done["complete"])
+        self.assertIn("id", done)
+        self.assertEqual(data, (self.root / "Uploads" / "resumed_book.txt").read_bytes())
+
+        receipt = self.json_request(
+            "POST", "/api/upload", data[100000:],
+            {**ok_headers, "Content-Range": f"bytes 100000-{total - 1}/{total}"},
+        )
+        self.assertEqual(done["id"], receipt["id"])
+
+        # resume_download unit test using partial .part file
+        part_file = self.base / "download.part"
+        part_file.write_bytes(data[:50000])
+
+        class FakeResponse:
+            def __init__(self, status, body, headers):
+                self.status = status
+                self._buf = io.BytesIO(body)
+                self.length = len(body)
+                self.headers = Message()
+                for k, v in headers.items():
+                    self.headers[k] = v
+
+            def getheader(self, name, default=None):
+                return self.headers.get(name, default)
+
+            def read1(self, n=-1):
+                return self._buf.read(n)
+
+            def read(self, n=-1):
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        seen_ranges = []
+
+        def open_peer(_target, _route, timeout=30, range_header=None):
+            seen_ranges.append(range_header)
+            if range_header == "bytes=50000-":
+                return FakeResponse(206, data[50000:], {
+                    "Content-Type": "application/octet-stream",
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": f"bytes 50000-{total - 1}/{total}",
+                })
+            return FakeResponse(200, data, {"Content-Type": "application/octet-stream"})
+
+        saved_bytes, _ = pc_lan_sync.resume_download(
+            open_peer, ("127.0.0.1", 18923), "/api/file/1", part_file, total, expected_fingerprint=fp,
+        )
+        self.assertEqual(total, saved_bytes)
+        self.assertEqual(["bytes=50000-"], seen_ranges)
+        self.assertEqual(data, part_file.read_bytes())
+
+        part_file.write_bytes(data[:50000])
+        with self.assertRaises(ValueError):
+            pc_lan_sync.resume_download(
+                open_peer, ("127.0.0.1", 18923), "/api/file/1", part_file, total,
+                expected_fingerprint="f" * 64,
+            )
+
+    def test_cross_device_vault_proxy_security_and_mrv1_streaming(self):
+        unpaired_port = self.start_phone(lambda req: req.reply_json({"items": []}))
+        valid_auth_headers = {
+            "X-Vault-Timestamp": "1700000000",
+            "X-Vault-Auth": "A" * 43 + "=",
+        }
+        unpaired_route = "/api/lan/vault/catalog?" + urlencode({"host": "127.0.0.1", "port": unpaired_port})
+        self.json_request("GET", unpaired_route, headers=valid_auth_headers, expected=403)
+
+        encrypted_blob = b"MRV1" + b"\x00" * 28 + b"CIPHERTEXT_PAYLOAD_0123456789"
+        mode = {"mrv1": True}
+
+        def serve_vault_phone(request):
+            path = urlsplit(request.path).path
+            if path == "/api/info":
+                request.reply_json({
+                    "deviceId": "vault-phone-1",
+                    "deviceName": "Vault Phone",
+                    "port": request.server.server_port,
+                    "itemCount": 1,
+                    "isPcHost": False,
+                })
+            elif path == "/api/handshake":
+                request.reply_json({"ok": True, "deviceId": "vault-phone-1", "authToken": "vault-peer-token"})
+            elif path == "/api/vault/catalog":
+                request.reply_json([{"id": "v1", "title": "Secret.pdf", "mediaType": "PDF"}])
+            elif path == "/api/vault/file/v1":
+                if not mode["mrv1"]:
+                    request.reply(200, b"plaintext", {"Content-Type": "application/pdf"})
+                    return
+                slice_bytes = encrypted_blob[0:32]
+                request.reply(206, slice_bytes, {
+                    "Content-Type": "application/octet-stream",
+                    "X-Vault-Encrypted": "MRV1",
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": f"bytes 0-31/{len(encrypted_blob)}",
+                })
+            else:
+                request.reply(404)
+
+        phone_port = self.start_phone(serve_vault_phone)
+        self.post("/api/lan/peers/add", {"host": "127.0.0.1", "port": phone_port})
+
+        base_q = urlencode({"host": "127.0.0.1", "port": phone_port, "itemId": "v1"})
+        self.json_request("GET", f"/api/lan/vault/catalog?{base_q}", expected=403)
+        self.json_request("GET", f"/api/lan/vault/catalog?{base_q}", headers={"X-Vault-Timestamp": "bad", "X-Vault-Auth": "bad"}, expected=403)
+
+        cat = self.json_request("GET", f"/api/lan/vault/catalog?{base_q}", headers=valid_auth_headers)
+        self.assertEqual([{"id": "v1", "title": "Secret.pdf", "mediaType": "PDF"}], cat)
+
+        code, resp_headers, data = self.request(
+            "GET", f"/api/lan/vault/file?{base_q}", headers={**valid_auth_headers, "Range": "bytes=0-31"},
+        )
+        self.assertEqual(206, code)
+        self.assertEqual("application/octet-stream", resp_headers.get_content_type())
+        self.assertEqual(encrypted_blob[0:32], data)
+
+        mode["mrv1"] = False
+        self.json_request("GET", f"/api/lan/vault/file?{base_q}", headers=valid_auth_headers, expected=502)
+
+    def test_webdav_and_opds_remote_libraries_browse_cache_and_xxe_rejection(self):
+        epub_bytes = b"PK\x03\x04fake-epub-content"
+
+        class MockRemoteHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_PROPFIND(self):
+                if self.path.startswith("/dav"):
+                    xml_body = """<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+  <d:response><d:href>/dav/Books/</d:href><d:propstat><d:prop><d:displayname>Books</d:displayname><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+  <d:response><d:href>/dav/Novel.epub</d:href><d:propstat><d:prop><d:displayname>Novel</d:displayname><d:getcontenttype>application/epub+zip</d:getcontenttype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+  <d:response><d:href>/dav/virus.exe</d:href><d:propstat><d:prop><d:getcontenttype>application/octet-stream</d:getcontenttype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+  <d:response><d:href>/outside/secret.epub</d:href><d:propstat><d:prop><d:getcontenttype>application/epub+zip</d:getcontenttype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>""".encode("utf-8")
+                    self.send_response(207)
+                    self.send_header("Content-Type", "application/xml; charset=utf-8")
+                    self.send_header("Content-Length", str(len(xml_body)))
+                    self.end_headers()
+                    self.wfile.write(xml_body)
+                else:
+                    self.send_error(404)
+
+            def do_GET(self):
+                if self.path == "/dav/Novel.epub":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/epub+zip")
+                    self.send_header("Content-Length", str(len(epub_bytes)))
+                    self.end_headers()
+                    self.wfile.write(epub_bytes)
+                elif self.path == "/opds":
+                    atom = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <link rel="next" href="/opds?page=2"/>
+  <entry><title>Sci-Fi</title><link type="application/atom+xml" href="/opds/scifi"/></entry>
+  <entry><title>Atom Book</title><link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/dav/Novel.epub"/></entry>
+</feed>""".encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/atom+xml; charset=utf-8")
+                    self.send_header("Content-Length", str(len(atom)))
+                    self.end_headers()
+                    self.wfile.write(atom)
+                elif self.path == "/opds2":
+                    feed = json.dumps({
+                        "navigation": [{"title": "Shelf", "href": "/opds2/shelf"}],
+                        "publications": [{
+                            "metadata": {"title": "OPDS2 Book"},
+                            "links": [{"rel": "http://opds-spec.org/acquisition", "type": "application/epub+zip", "href": "/dav/Novel.epub"}],
+                        }],
+                        "links": [{"rel": "next", "href": "/opds2?page=2"}],
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/opds+json")
+                    self.send_header("Content-Length", str(len(feed)))
+                    self.end_headers()
+                    self.wfile.write(feed)
+                elif self.path == "/xxe":
+                    bad = b'<!DOCTYPE feed SYSTEM "http://127.0.0.1/evil.dtd"><feed/>'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/atom+xml")
+                    self.send_header("Content-Length", str(len(bad)))
+                    self.end_headers()
+                    self.wfile.write(bad)
+                else:
+                    self.send_error(404)
+
+        remote_port = self.start_server(MockRemoteHandler)
+
+        dav = self.post("/api/remote-libraries/save", {
+            "type": "webdav",
+            "name": "My NAS",
+            "url": f"http://127.0.0.1:{remote_port}/dav/",
+            "username": "reader",
+            "password": "secret-password",
+        })
+        self.assertEqual("webdav", dav["type"])
+        listed = self.json_request("GET", "/api/remote-libraries")
+        self.assertEqual(1, len(listed["sources"]))
+        self.assertNotIn("password", listed["sources"][0])
+        self.assertNotIn("protectedPassword", listed["sources"][0])
+
+        dav_browse = self.post("/api/remote-libraries/browse", {"id": dav["id"]})
+        titles = [(entry["kind"], entry["title"]) for entry in dav_browse["items"]]
+        self.assertEqual([("folder", "Books"), ("book", "Novel")], titles)
+
+        cached1 = self.post("/api/remote-libraries/cache", {
+            "id": dav["id"],
+            "url": f"http://127.0.0.1:{remote_port}/dav/Novel.epub",
+            "title": "Cached Novel",
+        })
+        cached2 = self.post("/api/remote-libraries/cache", {
+            "id": dav["id"],
+            "url": f"http://127.0.0.1:{remote_port}/dav/Novel.epub",
+            "title": "Cached Novel",
+        })
+        self.assertEqual(cached1["id"], cached2["id"])
+        self.assertEqual("远程书库缓存", cached1["folderTag"])
+        self.assertEqual(epub_bytes, (self.root / "远程书库缓存" / "Cached Novel.epub").read_bytes())
+
+        opds = self.post("/api/remote-libraries/save", {
+            "type": "opds",
+            "name": "Atom OPDS",
+            "url": f"http://127.0.0.1:{remote_port}/opds",
+        })
+        opds_items = self.post("/api/remote-libraries/browse", {"id": opds["id"]})["items"]
+        self.assertEqual([("folder", "Sci-Fi"), ("book", "Atom Book"), ("folder", "下一页")],
+                         [(i["kind"], i["title"]) for i in opds_items])
+
+        opds2 = self.post("/api/remote-libraries/save", {
+            "type": "opds",
+            "name": "JSON OPDS",
+            "url": f"http://127.0.0.1:{remote_port}/opds2",
+        })
+        opds2_items = self.post("/api/remote-libraries/browse", {"id": opds2["id"]})["items"]
+        self.assertEqual([("folder", "Shelf"), ("book", "OPDS2 Book"), ("folder", "下一页")],
+                         [(i["kind"], i["title"]) for i in opds2_items])
+
+        xxe = self.post("/api/remote-libraries/save", {
+            "type": "opds",
+            "name": "Bad OPDS",
+            "url": f"http://127.0.0.1:{remote_port}/xxe",
+        })
+        self.post("/api/remote-libraries/browse", {"id": xxe["id"]}, expected=400)
+
+        for src in (dav, opds, opds2, xxe):
+            self.post("/api/remote-libraries/remove", {"id": src["id"]})
+        self.assertEqual([], self.json_request("GET", "/api/remote-libraries")["sources"])
+
+
+def _rar4_vint_crc_block(head_type: int, flags: int, body: bytes, extra: bytes = b"") -> bytes:
+    header_size = 7 + len(body)
+    without_crc = struct.pack("<BHH", head_type, flags, header_size) + body
+    crc = zlib.crc32(without_crc) & 0xFFFF
+    return struct.pack("<H", crc) + without_crc + extra
+
+
+def _make_stored_rar4(filename: str, payload: bytes) -> bytes:
+    sig = b"Rar!\x1a\x07\x00"
+    main_hdr = _rar4_vint_crc_block(0x73, 0x0000, b"\x00" * 6)
+    name_bytes = filename.encode("utf-8")
+    file_crc = zlib.crc32(payload) & 0xFFFFFFFF
+    # RAR4 FILE_HEAD body: PACK_SIZE(I), UNP_SIZE(I), HOST_OS(B), FILE_CRC(I), FTIME(I), UNP_VER(B), METHOD(B), NAME_SIZE(H), ATTR(I)
+    file_body = struct.pack(
+        "<IIBIIBBHI",
+        len(payload),
+        len(payload),
+        0,
+        file_crc,
+        0,
+        29,
+        0x30,
+        len(name_bytes),
+        0,
+    ) + name_bytes
+    file_hdr = _rar4_vint_crc_block(0x74, 0x8000, file_body, extra=payload)
+    end_hdr = _rar4_vint_crc_block(0x7B, 0x4000, b"")
+    return sig + main_hdr + file_hdr + end_hdr
+
+
+class Stage4ReadersAndMediaTests(HttpTests):
+    def post_json(self, path, payload, expected=200):
+        return self.json_request(
+            "POST",
+            path,
+            json.dumps(payload),
+            {"Content-Type": "application/json"},
+            expected=expected,
+        )
+
+    def test_text_book_lru_byte_budget_and_oversize_skip(self):
+        TextBookParser._cached.cache_clear()
+        p1 = self.root / "b1.txt"
+        p2 = self.root / "b2.txt"
+        p1.write_text("第一章 开始\n" + ("甲" * 1000), encoding="utf-8")
+        p2.write_text("第一章 继续\n" + ("乙" * 1000), encoding="utf-8")
+        TextBookParser.chapters(p1)
+        TextBookParser.chapters(p2)
+        info = TextBookParser._cached.cache_info()
+        self.assertGreaterEqual(info["currsize"], 2)
+        self.assertGreater(info["currbytes"], 0)
+        self.assertLessEqual(info["currbytes"], info["maxbytes"])
+
+        # Oversize entry (> _CACHE_MAX_BYTES) must not pollute cache
+        orig_limit = TextBookParser._CACHE_MAX_BYTES
+        try:
+            TextBookParser._CACHE_MAX_BYTES = 16
+            p3 = self.root / "b3.txt"
+            p3.write_text("第一章 大章\n" + ("丙" * 5000), encoding="utf-8")
+            TextBookParser.chapters(p3)
+            after = TextBookParser._cached.cache_info()
+            self.assertEqual(info["currsize"], after["currsize"])
+        finally:
+            TextBookParser._CACHE_MAX_BYTES = orig_limit
+
+    def test_epub_tables_ruby_and_frontend_tags(self):
+        container = '<container><rootfiles><rootfile full-path="OEBPS/book.opf"/></rootfiles></container>'
+        opf = (
+            '<package xmlns="http://www.idpf.org/2007/opf">'
+            '<manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+            '<spine><itemref idref="c1"/></spine></package>'
+        )
+        xhtml = (
+            '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ch1</title></head><body>'
+            '<h1>第1章</h1>'
+            '<p><ruby>漢<rt>かん</rt><rp>(</rp><rp>)</rp></ruby></p>'
+            '<table><thead><tr><th colspan="2">表头</th></tr></thead>'
+            '<tbody><tr><td>左</td><td>右</td></tr></tbody></table>'
+            '</body></html>'
+        )
+        write_zip(
+            self.root / "Rich.epub",
+            {"META-INF/container.xml": container, "OEBPS/book.opf": opf, "OEBPS/c1.xhtml": xhtml},
+        )
+        item, = self.index.rescan()
+        chapter = self.json_request("GET", f"/api/reader/text/{item['id']}/chapter/0")
+        html = chapter["html"]
+        self.assertIn("<table", html)
+        self.assertIn("<ruby", html)
+        self.assertIn("<rt", html)
+        self.assertIn("colspan=\"2\"", html)
+
+        readers_js = (Path(__file__).resolve().parent / "static" / "readers.js").read_text(encoding="utf-8")
+        for tag in ("'table'", "'tr'", "'td'", "'th'", "'ruby'", "'rt'", "'rp'"):
+            self.assertIn(tag, readers_js)
+
+    def test_comic_handle_pool_folder_rar4_cb7_and_zoom_controls(self):
+        # 1. ZIP comic handle reuse + invalidation on delete
+        cbz_path = self.root / "Manga.cbz"
+        write_zip(cbz_path, {"01.jpg": JPEG, "02.jpg": JPEG})
+        # 2. Image directory comic
+        folder_dir = self.root / "FolderManga"
+        folder_dir.mkdir(parents=True)
+        (folder_dir / ".myreader_comic").write_text("", encoding="utf-8")
+        (folder_dir / "page2.jpg").write_bytes(JPEG)
+        (folder_dir / "page10.jpg").write_bytes(JPEG)
+        # 3. Stored RAR4 comic (.cbr)
+        cbr_path = self.root / "RarComic.cbr"
+        cbr_path.write_bytes(_make_stored_rar4("01.jpg", JPEG))
+
+        items = {it["title"]: it for it in self.index.rescan()}
+        self.assertEqual("COMIC", items["Manga"]["mediaType"])
+        self.assertEqual("COMIC", items["FolderManga"]["mediaType"])
+        self.assertEqual("COMIC", items["RarComic"]["mediaType"])
+
+        self.assertEqual(2, self.json_request("GET", f"/api/reader/comic/{items['Manga']['id']}")["pageCount"])
+        code, _, data = self.request("GET", f"/api/reader/comic/{items['Manga']['id']}/page/1")
+        self.assertEqual((200, JPEG), (code, data))
+
+        folder_meta = self.json_request("GET", f"/api/reader/comic/{items['FolderManga']['id']}")
+        self.assertEqual(["page2.jpg", "page10.jpg"], [p["name"] for p in folder_meta["pages"]])
+        self.assertEqual((200, JPEG), self.request("GET", f"/api/reader/comic/{items['FolderManga']['id']}/page/0")[0::2])
+
+        cbr_meta = self.json_request("GET", f"/api/reader/comic/{items['RarComic']['id']}")
+        self.assertEqual(["01.jpg"], [p["name"] for p in cbr_meta["pages"]])
+        self.assertEqual((200, JPEG), self.request("GET", f"/api/reader/comic/{items['RarComic']['id']}/page/0")[0::2])
+
+        # 4. .cb7 via mocked CLI extractor
+        cb7_path = self.root / "SevenZ.cb7"
+        cb7_path.write_bytes(b"7z\xbc\xaf\x27\x1c" + b"\x00" * 26)
+        fake_list = unittest.mock.MagicMock(returncode=0, stdout=b"Path = 001.jpg\nSize = " + str(len(JPEG)).encode() + b"\n\n")
+
+        def fake_7z_run(cmd, **_kwargs):
+            if "l" in cmd:
+                return fake_list
+            for arg in cmd:
+                if str(arg).startswith("-o"):
+                    out_dir = Path(str(arg)[2:])
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / "001.jpg").write_bytes(JPEG)
+                    return unittest.mock.MagicMock(returncode=0, stdout=b"")
+            return unittest.mock.MagicMock(returncode=1, stdout=b"")
+
+        with (patch.object(ComicArchiveParser, "_cli_extractor", return_value=("7z", "7z.exe")),
+              patch("pc_engines.subprocess.run", side_effect=fake_7z_run)):
+            self.assertEqual([{"index": 0, "name": "001.jpg"}], ComicArchiveParser.list_pages(cb7_path)["pages"])
+            self.assertEqual(JPEG, ComicArchiveParser.read_page(cb7_path, 0)[0])
+
+        readers_js = (Path(__file__).resolve().parent / "static" / "readers.js").read_text(encoding="utf-8")
+        for marker in ("cm-zoom-in", "cm-zoom-out", "cm-zoom-reset", "cm-webtoon", "cm-cover-alone"):
+            self.assertIn(marker, readers_js)
+
+    def test_pptx_positioned_elements_and_frontend_layout(self):
+        pres = (
+            '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<p:sldSz cx="9144000" cy="5143500"/>'
+            '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>'
+        )
+        pres_rels = (
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>'
+            '</Relationships>'
+        )
+        slide1 = (
+            '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="F4F6FA"/></a:solidFill></p:bgPr></p:bg>'
+            '<p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>'
+            '<p:spPr><a:xfrm><a:off x="914400" y="514350"/><a:ext cx="4572000" cy="1028700"/></a:xfrm></p:spPr>'
+            '<p:txBody><a:bodyPr/><a:p><a:pPr algn="ctr"/><a:r><a:rPr b="1" sz="2800"/><a:t>精排标题</a:t></a:r></a:p></p:txBody></p:sp>'
+            '<p:pic><p:nvPicPr><p:cNvPr id="3" name="Img"/><p:nvPr/></p:nvPicPr>'
+            '<p:blipFill><a:blip r:embed="rId2"/></p:blipFill>'
+            '<p:spPr><a:xfrm><a:off x="5000000" y="1500000"/><a:ext cx="2000000" cy="2000000"/></a:xfrm></p:spPr></p:pic>'
+            '</p:spTree></p:cSld></p:sld>'
+        )
+        slide_rels = (
+            '<Relationships xmlns="http://www.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/s1.jpg"/>'
+            '</Relationships>'
+        )
+        write_zip(
+            self.root / "Deck.pptx",
+            {
+                "ppt/presentation.xml": pres,
+                "ppt/_rels/presentation.xml.rels": pres_rels,
+                "ppt/slides/slide1.xml": slide1,
+                "ppt/slides/_rels/slide1.xml.rels": slide_rels,
+                "ppt/media/s1.jpg": JPEG,
+            },
+        )
+        item, = self.index.rescan()
+        parsed = self.json_request("GET", f"/api/reader/pptx/{item['id']}")
+        self.assertAlmostEqual(16 / 9, parsed["aspectRatio"], places=2)
+        sl = parsed["slides"][0]
+        self.assertEqual("#F4F6FA", sl["backgroundColor"])
+        self.assertEqual(2, len(sl["elements"]))
+        self.assertIsNotNone(sl["elements"][0]["rect"])
+        self.assertTrue(sl["elements"][0]["styledParagraphs"][0]["bold"])
+
+        readers_js = (Path(__file__).resolve().parent / "static" / "readers.js").read_text(encoding="utf-8")
+        for token in ("pptx-canvas-mode", "backgroundColor", "aspectRatio", "el.rect"):
+            self.assertIn(token, readers_js)
+
+    def test_docx_images_media_endpoint_and_incremental_save(self):
+        doc_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            '<w:body>'
+            '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>第一章 保留样式</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>原始正文</w:t></w:r></w:p>'
+            '<w:p><w:r><w:drawing><a:blip r:embed="rIdImg1"/></w:drawing></w:r></w:p>'
+            '<w:sectPr><w:headerReference w:type="default" r:id="rIdHdr1"/></w:sectPr>'
+            '</w:body></w:document>'
+        )
+        rels_xml = (
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.jpg"/>'
+            '<Relationship Id="rIdHdr1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>'
+            '</Relationships>'
+        )
+        hdr_xml = '<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>页眉保留</w:t></w:r></w:p></w:hdr>'
+        docx_path = self.root / "RichDoc.docx"
+        write_zip(
+            docx_path,
+            {
+                "word/document.xml": doc_xml,
+                "word/_rels/document.xml.rels": rels_xml,
+                "word/header1.xml": hdr_xml,
+                "word/media/pic.jpg": JPEG,
+            },
+        )
+        item, = self.index.rescan()
+        parsed = self.json_request("GET", f"/api/reader/docx/{item['id']}")
+        self.assertEqual(["pic.jpg"], parsed["images"])
+        self.assertTrue(any(b["type"] == "image" and b["mediaName"] == "pic.jpg" for b in parsed["blocks"]))
+        code, headers, body = self.request("GET", f"/api/reader/docx/{item['id']}/media/pic.jpg")
+        self.assertEqual((200, JPEG), (code, body))
+        self.assertIn("image/jpeg", headers["Content-Type"])
+
+        self.post_json(f"/api/reader/docx/{item['id']}", {"paragraphs": ["第一章 保留样式", "修订正文", ""]})
+        with ZipFile(docx_path) as zf:
+            saved_doc = zf.read("word/document.xml").decode("utf-8")
+            self.assertIn("<w:sectPr", saved_doc)
+            self.assertIn("<w:b", saved_doc)
+            self.assertIn("修订正文", saved_doc)
+            self.assertIn("word/header1.xml", zf.namelist())
+            self.assertEqual(JPEG, zf.read("word/media/pic.jpg"))
+
+        readers_js = (Path(__file__).resolve().parent / "static" / "readers.js").read_text(encoding="utf-8")
+        self.assertIn("saveDocxProgress", readers_js)
+        self.assertIn("onDocKey", readers_js)
+
+    def test_video_transcoder_probe_ass_and_url_revoke(self):
+        self.assertEqual("direct", pc_engines.PcVideoTranscoder.decide_strategy("a.mp4", "h264", "aac"))
+        self.assertEqual("remux", pc_engines.PcVideoTranscoder.decide_strategy("a.mkv", "h264", "aac"))
+        self.assertEqual("transcode_audio", pc_engines.PcVideoTranscoder.decide_strategy("a.mkv", "h264", "ac3"))
+        self.assertEqual("transcode_video", pc_engines.PcVideoTranscoder.decide_strategy("a.mkv", "hevc", "aac"))
+
+        ass_sample = (
+            "[Script Info]\nTitle: Test\n\n[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:01.20,0:00:03.50,Default,,0,0,0,,{\\pos(10,20)}你好\\N世界\n"
+        )
+        vtt = pc_engines.PcVideoTranscoder.ass_to_vtt(ass_sample)
+        self.assertTrue(vtt.startswith("WEBVTT"))
+        self.assertIn("00:00:01.200 --> 00:00:03.500", vtt)
+        self.assertIn("你好\n世界", vtt)
+        self.assertNotIn("{\\pos", vtt)
+
+        mkv = self.root / "Movie.mkv"
+        mkv.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 64)
+        item, = self.index.rescan()
+        probe_payload = json.dumps({
+            "format": {"duration": "120.5"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "codec_name": "h264"},
+                {"index": 1, "codec_type": "audio", "codec_name": "ac3"},
+                {"index": 2, "codec_type": "subtitle", "codec_name": "ass", "tags": {"language": "chi", "title": "简体"}},
+            ],
+        }).encode("utf-8")
+        with (patch.object(pc_engines.PcVideoTranscoder, "find_ffmpeg", return_value="ffmpeg"),
+              patch.object(pc_engines.PcVideoTranscoder, "find_ffprobe", return_value="ffprobe"),
+              patch("pc_engines.subprocess.run", return_value=unittest.mock.MagicMock(returncode=0, stdout=probe_payload))):
+            probed = self.json_request("GET", f"/api/reader/video/{item['id']}/probe")
+        self.assertEqual("transcode_audio", probed["strategy"])
+        self.assertTrue(probed["needsTranscode"])
+        self.assertTrue(probed["ffmpegAvailable"])
+        self.assertEqual(1, len(probed["subtitleTracks"]))
+
+        readers_js = (Path(__file__).resolve().parent / "static" / "readers.js").read_text(encoding="utf-8")
+        self.assertIn("URL.revokeObjectURL", readers_js)
+        self.assertIn("assToVtt", readers_js)
+
+    def test_remote_pdf_bookmark_proxy_and_annotation_enable(self):
+        remote_dir = self.base / "remote_lib"
+        remote_extra = self.base / "remote_extra"
+        remote = PcLibraryIndex(remote_dir, [remote_extra], "Remote PC", config_file=self.base / "rcfg.json")
+        self.addCleanup(remote.close)
+        (remote_dir / "RemoteDoc.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+        remote_item, = remote.rescan()
+        remote_port = self.start_server(make_handler(remote, 0))
+        peer = {"host": "127.0.0.1", "port": remote_port}
+        with allow_loopback_lan():
+            self.post_json("/api/lan/peers/add", peer | {"pairingCode": remote.lan.pairing_code})
+            res = self.post_json("/api/lan/proxy/bookmarks", {
+                **peer,
+                "itemId": remote_item["id"],
+                "title": remote_item["title"],
+                "mediaType": "PDF",
+                "lastPosition": 4,
+                "totalUnits": 10,
+                "progress": 0.5,
+                "label": "第 5 页",
+                "position": 4,
+                "excerpt": "RemoteDoc",
+            })
+        self.assertTrue(res["ok"])
+        self.assertEqual("第 5 页", remote.get_bookmarks(remote_item["id"])[0]["label"])
+
+        readers_js = (Path(__file__).resolve().parent / "static" / "readers.js").read_text(encoding="utf-8")
+        self.assertIn("pdfjs.AnnotationMode.ENABLE", readers_js)
+        self.assertIn("/api/lan/proxy/bookmarks", readers_js)
+
+    def test_audio_item_catalog_and_open_player(self):
+        audio_path = self.root / "Chapter01.mp3"
+        audio_path.write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"\xff\xfb\x90\x00" * 16)
+        item, = self.index.rescan()
+        self.assertEqual("AUDIO", item["mediaType"])
+        code, headers, body = self.request("GET", f"/api/file/{item['id']}", headers={"Range": "bytes=0-9"})
+        self.assertEqual((206, b"ID3\x03\x00\x00\x00\x00\x00\x00"), (code, body))
+        self.assertIn("bytes 0-9/", headers["Content-Range"])
+
+        readers_js = (Path(__file__).resolve().parent / "static" / "readers.js").read_text(encoding="utf-8")
+        app_js = (Path(__file__).resolve().parent / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("openAudioPlayer", readers_js)
+        self.assertIn("openAudioPlayer", app_js)
 
 
 if __name__ == "__main__":

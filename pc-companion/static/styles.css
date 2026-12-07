@@ -573,6 +573,7 @@ button:disabled { opacity: .57; cursor: default; }
 
 /* Editorial covers shared by the shelf, resume strip and vault */
 .book-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(172px, 1fr)); gap: 23px 17px; }
+.shelf-window .book-grid .book-title { min-block-size: 2.7em; }
 .gallery-card { min-width: 0; }
 .poster {
   position: relative;
@@ -708,6 +709,7 @@ button:disabled { opacity: .57; cursor: default; }
 }
 .shelf-row:last-child { border-bottom: 0; }
 .shelf-row[data-index] { content-visibility: auto; contain-intrinsic-size: auto 63px; }
+.shelf-window .shelf-row { block-size: 63px; }
 .shelf-row:hover { background: var(--accent-soft); }
 .list-heading { min-height: 33px; background: var(--surface-2); border-radius: 11px 11px 0 0; font-size: .79em; font-weight: 670; color: var(--muted); }
 .list-heading:hover { background: var(--surface-2); }
@@ -730,7 +732,9 @@ button:disabled { opacity: .57; cursor: default; }
 .shelf-check { display: grid; place-items: center; flex: none; width: 20px; height: 20px; border: 1px solid var(--accent-outline);
   border-radius: 5px; color: var(--accent); background: var(--bg-elev); }
 .poster .shelf-check { position: absolute; z-index: 1; top: 8px; right: 8px; }
+.shelf-check > .icon { visibility: hidden; }
 [data-selected="true"] .shelf-check { border-color: var(--accent); color: var(--accent-contrast); background: var(--accent); }
+[data-selected="true"] .shelf-check > .icon { visibility: visible; }
 
 /* Empty states and discovery */
 .shelf-empty {
@@ -1139,6 +1143,31 @@ button:disabled { opacity: .57; cursor: default; }
   pointer-events: none;
 }
 
+.comic-spread-row {
+  transform-origin: center center;
+  transition: transform 60ms linear;
+}
+
+.comic-stage-webtoon {
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 12px 10px 48px;
+  transform-origin: top center;
+}
+
+.comic-stage-webtoon img {
+  width: min(860px, 96%);
+  height: auto;
+  display: block;
+  border-radius: 2px;
+  pointer-events: none;
+}
+
 .comic-spread-row.single img {
   max-width: 95%;
 }
@@ -1292,6 +1321,26 @@ button:disabled { opacity: .57; cursor: default; }
   opacity: .25;
 }
 
+.epub-content table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: .9em 0;
+  font-size: .92em;
+}
+.epub-content th, .epub-content td {
+  border: 1px solid rgba(128, 128, 128, 0.28);
+  padding: 6px 8px;
+  text-align: left;
+  vertical-align: top;
+}
+.epub-content th {
+  font-weight: 700;
+  background: rgba(128, 128, 128, 0.08);
+}
+.epub-content ruby { ruby-align: center; }
+.epub-content rt { font-size: .58em; opacity: .82; }
+.epub-content rp { display: none; }
+
 .epub-content figure { margin: .8em 0; }
 .epub-content :is(figure, pre, img) { break-inside: avoid; }
 .epub-content pre { white-space: pre-wrap; }
@@ -1355,6 +1404,24 @@ button:disabled { opacity: .57; cursor: default; }
   flex-direction: column;
   gap: 14px;
 }
+
+.pptx-slide-card.pptx-canvas-mode {
+  position: relative;
+  display: block;
+  padding: 0;
+  overflow: hidden;
+}
+
+.pptx-el {
+  position: absolute;
+  overflow: auto;
+  padding: 4px 6px;
+  box-sizing: border-box;
+  line-height: 1.35;
+}
+.pptx-el-title { font-weight: 700; color: #1d3557; }
+.pptx-el-img img { width: 100%; height: 100%; object-fit: contain; display: block; border-radius: 4px; }
+.pptx-el-table table { width: 100%; height: 100%; border-collapse: collapse; font-size: 12px; }
 
 .pptx-slide-card h2 { margin: 0; font-size: 24px; color: #1d3557; }
 .pptx-slide-card table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -1490,6 +1557,39 @@ button:disabled { opacity: .57; cursor: default; }
 .docx-para-input.heading {
   font-size: 18px;
   font-weight: 700;
+}
+
+.docx-inline-img {
+  max-width: 100%;
+  max-height: 460px;
+  object-fit: contain;
+  border-radius: 8px;
+}
+
+.audio-player-shell {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.audio-player-card {
+  width: min(460px, 94%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 28px 24px;
+}
+
+.audio-cover-badge {
+  width: 72px;
+  height: 72px;
+  border-radius: 20px;
+  display: grid;
+  place-items: center;
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 

@@ -96,6 +96,7 @@ import com.myreader.core.effects.SkinBackgroundScaffold
 import com.myreader.core.skin.LocalSkinConfig
 import com.myreader.core.skin.argb
 import com.myreader.core.storage.LibraryItemEntity
+import com.myreader.core.storage.ReaderDocument
 import com.myreader.core.storage.MyReaderDatabase
 import java.io.File
 import kotlin.math.roundToInt
@@ -108,13 +109,15 @@ fun PptxViewerScreen(
     isExpandedScreen: Boolean = false,
     database: MyReaderDatabase,
     onRemoteProgressUpdate: ((position: Long, total: Long, progress: Float) -> Unit)? = null,
+    document: ReaderDocument? = null,
+    persistLocalProgress: Boolean = true,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
     val skin = LocalSkinConfig.current
 
-    val engine = remember(resolvedFile.absolutePath) { PptxEngine(resolvedFile) }
+    val engine = remember(item.id, resolvedFile.absolutePath) { PptxEngine(resolvedFile, document) }
     var presentation by remember { mutableStateOf<PptxPresentation?>(null) }
     var loading by remember { mutableStateOf(true) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
@@ -163,7 +166,7 @@ fun PptxViewerScreen(
         panOffset = Offset.Zero
         if (slides.isNotEmpty()) {
             val progress = ((currentSlideIndex + 1).toFloat() / slides.size.toFloat()).coerceIn(0f, 1f)
-            database.libraryDao().updateProgress(
+            if (persistLocalProgress) database.libraryDao().updateProgress(
                 id = item.id,
                 position = currentSlideIndex.toLong(),
                 total = slides.size.toLong(),

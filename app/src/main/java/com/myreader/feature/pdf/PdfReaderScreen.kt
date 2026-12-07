@@ -3,6 +3,10 @@ package com.myreader.feature.pdf
 import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -12,12 +16,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.detectTapGestures
-import com.myreader.core.ui.zoomPanAndHorizontalSwipe
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,27 +35,44 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.automirrored.rounded.ViewSidebar
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Filter1
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material.icons.rounded.ViewCarousel
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -85,17 +101,26 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.myreader.core.ui.zoomPanAndHorizontalSwipe
+import kotlinx.coroutines.delay
 import com.myreader.core.effects.SkinBackgroundScaffold
 import com.myreader.core.skin.LocalSkinConfig
 import com.myreader.core.storage.BookmarkEntity
 import com.myreader.core.storage.LibraryItemEntity
+import com.myreader.core.storage.ReaderDocument
 import com.myreader.core.storage.MyReaderDatabase
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 enum class PdfViewMode(val label: String) {
@@ -115,6 +140,7 @@ private val InvertColorFilter = ColorFilter.colorMatrix(
     )
 )
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PdfReaderScreen(
     item: LibraryItemEntity,
@@ -122,6 +148,8 @@ fun PdfReaderScreen(
     isExpandedScreen: Boolean,
     database: MyReaderDatabase,
     onRemoteProgressUpdate: ((position: Long, total: Long, progress: Float) -> Unit)? = null,
+    document: ReaderDocument? = null,
+    persistLocalProgress: Boolean = true,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -132,27 +160,108 @@ fun PdfReaderScreen(
 
     val screenWidthPx = with(density) { config.screenWidthDp.dp.toPx().toInt() }.coerceAtLeast(720)
 
-    val engine = remember(resolvedFile.absolutePath) {
-        runCatching { PdfRenderEngine(resolvedFile) }.getOrNull()
+    var engine by remember(item.id, resolvedFile.absolutePath) { mutableStateOf<PdfRenderEngine?>(null) }
+    var isEngineLoading by remember(item.id, resolvedFile.absolutePath) { mutableStateOf(true) }
+    var needsPassword by remember(item.id, resolvedFile.absolutePath) { mutableStateOf(false) }
+    var passwordError by remember(item.id, resolvedFile.absolutePath) { mutableStateOf<String?>(null) }
+    var submittedPassword by remember(item.id, resolvedFile.absolutePath) { mutableStateOf<String?>(null) }
+    var passwordInput by remember { mutableStateOf("") }
+
+    var outlines by remember(item.id, resolvedFile.absolutePath) { mutableStateOf<List<PdfOutlineNode>>(emptyList()) }
+    var pageTexts by remember(item.id, resolvedFile.absolutePath) { mutableStateOf<List<String>>(emptyList()) }
+
+    LaunchedEffect(item.id, resolvedFile.absolutePath, submittedPassword) {
+        isEngineLoading = true
+        val prev = engine
+        engine = null
+        prev?.close()
+        val result = withContext(Dispatchers.IO) {
+            val rawBytes = runCatching {
+                when {
+                    document != null -> document.openStream().use { it.readBytes() }
+                    resolvedFile.isFile -> resolvedFile.readBytes()
+                    else -> null
+                }
+            }.getOrNull()
+
+            var opened: PdfRenderEngine? = null
+            var encrypted = rawBytes?.let { PdfStructureEngine.isEncryptedPdf(it) } == true
+            var pwdWrong = false
+
+            if (submittedPassword == null) {
+                opened = runCatching {
+                    if (document == null) PdfRenderEngine(resolvedFile) else PdfRenderEngine(document.openDescriptor())
+                }.getOrNull()
+                if (opened == null && !encrypted && rawBytes != null) {
+                    encrypted = PdfStructureEngine.isEncryptedPdf(rawBytes)
+                }
+            } else {
+                val pwd = submittedPassword.orEmpty()
+                if (rawBytes != null) {
+                    val tempDec = File.createTempFile("pdf_dec_", ".pdf", context.cacheDir)
+                    val decryptedOk = PdfStructureEngine.decryptStandardPdf(rawBytes, pwd, tempDec)
+                    if (decryptedOk) {
+                        opened = runCatching { PdfRenderEngine(tempDec, tempFileToDelete = tempDec) }.getOrNull()
+                        if (opened != null) {
+                            val decBytes = runCatching { tempDec.readBytes() }.getOrNull()
+                            if (decBytes != null) {
+                                outlines = PdfStructureEngine.extractOutlines(decBytes)
+                                pageTexts = PdfStructureEngine.extractPageTexts(decBytes)
+                            }
+                        } else {
+                            tempDec.delete()
+                            pwdWrong = true
+                        }
+                    } else {
+                        tempDec.delete()
+                        pwdWrong = true
+                    }
+                } else {
+                    pwdWrong = true
+                }
+            }
+
+            if (opened != null && rawBytes != null && !encrypted) {
+                outlines = PdfStructureEngine.extractOutlines(rawBytes)
+                pageTexts = PdfStructureEngine.extractPageTexts(rawBytes)
+            }
+            Triple(opened, encrypted && opened == null, pwdWrong)
+        }
+        engine = result.first
+        needsPassword = result.second
+        passwordError = if (result.third) "密码错误或暂不支持该 PDF 加密算法" else null
+        isEngineLoading = false
     }
 
     DisposableEffect(engine) {
-        onDispose { engine?.close() }
+        val currentEngine = engine
+        onDispose { currentEngine?.close() }
     }
 
     val totalPages = engine?.pageCount ?: 0
     var currentPage by remember(item.id) {
-        mutableIntStateOf(item.lastPosition.toInt().coerceIn(0, (totalPages - 1).coerceAtLeast(0)))
+        mutableIntStateOf(item.lastPosition.toInt().coerceAtLeast(0))
+    }
+    LaunchedEffect(totalPages, item.id) {
+        if (totalPages > 0) {
+            currentPage = currentPage.coerceIn(0, totalPages - 1)
+        }
     }
     var viewMode by remember(isExpandedScreen) {
         mutableStateOf(if (isExpandedScreen) PdfViewMode.DUAL_SPREAD else PdfViewMode.SINGLE_PAGE)
     }
     var rtlMangaMode by remember { mutableStateOf(false) }
+    var coverAlone by remember { mutableStateOf(true) }
     var autoCropMargins by remember { mutableStateOf(false) }
     var nightInvert by remember { mutableStateOf(skin.isDark) }
     var lockZoomAcrossPages by remember { mutableStateOf(false) }
     var showHud by remember { mutableStateOf(true) }
     var showTabletSidebar by remember(isExpandedScreen) { mutableStateOf(false) }
+    var showToolsSheet by remember { mutableStateOf(false) }
+    var sidebarTab by remember { mutableIntStateOf(0) } // 0: 目录, 1: 书签, 2: 搜索
+    var searchQuery by remember { mutableStateOf("") }
+    var showTextCopySheet by remember { mutableStateOf(false) }
+    val verticalListState = rememberLazyListState(initialFirstVisibleItemIndex = currentPage.coerceAtLeast(0))
     val bookmarks by database.bookmarkDao().observeForItem(item.id).collectAsState(initial = emptyList())
     val focusRequester = remember { FocusRequester() }
 
@@ -163,22 +272,38 @@ fun PdfReaderScreen(
     var scale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
 
-    // Persist reading progress automatically
-    LaunchedEffect(currentPage, totalPages) {
-        if (totalPages > 0) {
-            val progress = ((currentPage + 1).toFloat() / totalPages.toFloat()).coerceIn(0f, 1f)
-            database.libraryDao().updateProgress(
+    // Persist reading progress automatically only after the engine is ready
+    LaunchedEffect(engine, currentPage, totalPages) {
+        if (engine != null && totalPages > 0) {
+            val safePage = currentPage.coerceIn(0, totalPages - 1)
+            val progress = ((safePage + 1).toFloat() / totalPages.toFloat()).coerceIn(0f, 1f)
+            if (persistLocalProgress) database.libraryDao().updateProgress(
                 id = item.id,
-                position = currentPage.toLong(),
+                position = safePage.toLong(),
                 total = totalPages.toLong(),
                 progress = progress
             )
-            onRemoteProgressUpdate?.invoke(currentPage.toLong(), totalPages.toLong(), progress)
+            onRemoteProgressUpdate?.invoke(safePage.toLong(), totalPages.toLong(), progress)
+        }
+    }
+
+    fun jumpToPage(pageIdx: Int) {
+        if (totalPages <= 0) return
+        val safe = pageIdx.coerceIn(0, totalPages - 1)
+        currentPage = safe
+        if (!lockZoomAcrossPages) {
+            scale = 1f
+            panOffset = Offset.Zero
+        }
+        if (viewMode == PdfViewMode.VERTICAL_SCROLL) {
+            scope.launch { verticalListState.scrollToItem(safe) }
         }
     }
 
     fun goNext() {
-        val step = if (viewMode == PdfViewMode.DUAL_SPREAD) 2 else 1
+        val step = if (viewMode == PdfViewMode.DUAL_SPREAD) {
+            PdfSpreadLogic.stepForNext(currentPage, totalPages, coverAlone)
+        } else 1
         if (currentPage + step < totalPages) {
             currentPage += step
             if (!lockZoomAcrossPages) {
@@ -191,22 +316,63 @@ fun PdfReaderScreen(
     }
 
     fun goPrev() {
-        val step = if (viewMode == PdfViewMode.DUAL_SPREAD) 2 else 1
-        if (currentPage - step >= 0) {
-            currentPage -= step
-            if (!lockZoomAcrossPages) {
-                scale = 1f
-                panOffset = Offset.Zero
-            }
-        } else if (currentPage > 0) {
-            currentPage = 0
-        } else {
+        if (currentPage <= 0) {
             Toast.makeText(context, "已是第一页", Toast.LENGTH_SHORT).show()
+            return
+        }
+        currentPage = if (viewMode == PdfViewMode.DUAL_SPREAD) {
+            PdfSpreadLogic.prevPage(currentPage, coverAlone)
+        } else {
+            (currentPage - 1).coerceAtLeast(0)
+        }
+        if (!lockZoomAcrossPages) {
+            scale = 1f
+            panOffset = Offset.Zero
         }
     }
 
+    if (needsPassword) {
+        AlertDialog(
+            onDismissRequest = onBack,
+            title = { Text("输入 PDF 访问密码") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("该 PDF 已加密，请输入打开密码以解密阅读。")
+                    OutlinedTextField(
+                        value = passwordInput,
+                        onValueChange = { passwordInput = it },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        label = { Text("PDF 密码") }
+                    )
+                    if (!passwordError.isNullOrBlank()) {
+                        Text(passwordError.orEmpty(), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { submittedPassword = passwordInput }) { Text("解锁") }
+            },
+            dismissButton = {
+                TextButton(onClick = onBack) { Text("取消") }
+            }
+        )
+    }
+
     SkinBackgroundScaffold(skin = skin, isReadingSurface = true) {
-        if (engine == null || totalPages == 0) {
+        if (isEngineLoading) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator()
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text("正在异步加载 PDF 文档…", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+            return@SkinBackgroundScaffold
+        }
+
+        val activeEngine = engine
+        if (activeEngine == null || totalPages == 0) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("无法打开该 PDF 文档（可能已损坏或受密码保护）", style = MaterialTheme.typography.titleMedium)
@@ -244,51 +410,23 @@ fun PdfReaderScreen(
                     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
                     border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outline),
                     modifier = Modifier
-                        .width(220.dp)
+                        .width(268.dp)
                         .fillMaxHeight()
                 ) {
-                    LazyColumn(
-                        contentPadding = PaddingValues(top = 78.dp, bottom = 24.dp, start = 12.dp, end = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        if (bookmarks.isNotEmpty()) {
-                            item {
-                                Text("书签", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                            }
-                            items(bookmarks, key = { it.id }) { bm ->
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.1f),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { currentPage = bm.position.toInt().coerceIn(0, totalPages - 1) }
-                                ) {
-                                    Text(bm.label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(10.dp))
-                                }
-                            }
-                            item { Spacer(Modifier.height(8.dp)) }
-                        }
-                        item {
-                            Text("页面快跳 ($totalPages 页)", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        items(totalPages) { pageIdx ->
-                            val active = pageIdx == currentPage
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f) else Color.Transparent,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { currentPage = pageIdx }
-                            ) {
-                                Text(
-                                    text = "第 ${pageIdx + 1} 页",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
-                                )
-                            }
-                        }
-                    }
+                    PdfStructurePanel(
+                        outlines = outlines,
+                        bookmarks = bookmarks,
+                        pageTexts = pageTexts,
+                        totalPages = totalPages,
+                        currentPage = currentPage,
+                        selectedTab = sidebarTab,
+                        onSelectTab = { sidebarTab = it },
+                        searchQuery = searchQuery,
+                        onSearchQueryChange = { searchQuery = it },
+                        onJumpPage = ::jumpToPage,
+                        onDeleteBookmark = { bm -> scope.launch { database.bookmarkDao().delete(bm) } },
+                        modifier = Modifier.padding(top = 74.dp)
+                    )
                 }
             }
 
@@ -299,21 +437,39 @@ fun PdfReaderScreen(
                     val renderW = if (isDual) (screenWidthPx / 2).coerceAtLeast(600) else (screenWidthPx * 1.15f).toInt()
                     var primaryBitmap by remember { mutableStateOf<Bitmap?>(null) }
                     var secondaryBitmap by remember { mutableStateOf<Bitmap?>(null) }
+                    var tileBitmap by remember { mutableStateOf<Bitmap?>(null) }
+                    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
 
                     val swipeAnimX = remember { Animatable(0f) }
 
-                    LaunchedEffect(currentPage, isDual, autoCropMargins, renderW) {
-                        primaryBitmap = engine.renderPage(currentPage, renderW, autoCropMargins)
-                        secondaryBitmap = if (isDual && currentPage + 1 < totalPages) {
-                            engine.renderPage(currentPage + 1, renderW, autoCropMargins)
+                    LaunchedEffect(activeEngine, currentPage, isDual, coverAlone, autoCropMargins, renderW) {
+                        primaryBitmap = activeEngine.renderPage(currentPage, renderW, autoCropMargins)
+                        secondaryBitmap = if (isDual && PdfSpreadLogic.hasSecondPage(currentPage, totalPages, coverAlone)) {
+                            activeEngine.renderPage(currentPage + 1, renderW, autoCropMargins)
                         } else null
-                        engine.prefetchAround(currentPage, renderW, autoCropMargins)
+                        activeEngine.prefetchAround(currentPage, renderW, autoCropMargins)
+                    }
+
+                    LaunchedEffect(activeEngine, currentPage, isDual, scale, panOffset, viewportSize) {
+                        tileBitmap = null
+                        if (!isDual && scale > 1.35f && viewportSize.width > 0 && viewportSize.height > 0) {
+                            delay(80)
+                            tileBitmap = activeEngine.renderViewportTile(
+                                pageIndex = currentPage,
+                                zoom = scale,
+                                panX = panOffset.x,
+                                panY = panOffset.y,
+                                viewportWidthPx = viewportSize.width,
+                                viewportHeightPx = viewportSize.height
+                            )
+                        }
                     }
 
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .pointerInput(rtlMangaMode, viewMode, currentPage, totalPages) {
+                            .onSizeChanged { viewportSize = it }
+                            .pointerInput(rtlMangaMode, viewMode, coverAlone, currentPage, totalPages) {
                                 detectTapGestures(
                                     onDoubleTap = {
                                         if (scale > 1.1f) {
@@ -356,7 +512,7 @@ fun PdfReaderScreen(
                                     }
                                 },
                                 onSwipeAction = { direction ->
-                                    val step = if (isDual) 2 else 1
+                                    val step = if (isDual) PdfSpreadLogic.stepForNext(currentPage, totalPages, coverAlone) else 1
                                     val canMove = if (direction > 0) currentPage + step < totalPages else currentPage > 0
                                     if (canMove) {
                                         val visualSign = if (rtlMangaMode) direction else -direction
@@ -378,6 +534,14 @@ fun PdfReaderScreen(
                     ) {
                         if (primaryBitmap == null) {
                             CircularProgressIndicator()
+                        } else if (!isDual && scale > 1.35f && tileBitmap != null) {
+                            Image(
+                                bitmap = tileBitmap!!.asImageBitmap(),
+                                contentDescription = "PDF 第 ${currentPage + 1} 页高清局部",
+                                contentScale = ContentScale.FillBounds,
+                                colorFilter = if (nightInvert) InvertColorFilter else null,
+                                modifier = Modifier.fillMaxSize()
+                            )
                         } else {
                             Row(
                                 modifier = Modifier
@@ -441,13 +605,14 @@ fun PdfReaderScreen(
                 }
 
                 PdfViewMode.VERTICAL_SCROLL -> {
-                    val listState = rememberLazyListState(initialFirstVisibleItemIndex = currentPage)
-                    LaunchedEffect(listState.firstVisibleItemIndex) {
-                        currentPage = listState.firstVisibleItemIndex
+                    LaunchedEffect(verticalListState.firstVisibleItemIndex, verticalListState.isScrollInProgress) {
+                        if (verticalListState.isScrollInProgress) {
+                            currentPage = verticalListState.firstVisibleItemIndex
+                        }
                     }
 
                     LazyColumn(
-                        state = listState,
+                        state = verticalListState,
                         contentPadding = PaddingValues(vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier
@@ -458,8 +623,8 @@ fun PdfReaderScreen(
                     ) {
                         items(totalPages) { pageIdx ->
                             var pageBmp by remember(pageIdx, autoCropMargins) { mutableStateOf<Bitmap?>(null) }
-                            LaunchedEffect(pageIdx, autoCropMargins) {
-                                pageBmp = engine.renderPage(pageIdx, screenWidthPx, autoCropMargins)
+                            LaunchedEffect(activeEngine, pageIdx, autoCropMargins) {
+                                pageBmp = activeEngine.renderPage(pageIdx, screenWidthPx, autoCropMargins)
                             }
                             Box(
                                 modifier = Modifier
@@ -528,22 +693,37 @@ fun PdfReaderScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        if (isExpandedScreen) {
-                            IconButton(onClick = { showTabletSidebar = !showTabletSidebar }) {
-                                Icon(
-                                    Icons.AutoMirrored.Rounded.ViewSidebar,
-                                    contentDescription = "平板页码侧栏",
-                                    tint = if (showTabletSidebar) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                                )
+                        if (pageTexts.getOrNull(currentPage)?.isNotBlank() == true) {
+                            IconButton(onClick = { showTextCopySheet = true }) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = "复制当前页文本")
                             }
                         }
                         IconButton(onClick = {
+                            if (isExpandedScreen) showTabletSidebar = !showTabletSidebar
+                            else showToolsSheet = true
+                        }) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.ViewSidebar,
+                                contentDescription = "目录、书签与搜索",
+                                tint = if (showTabletSidebar || showToolsSheet) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        IconButton(onClick = {
+                            sidebarTab = 2
+                            if (isExpandedScreen) showTabletSidebar = true
+                            else showToolsSheet = true
+                        }) {
+                            Icon(Icons.Rounded.Search, contentDescription = "全文搜索")
+                        }
+                        IconButton(onClick = {
                             scope.launch {
+                                val snippet = pageTexts.getOrNull(currentPage)?.take(80).orEmpty()
                                 database.bookmarkDao().insert(
                                     BookmarkEntity(
                                         itemId = item.id,
                                         label = "第 ${currentPage + 1} 页",
-                                        position = currentPage.toLong()
+                                        position = currentPage.toLong(),
+                                        excerpt = snippet
                                     )
                                 )
                                 Toast.makeText(context, "已添加第 ${currentPage + 1} 页书签", Toast.LENGTH_SHORT).show()
@@ -582,7 +762,7 @@ fun PdfReaderScreen(
                             Text("${currentPage + 1}", style = MaterialTheme.typography.labelLarge)
                             Slider(
                                 value = currentPage.toFloat(),
-                                onValueChange = { currentPage = it.toInt().coerceIn(0, totalPages - 1) },
+                                onValueChange = { jumpToPage(it.toInt()) },
                                 valueRange = 0f..(totalPages - 1).coerceAtLeast(1).toFloat(),
                                 modifier = Modifier.weight(1f)
                             )
@@ -643,11 +823,237 @@ fun PdfReaderScreen(
                                 active = nightInvert,
                                 onClick = { nightInvert = !nightInvert }
                             )
+                            if (viewMode == PdfViewMode.DUAL_SPREAD) {
+                                CompactToggleChip(
+                                    icon = Icons.Rounded.Filter1,
+                                    label = "封面单页",
+                                    active = coverAlone,
+                                    onClick = { coverAlone = !coverAlone }
+                                )
+                            }
                         }
                     }
                 }
             }
         }
+        }
+
+        if (showToolsSheet) {
+            ModalBottomSheet(onDismissRequest = { showToolsSheet = false }) {
+                PdfStructurePanel(
+                    outlines = outlines,
+                    bookmarks = bookmarks,
+                    pageTexts = pageTexts,
+                    totalPages = totalPages,
+                    currentPage = currentPage,
+                    selectedTab = sidebarTab,
+                    onSelectTab = { sidebarTab = it },
+                    searchQuery = searchQuery,
+                    onSearchQueryChange = { searchQuery = it },
+                    onJumpPage = {
+                        jumpToPage(it)
+                        showToolsSheet = false
+                    },
+                    onDeleteBookmark = { bm -> scope.launch { database.bookmarkDao().delete(bm) } },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(420.dp)
+                )
+            }
+        }
+
+        if (showTextCopySheet) {
+            ModalBottomSheet(onDismissRequest = { showTextCopySheet = false }) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(380.dp)
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("第 ${currentPage + 1} 页文本（长按选择复制）", style = MaterialTheme.typography.titleMedium)
+                        IconButton(onClick = { showTextCopySheet = false }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "关闭")
+                        }
+                    }
+                    SelectionContainer(
+                        modifier = Modifier
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        Text(
+                            text = pageTexts.getOrNull(currentPage).orEmpty().ifBlank { "当前页暂无可提取的纯文本层" },
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PdfStructurePanel(
+    outlines: List<PdfOutlineNode>,
+    bookmarks: List<BookmarkEntity>,
+    pageTexts: List<String>,
+    totalPages: Int,
+    currentPage: Int,
+    selectedTab: Int,
+    onSelectTab: (Int) -> Unit,
+    searchQuery: String,
+    onSearchQueryChange: (String) -> Unit,
+    onJumpPage: (Int) -> Unit,
+    onDeleteBookmark: (BookmarkEntity) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val searchHits = remember(pageTexts, searchQuery) {
+        PdfStructureEngine.searchPages(pageTexts, searchQuery)
+    }
+
+    Column(modifier = modifier) {
+        TabRow(selectedTabIndex = selectedTab) {
+            Tab(selected = selectedTab == 0, onClick = { onSelectTab(0) }, text = { Text("目录") })
+            Tab(selected = selectedTab == 1, onClick = { onSelectTab(1) }, text = { Text("书签(${bookmarks.size})") })
+            Tab(selected = selectedTab == 2, onClick = { onSelectTab(2) }, text = { Text("搜索") })
+        }
+
+        when (selectedTab) {
+            0 -> {
+                LazyColumn(
+                    contentPadding = PaddingValues(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (outlines.isNotEmpty()) {
+                        items(outlines) { node ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (node.pageIndex == currentPage) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else Color.Transparent,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onJumpPage(node.pageIndex) }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = (10 + node.depth * 14).dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = node.title,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text("P.${node.pageIndex + 1}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    } else {
+                        item {
+                            Text(
+                                "无内嵌大纲 · 页码快跳 ($totalPages 页)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        items(totalPages) { pageIdx ->
+                            val active = pageIdx == currentPage
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f) else Color.Transparent,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onJumpPage(pageIdx) }
+                            ) {
+                                Text(
+                                    text = "第 ${pageIdx + 1} 页",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            1 -> {
+                LazyColumn(
+                    contentPadding = PaddingValues(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (bookmarks.isEmpty()) {
+                        item {
+                            Text("暂无 PDF 书签，点击右上角书签图标即可添加。", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    items(bookmarks, key = { it.id }) { bm ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onJumpPage(bm.position.toInt()) }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(bm.label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                                    if (bm.excerpt.isNotBlank()) {
+                                        Text(bm.excerpt, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                IconButton(onClick = { onDeleteBookmark(bm) }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除书签", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            else -> {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = onSearchQueryChange,
+                        singleLine = true,
+                        label = { Text("输入关键词搜索全文") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (searchQuery.isNotBlank() && searchHits.isEmpty()) {
+                            item {
+                                Text(
+                                    if (pageTexts.all { it.isBlank() }) "该 PDF 可能为纯扫描图片版，暂无可搜索文本层。" else "未找到匹配关键词的内容。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        items(searchHits) { hit ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onJumpPage(hit.pageIndex) }
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Text("第 ${hit.pageIndex + 1} 页", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                    Text(hit.snippet, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

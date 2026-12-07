@@ -67,7 +67,7 @@ class StorageAnalyzer(
             referencedLibraryPaths.add(item.filePath)
             item.coverPath?.let { referencedCoverPaths.add(it) }
             when (item.resolvedType()) {
-                MediaType.VIDEO -> { videoBytes += realSize; videoCount++ }
+                MediaType.VIDEO, MediaType.AUDIO -> { videoBytes += realSize; videoCount++ }
                 MediaType.PDF -> { pdfBytes += realSize; pdfCount++ }
                 MediaType.IMAGE, MediaType.COMIC -> { imageBytes += realSize; imageCount++ }
                 MediaType.TEXT, MediaType.EPUB, MediaType.WORD, MediaType.PPT -> { docBytes += realSize; docCount++ }

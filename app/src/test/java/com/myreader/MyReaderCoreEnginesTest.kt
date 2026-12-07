@@ -4,14 +4,18 @@ import com.myreader.core.lan.BridgeDispatchRequest
 import com.myreader.core.lan.BridgePollPayload
 import com.myreader.core.lan.LanBookmarkDto
 import com.myreader.core.lan.LanCatalogItem
+import com.myreader.core.lan.LanHandshakeRequest
+import com.myreader.core.lan.LanHandshakeResponse
 import com.myreader.core.lan.LanProgressUpdate
 import com.myreader.core.lan.LanSyncServer
 import com.myreader.core.privacy.ChunkedAesCrypto
 import com.myreader.core.privacy.RemoteEncryptedChunkReader
+import com.myreader.core.privacy.VaultPinPolicy
 import com.myreader.core.storage.BookmarkEntity
 import com.myreader.core.storage.LibraryItemEntity
 import com.myreader.core.storage.LocalLibraryManager
 import com.myreader.core.storage.MediaType
+import com.myreader.core.storage.MyReaderDatabase
 import com.myreader.core.ui.SwipePageTurnLogic
 import com.myreader.feature.comic.ComicArchiveEngine
 import com.myreader.feature.insights.ReadingStatsManager
@@ -19,6 +23,7 @@ import com.myreader.feature.insights.ReadingStatsStore
 import com.myreader.core.tasks.BackgroundTaskManager
 import com.myreader.core.tasks.TaskKind
 import com.myreader.core.tasks.TaskStatus
+import com.myreader.feature.pdf.PdfRenderEngine
 import com.myreader.feature.ppt.PptxEngine
 import com.myreader.feature.ppt.SlideElement
 import com.myreader.feature.reader.TextBookEngine
@@ -407,13 +412,20 @@ class MyReaderCoreEnginesTest {
             deviceNameProvider = { "TestTablet" }
         )
 
+        server.registerPairedPeerToken("tablet_peer", "tablet_tok_1")
         val port = server.start(port = 0, enableUdpBeacon = false).getOrThrow()
         val http = OkHttpClient()
         val json = Json { ignoreUnknownKeys = true }
 
         try {
             // 1. Verify catalog JSON includes progress, folderTag, and bookmark count
-            http.newCall(Request.Builder().url("http://127.0.0.1:$port/api/catalog").get().build()).execute().use { resp ->
+            http.newCall(
+                Request.Builder()
+                    .url("http://127.0.0.1:$port/api/catalog")
+                    .header("Authorization", "Bearer tablet_tok_1")
+                    .get()
+                    .build()
+            ).execute().use { resp ->
                 assertEquals(200, resp.code)
                 val catalog = json.decodeFromString<List<LanCatalogItem>>(resp.body!!.string())
                 assertEquals(1, catalog.size)
@@ -425,6 +437,7 @@ class MyReaderCoreEnginesTest {
             http.newCall(
                 Request.Builder()
                     .url("http://127.0.0.1:$port/api/file/vid_1")
+                    .header("Authorization", "Bearer tablet_tok_1")
                     .header("Range", "bytes=1024-4095")
                     .get()
                     .build()
@@ -450,6 +463,7 @@ class MyReaderCoreEnginesTest {
             http.newCall(
                 Request.Builder()
                     .url("http://127.0.0.1:$port/api/progress")
+                    .header("Authorization", "Bearer tablet_tok_1")
                     .post(json.encodeToString(update).toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .build()
             ).execute().use { resp ->
@@ -495,13 +509,15 @@ class MyReaderCoreEnginesTest {
             progressUpdater = { false },
             deviceNameProvider = { "MockCloudCDN" }
         )
+        server.registerPairedPeerToken("cloud_peer", "cloud_tok_1")
         val port = server.start(port = 0, enableUdpBeacon = false).getOrThrow()
 
         try {
             val url = "http://127.0.0.1:$port/api/file/enc_blob_1"
+            val authHeaders = mapOf("Authorization" to "Bearer cloud_tok_1")
 
             // 1. Valid passphrase streams & random-seeks across chunk boundary with 100% byte accuracy
-            RemoteEncryptedChunkReader(url, cloudKey).use { reader ->
+            RemoteEncryptedChunkReader(url, cloudKey, authHeaders).use { reader ->
                 assertEquals(plainVideo.size.toLong(), reader.open())
                 val seekStart = 60_000
                 val seekLen = 75_000
@@ -513,7 +529,7 @@ class MyReaderCoreEnginesTest {
 
             // 2. Wrong passphrase MUST fail GCM authentication cleanly
             var authFailed = false
-            RemoteEncryptedChunkReader(url, wrongKey).use { badReader ->
+            RemoteEncryptedChunkReader(url, wrongKey, authHeaders).use { badReader ->
                 badReader.open()
                 try {
                     badReader.readAt(0L, ByteArray(1024), 0, 1024)
@@ -629,6 +645,7 @@ class MyReaderCoreEnginesTest {
             deviceNameProvider = { "TestPhone" }
         )
         server.setDeviceId("phone_test_1")
+        server.registerPairedPeerToken("pc_host_99", "bridge_tok_99")
         server.setInterconnectListener { baseUrl, _, mode ->
             if (mode == "BRIDGE") attached.set(baseUrl)
         }
@@ -642,13 +659,18 @@ class MyReaderCoreEnginesTest {
             val pollBody = json.encodeToString(
                 BridgePollPayload(deviceId = "pc_host_99", deviceName = "MyPC", isPcHost = true, itemCount = 5)
             ).toRequestBody("application/json".toMediaType())
-            val pollReq = Request.Builder().url("http://127.0.0.1:$port/api/bridge/poll").post(pollBody).build()
+            val pollReq = Request.Builder()
+                .url("http://127.0.0.1:$port/api/bridge/poll")
+                .header("Authorization", "Bearer bridge_tok_99")
+                .post(pollBody)
+                .build()
             http.newCall(pollReq).execute().use { resp ->
                 if (resp.code == 200) {
                     val task = json.decodeFromString<BridgeDispatchRequest>(resp.body!!.string())
                     val slice = payloadBytes.copyOfRange(10, 20)
                     val respondReq = Request.Builder()
                         .url("http://127.0.0.1:$port/api/bridge/respond/${task.reqId}")
+                        .header("Authorization", "Bearer bridge_tok_99")
                         .header("X-Bridge-Status", "206")
                         .header("X-Bridge-Content-Type", "video/mp4")
                         .header("X-Bridge-Content-Range", "bytes 10-19/${payloadBytes.size}")
@@ -785,6 +807,7 @@ class MyReaderCoreEnginesTest {
             progressUpdater = { true },
             deviceNameProvider = { "AbortTestPhone" }
         )
+        server.registerPairedPeerToken("abort_peer", "abort_tok_123")
         val port = server.start(port = 0, enableUdpBeacon = false).getOrThrow()
         try {
             // 1. Simulate browser <video> requesting Range: bytes=0- and abruptly resetting socket after reading 1KB
@@ -795,6 +818,7 @@ class MyReaderCoreEnginesTest {
                     out.write(
                         ("GET /api/file/vid_abort_1 HTTP/1.1\r\n" +
                             "Host: 127.0.0.1:$port\r\n" +
+                            "Authorization: Bearer abort_tok_123\r\n" +
                             "Range: bytes=0-\r\n" +
                             "Connection: close\r\n\r\n").toByteArray(Charsets.US_ASCII)
                     )
@@ -809,6 +833,7 @@ class MyReaderCoreEnginesTest {
             val tailStart = videoBytes.size - 16384
             val tailEnd = videoBytes.size - 1
             val conn = (java.net.URL("http://127.0.0.1:$port/api/file/vid_abort_1").openConnection() as java.net.HttpURLConnection).apply {
+                setRequestProperty("Authorization", "Bearer abort_tok_123")
                 setRequestProperty("Range", "bytes=$tailStart-$tailEnd")
                 connectTimeout = 4000
                 readTimeout = 4000
@@ -1001,6 +1026,7 @@ class MyReaderCoreEnginesTest {
             bookmarkCountsProvider = { mapOf("b_new" to 3) }
         )
         server.setDeviceId("phone_dev_1")
+        server.registerPairedPeerToken("pc_dev_1", "pc_token_123")
         server.setIncomingPushListener { _, req ->
             receivedPushTitle = req.item.title
         }
@@ -1011,7 +1037,13 @@ class MyReaderCoreEnginesTest {
 
         try {
             // 1. /api/catalog uses batch bookmarkCountsProvider without calling N+1 bookmarksProvider!
-            http.newCall(Request.Builder().url("http://127.0.0.1:$port/api/catalog").get().build()).execute().use { resp ->
+            http.newCall(
+                Request.Builder()
+                    .url("http://127.0.0.1:$port/api/catalog")
+                    .header("Authorization", "Bearer pc_token_123")
+                    .get()
+                    .build()
+            ).execute().use { resp ->
                 assertEquals(200, resp.code)
                 val cat = json.decodeFromString<List<LanCatalogItem>>(resp.body!!.string())
                 assertEquals(2, cat.size)
@@ -1020,7 +1052,13 @@ class MyReaderCoreEnginesTest {
             }
 
             // 2. /api/handoff/latest returns the single most recently opened public item
-            http.newCall(Request.Builder().url("http://127.0.0.1:$port/api/handoff/latest").get().build()).execute().use { resp ->
+            http.newCall(
+                Request.Builder()
+                    .url("http://127.0.0.1:$port/api/handoff/latest")
+                    .header("Authorization", "Bearer pc_token_123")
+                    .get()
+                    .build()
+            ).execute().use { resp ->
                 assertEquals(200, resp.code)
                 val handoff = json.decodeFromString<com.myreader.core.lan.LanHandoffResponse>(resp.body!!.string())
                 assertNotNull(handoff.item)
@@ -1029,28 +1067,48 @@ class MyReaderCoreEnginesTest {
                 assertEquals("phone_dev_1", handoff.item!!.deviceId)
             }
 
-            // 3. POST /api/lan/pull-from-pc invokes incomingPushListener cleanly
+            // 3. POST /api/lan/pull-from-pc rejects loopback/public SSRF targets and accepts valid RFC1918 peer IP
+            val pushItem = LanCatalogItem(
+                id = "pc_item_1",
+                title = "电脑推送测试视频",
+                mediaType = MediaType.VIDEO.name,
+                fileSizeBytes = 4096L,
+                hasCover = false,
+                lastPosition = 1000L,
+                totalUnits = 10000L,
+                progress = 0.1f,
+                folderTag = "默认书架",
+                createdAt = 100L,
+                lastOpenedAt = 200L
+            )
+            for (forbiddenUrl in listOf("http://127.0.0.1:$port", "http://8.8.8.8:8080")) {
+                val badReq = com.myreader.core.lan.LanPullFromPcRequest(
+                    pcBaseUrl = forbiddenUrl,
+                    pcDeviceId = "pc_dev_1",
+                    pcDeviceName = "TestPC",
+                    item = pushItem
+                )
+                http.newCall(
+                    Request.Builder()
+                        .url("http://127.0.0.1:$port/api/lan/pull-from-pc")
+                        .header("Authorization", "Bearer pc_token_123")
+                        .post(json.encodeToString(badReq).toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                ).execute().use { resp ->
+                    assertEquals(403, resp.code)
+                }
+            }
+
             val pushReq = com.myreader.core.lan.LanPullFromPcRequest(
-                pcBaseUrl = "http://127.0.0.1:$port",
+                pcBaseUrl = "http://192.168.1.50:18923",
                 pcDeviceId = "pc_dev_1",
                 pcDeviceName = "TestPC",
-                item = LanCatalogItem(
-                    id = "pc_item_1",
-                    title = "电脑推送测试视频",
-                    mediaType = MediaType.VIDEO.name,
-                    fileSizeBytes = 4096L,
-                    hasCover = false,
-                    lastPosition = 1000L,
-                    totalUnits = 10000L,
-                    progress = 0.1f,
-                    folderTag = "默认书架",
-                    createdAt = 100L,
-                    lastOpenedAt = 200L
-                )
+                item = pushItem
             )
             http.newCall(
                 Request.Builder()
                     .url("http://127.0.0.1:$port/api/lan/pull-from-pc")
+                    .header("Authorization", "Bearer pc_token_123")
                     .post(json.encodeToString(pushReq).toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .build()
             ).execute().use { resp ->
@@ -1060,5 +1118,397 @@ class MyReaderCoreEnginesTest {
         } finally {
             server.stop()
         }
+    }
+
+    @Test
+    fun epubParser_preservesParagraphsWithNestedInlineTagsWithoutDuplicatingWrapperDivs() = runTest {
+        val html = """
+            <html><body>
+              <div class="chapter">
+                <h2>第一章 <span>初逢</span></h2>
+                <p><span>风雪夜归人，</span><em>长街灯火</em><a href="#n1">[注1]</a>。</p>
+                <p>   </p>
+                <div class="inner"><p>第二段由嵌套 div 包裹。</p></div>
+                <blockquote>引文内容 <strong>加粗部分</strong> 结尾。</blockquote>
+              </div>
+            </body></html>
+        """.trimIndent()
+        val extracted = TextBookEngine.extractEpubParagraphs(html)
+        assertEquals(
+            "第一章 初逢\n\n风雪夜归人，长街灯火[注1]。\n\n第二段由嵌套 div 包裹。\n\n引文内容 加粗部分 结尾。",
+            extracted
+        )
+
+        // End-to-end EPUB ZIP test
+        val epubFile = File(tempFolder.root, "nested_inline.epub")
+        ZipOutputStream(FileOutputStream(epubFile)).use { zos ->
+            zos.putNextEntry(ZipEntry("META-INF/container.xml"))
+            zos.write("""<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>""".toByteArray())
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("OEBPS/content.opf"))
+            zos.write("""<?xml version="1.0"?><package><manifest><item id="c1" href="ch1.xhtml"/></manifest><spine><itemref idref="c1"/></spine></package>""".toByteArray())
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("OEBPS/ch1.xhtml"))
+            zos.write(html.toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+        }
+        val engine = TextBookEngine(epubFile, isEpub = true)
+        val chaps = engine.openAndIndex()
+        assertEquals(1, chaps.size)
+        val body = engine.loadChapterContent(0)
+        assertTrue(body.contains("风雪夜归人，长街灯火[注1]。"))
+        assertTrue(body.contains("第二段由嵌套 div 包裹。"))
+    }
+
+    @Test
+    fun chunkedAesCrypto_authenticatesHeaderAadAndRemainsCompatibleWithLegacyHeader() {
+        val key = SecretKeySpec(ByteArray(32) { (it * 11 + 5).toByte() }, "AES")
+        val plain = Random(42).nextBytes(140_000)
+
+        // 1. New format writes FLAG_HEADER_AAD and rejects header tampering
+        val aadFile = File(tempFolder.root, "aad_v2.mrv")
+        FileOutputStream(aadFile).use { out ->
+            ChunkedAesCrypto.encryptStream(ByteArrayInputStream(plain), out, plain.size.toLong(), key, 64 * 1024)
+        }
+        val raw = aadFile.readBytes()
+        val hdrInfo = ChunkedAesCrypto.parseHeaderInfo(raw)
+        assertTrue(hdrInfo.usesHeaderAad)
+        assertArrayEquals(plain, ChunkedAesCrypto.decryptBytes(raw, key))
+
+        // Tamper plaintextLength in header byte 15 -> must fail GCM auth!
+        val tampered = raw.copyOf()
+        tampered[15] = (tampered[15].toInt() xor 0x01).toByte()
+        var failed = false
+        try {
+            ChunkedAesCrypto.decryptBytes(tampered, key)
+        } catch (_: javax.crypto.AEADBadTagException) {
+            failed = true
+        }
+        assertTrue("Expected AEADBadTagException when header is tampered", failed)
+
+        // 2. Legacy format without AAD (flags = 0) still decrypts cleanly
+        val legacyFile = File(tempFolder.root, "legacy_v1.mrv")
+        FileOutputStream(legacyFile).use { out ->
+            ChunkedAesCrypto.encryptStreamLegacyWithoutAad(ByteArrayInputStream(plain), out, plain.size.toLong(), key, 64 * 1024)
+        }
+        val legacyRaw = legacyFile.readBytes()
+        assertFalse(ChunkedAesCrypto.parseHeaderInfo(legacyRaw).usesHeaderAad)
+        val decOut = ByteArrayOutputStream()
+        ChunkedAesCrypto.decryptFileToStream(legacyFile, decOut, key)
+        assertArrayEquals(plain, decOut.toByteArray())
+    }
+
+    @Test
+    fun vaultPinPolicy_usesPbkdf2ConstantTimeVerifyUpgradesLegacyAndEnforcesBackoff() {
+        val salt = java.util.Base64.getEncoder().encodeToString(ByteArray(16) { (it + 1).toByte() })
+        val pbkdf2 = VaultPinPolicy.hashPinPbkdf2("2580", salt)
+        assertTrue(pbkdf2.startsWith(VaultPinPolicy.PBKDF2_PREFIX))
+        val (okNew, needsUpgradeNew) = VaultPinPolicy.verifyHash("2580", salt, pbkdf2)
+        assertTrue(okNew)
+        assertFalse(needsUpgradeNew)
+        assertFalse(VaultPinPolicy.verifyHash("9999", salt, pbkdf2).first)
+
+        // Legacy SHA-256 hash verifies and signals upgrade to PBKDF2
+        val legacyHash = VaultPinPolicy.hashPinLegacySha256("1357", salt)
+        val (okLegacy, needsUpgradeLegacy) = VaultPinPolicy.verifyHash("1357", salt, legacyHash)
+        assertTrue(okLegacy)
+        assertTrue(needsUpgradeLegacy)
+
+        assertEquals(0L, VaultPinPolicy.lockoutDurationMs(4))
+        assertEquals(30_000L, VaultPinPolicy.lockoutDurationMs(5))
+        assertEquals(60_000L, VaultPinPolicy.lockoutDurationMs(6))
+        assertEquals(300_000L, VaultPinPolicy.lockoutDurationMs(7))
+        assertEquals(900_000L, VaultPinPolicy.lockoutDurationMs(8))
+    }
+
+    @Test
+    fun lanSyncServer_enforcesPairingAuthNoWildcardCorsSsrfProtectionXssEscapeAndEncryptedVaultStream() {
+        val masterKey = SecretKeySpec(ByteArray(32) { (it * 3 + 9).toByte() }, "AES")
+        val plainVideo = Random(99).nextBytes(150_000)
+        val encVideoFile = File(tempFolder.root, "private_vid.mrv")
+        FileOutputStream(encVideoFile).use { out ->
+            ChunkedAesCrypto.encryptStream(ByteArrayInputStream(plainVideo), out, plainVideo.size.toLong(), masterKey, 64 * 1024)
+        }
+        val publicItem = LibraryItemEntity(
+            id = "pub_xss",
+            title = "<script>alert('xss')</script>",
+            filePath = tempFolder.newFile("pub.txt").apply { writeText("hello") }.absolutePath,
+            mediaType = MediaType.TEXT.name,
+            fileSizeBytes = 5L
+        )
+        val privItem = LibraryItemEntity(
+            id = "priv_vid_1",
+            title = "私密加密视频",
+            filePath = encVideoFile.absolutePath,
+            mediaType = MediaType.VIDEO.name,
+            fileSizeBytes = plainVideo.size.toLong(),
+            isPrivate = true
+        )
+
+        val server = LanSyncServer(
+            catalogProvider = { listOf(publicItem) },
+            itemByIdProvider = { id -> if (id == publicItem.id) publicItem else null },
+            bookmarksProvider = { emptyList() },
+            progressUpdater = { true },
+            deviceNameProvider = { "Phone<Xss>" },
+            privateCatalogProvider = { listOf(privItem) },
+            privateItemByIdProvider = { id -> if (id == privItem.id) privItem else null },
+            vaultMasterKeyProvider = { masterKey }
+        )
+        server.configureVaultSharing(true, "vaultPass99")
+        val port = server.start(port = 0, enableUdpBeacon = false).getOrThrow()
+        val http = OkHttpClient()
+        val json = Json { ignoreUnknownKeys = true }
+
+        try {
+            // 1. Unauthenticated /api/catalog returns 401 and NO wildcard CORS header
+            http.newCall(Request.Builder().url("http://127.0.0.1:$port/api/catalog").get().build()).execute().use { resp ->
+                assertEquals(401, resp.code)
+                assertEquals(null, resp.header("Access-Control-Allow-Origin"))
+            }
+
+            // 2. Handshake without pairingCode returns 401; with valid pairingCode returns authToken
+            val badHs = LanHandshakeRequest(deviceId = "pc_x", deviceName = "PC", port = 18923, pairingCode = "000000")
+            http.newCall(
+                Request.Builder()
+                    .url("http://127.0.0.1:$port/api/handshake")
+                    .post(json.encodeToString(badHs).toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            ).execute().use { resp ->
+                assertEquals(401, resp.code)
+            }
+
+            val goodHs = LanHandshakeRequest(deviceId = "pc_x", deviceName = "PC", port = 18923, pairingCode = server.pairingCode.value)
+            val token = http.newCall(
+                Request.Builder()
+                    .url("http://127.0.0.1:$port/api/handshake")
+                    .post(json.encodeToString(goodHs).toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            ).execute().use { resp ->
+                assertEquals(200, resp.code)
+                assertEquals(null, resp.header("Access-Control-Allow-Origin"))
+                val hsResp = json.decodeFromString<LanHandshakeResponse>(resp.body!!.string())
+                assertTrue(hsResp.ok)
+                assertTrue(hsResp.authToken.isNotBlank())
+                hsResp.authToken
+            }
+
+            // 3. Bridge poll rejects mismatched deviceId with 403
+            val spoofPoll = BridgePollPayload(deviceId = "other_device", deviceName = "Spoof")
+            http.newCall(
+                Request.Builder()
+                    .url("http://127.0.0.1:$port/api/bridge/poll")
+                    .header("Authorization", "Bearer $token")
+                    .post(json.encodeToString(spoofPoll).toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            ).execute().use { resp ->
+                assertEquals(403, resp.code)
+            }
+
+            // 4. Web portal requires pairing code login and escapes HTML/XSS in deviceName and title
+            http.newCall(Request.Builder().url("http://127.0.0.1:$port/").get().build()).execute().use { resp ->
+                assertEquals(200, resp.code)
+                val body = resp.body!!.string()
+                assertTrue(body.contains("/api/portal/auth"))
+                assertFalse(body.contains("<script>alert('xss')</script>"))
+                assertFalse(body.contains("Phone<Xss>"))
+            }
+            val noRedirectHttp = OkHttpClient.Builder().followRedirects(false).build()
+            val setCookie = noRedirectHttp.newCall(
+                Request.Builder()
+                    .url("http://127.0.0.1:$port/api/portal/auth")
+                    .post("code=${server.pairingCode.value}".toRequestBody("application/x-www-form-urlencoded".toMediaType()))
+                    .build()
+            ).execute().use { resp ->
+                assertEquals(303, resp.code)
+                resp.header("Set-Cookie")!!
+            }
+            val cookiePair = setCookie.substringBefore(';')
+            http.newCall(
+                Request.Builder()
+                    .url("http://127.0.0.1:$port/")
+                    .header("Cookie", cookiePair)
+                    .get()
+                    .build()
+            ).execute().use { resp ->
+                assertEquals(200, resp.code)
+                val html = resp.body!!.string()
+                assertTrue(html.contains("Phone&lt;Xss&gt;"))
+                assertTrue(html.contains("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;"))
+                assertFalse(html.contains("<script>alert"))
+            }
+
+            // 5. Vault endpoints require HMAC auth and stream ciphertext (NO plaintext passphrase or plaintext bytes!)
+            http.newCall(
+                Request.Builder()
+                    .url("http://127.0.0.1:$port/api/vault/catalog")
+                    .header("Authorization", "Bearer $token")
+                    .header("X-Vault-Passphrase", "vaultPass99")
+                    .get()
+                    .build()
+            ).execute().use { resp ->
+                assertEquals(403, resp.code)
+            }
+
+            val shareKey = ChunkedAesCrypto.deriveKeyFromPassphrase("vaultPass99", LanSyncServer.LAN_VAULT_SALT)
+            val filePath = "/api/vault/file/priv_vid_1"
+            RemoteEncryptedChunkReader(
+                url = "http://127.0.0.1:$port$filePath",
+                secretKey = shareKey,
+                headers = mapOf("Authorization" to "Bearer $token"),
+                dynamicHeadersProvider = { LanSyncServer.computeVaultAuthHeaders(shareKey, "GET", filePath) }
+            ).use { reader ->
+                val len = reader.open()
+                assertEquals(plainVideo.size.toLong(), len)
+                val slice = ByteArray(75_000)
+                val read = reader.readAt(50_000L, slice, 0, slice.size)
+                assertEquals(slice.size, read)
+                assertArrayEquals(plainVideo.copyOfRange(50_000, 125_000), slice)
+            }
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun remoteEncryptedChunkReader_coalescesSequentialReadsIntoLargerRangeRequestsAndReusesCipher() {
+        val payloadLen = 700_000 // ~11 chunks of 64KB
+        val plainVideo = Random(777).nextBytes(payloadLen)
+        val cloudKey = ChunkedAesCrypto.deriveKeyFromPassphrase("prefetch-secret")
+        val encBlobFile = File(tempFolder.root, "coalesce.mrv")
+        FileOutputStream(encBlobFile).use { out ->
+            ChunkedAesCrypto.encryptStream(
+                input = ByteArrayInputStream(plainVideo),
+                output = out,
+                plaintextLength = plainVideo.size.toLong(),
+                key = cloudKey,
+                chunkSize = 64 * 1024
+            )
+        }
+
+        val rangeRequestCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val blobEntity = LibraryItemEntity(
+            id = "coalesce_1",
+            title = "coalesce",
+            filePath = encBlobFile.absolutePath,
+            mediaType = MediaType.VIDEO.name,
+            fileSizeBytes = encBlobFile.length()
+        )
+        val server = LanSyncServer(
+            catalogProvider = { listOf(blobEntity) },
+            itemByIdProvider = { id -> if (id == blobEntity.id) blobEntity else null },
+            bookmarksProvider = { emptyList() },
+            progressUpdater = { false },
+            deviceNameProvider = { "MockCDN" }
+        )
+        server.registerPairedPeerToken("peer_c", "tok_c")
+        val port = server.start(port = 0, enableUdpBeacon = false).getOrThrow()
+
+        val countingClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                if (chain.request().header("Range") != null) {
+                    rangeRequestCount.incrementAndGet()
+                }
+                chain.proceed(chain.request())
+            }
+            .build()
+
+        try {
+            val url = "http://127.0.0.1:$port/api/file/coalesce_1"
+            val headers = mapOf("Authorization" to "Bearer tok_c")
+            RemoteEncryptedChunkReader(url, cloudKey, headers, httpClient = countingClient).use { reader ->
+                assertEquals(payloadLen.toLong(), reader.open())
+
+                // Sequential reads across all 11 chunks (64KB per read) should coalesce into <= 3 Range calls total (header + 2 coalesced windows)
+                val assembled = ByteArray(payloadLen)
+                var offset = 0
+                while (offset < payloadLen) {
+                    val want = minOf(32_768, payloadLen - offset)
+                    val got = reader.readAt(offset.toLong(), assembled, offset, want)
+                    assertTrue(got > 0)
+                    offset += got
+                }
+                assertArrayEquals(plainVideo, assembled)
+                assertTrue(
+                    "Expected coalesced Range requests <= 4, got ${rangeRequestCount.get()}",
+                    rangeRequestCount.get() <= 4
+                )
+            }
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun lanSyncServer_udpBeaconUsesLightweightItemCountProvider() {
+        val catalogCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val countCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val server = LanSyncServer(
+            catalogProvider = {
+                catalogCalls.incrementAndGet()
+                emptyList()
+            },
+            itemByIdProvider = { null },
+            bookmarksProvider = { emptyList() },
+            progressUpdater = { false },
+            itemCountProvider = {
+                countCalls.incrementAndGet()
+                42
+            }
+        )
+        try {
+            server.start(port = 0, enableUdpBeacon = true).getOrThrow()
+            val deadline = System.currentTimeMillis() + 2000L
+            while (countCalls.get() == 0 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(25)
+            }
+            assertTrue("Expected itemCountProvider to be invoked by UDP beacon", countCalls.get() >= 1)
+            assertEquals("UDP beacon must not invoke full catalogProvider", 0, catalogCalls.get())
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun pdfTrimWhiteMargins_batchRowBoundsDetectionWorksAccurately() {
+        val w = 240
+        val h = 300
+        val white = 0xFFFFFFFF.toInt()
+        val ink = 0xFF101010.toInt()
+
+        // 1. Page with dark content in [48..192, 60..240] should crop margins accurately
+        val cropped = PdfRenderEngine.findContentBounds(w, h, step = 6) { y, buf ->
+            for (x in 0 until w) {
+                buf[x] = if (x in 48..192 && y in 60..240) ink else white
+            }
+            buf
+        }
+        assertNotNull(cropped)
+        assertTrue(cropped!!.left in 36..52)
+        assertTrue(cropped.top in 48..64)
+        assertTrue(cropped.right in 188..204)
+        assertTrue(cropped.bottom in 236..252)
+
+        // 2. Completely blank white page returns null (no crop)
+        val blank = PdfRenderEngine.findContentBounds(w, h, step = 6) { _, buf ->
+            buf.fill(white)
+            buf
+        }
+        assertEquals(null, blank)
+
+        // 3. Negligible margin (<5% savings) returns null
+        val fullPage = PdfRenderEngine.findContentBounds(w, h, step = 6) { _, buf ->
+            buf.fill(ink)
+            buf
+        }
+        assertEquals(null, fullPage)
+    }
+
+    @Test
+    fun ftsQueryBuilder_sanitizesSpecialCharacters() {
+        assertEquals("三体* 刘慈欣*", MyReaderDatabase.buildFtsMatchQuery("  三体  刘慈欣  "))
+        assertEquals("kotlin* coroutines* 2026*", MyReaderDatabase.buildFtsMatchQuery("Kotlin: \"coroutines\" (2026) AND NOT"))
+        assertEquals(null, MyReaderDatabase.buildFtsMatchQuery("   \"***\" :: ---  "))
+        assertEquals(null, MyReaderDatabase.buildFtsMatchQuery("AND OR NOT"))
     }
 }

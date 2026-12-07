@@ -91,7 +91,15 @@
       isDecoy: false,
       key: null,
       items: [],
-      thumbUrls: new Map()
+      thumbUrls: new Map(),
+      idleMin: (() => {
+        try {
+          const v = Number(localStorage.getItem('myreader.vaultIdleMin') || 5);
+          return [1, 5, 15].includes(v) ? v : 5;
+        } catch { return 5; }
+      })(),
+      idleTimer: null,
+      activeReaderClose: null
     },
     novel: {
       sources: [],
@@ -115,7 +123,8 @@
     if (k === 'WORD' || k === 'DOC' || k === 'DOCX') return 'DOCX';
     if (k === 'PPT' || k === 'PPTX') return 'PPTX';
     if (k === 'IMG' || k === 'IMAGE') return 'IMAGE';
-    if (k === 'CBZ' || k === 'ZIP' || k === 'COMIC') return 'COMIC';
+    if (['CBZ', 'CBR', 'CB7', 'ZIP', 'COMIC'].includes(k)) return 'COMIC';
+    if (['AUDIO', 'MP3', 'M4B', 'M4A', 'OGG', 'WAV', 'FLAC', 'AAC'].includes(k)) return 'AUDIO';
     if (k === 'TXT' || k === 'TEXT') return 'TEXT';
     return k || 'PDF';
   }
@@ -221,33 +230,52 @@
   /* =======================================================================
      SKIN & ZERO-ALLOCATION GPU CANVAS EFFECTS ENGINE
      ======================================================================= */
-  let fxRaf = 0;
-  let fxParticles = [];
+  let stopFxCanvas = () => {};
+  let fxAccent = '#3d5a80';
+  let fxColorKey;
+  let activeFxMode;
 
   function applySettingsToDom() {
     const s = state.settings;
-    document.documentElement.setAttribute('data-skin', s.skinId || 'paper_light');
-    document.documentElement.style.setProperty('--font-scale', String(s.fontScale || 1));
+    const root = document.documentElement;
+    const fontScale = String(s.fontScale || 1);
+    const fontChanged = fontScale !== root.style.getPropertyValue('--font-scale');
+    root.setAttribute('data-skin', s.skinId || 'paper_light');
+    root.style.setProperty('--font-scale', fontScale);
     if (s.accentOverride) {
-      document.documentElement.style.setProperty('--accent', s.accentOverride);
+      root.style.setProperty('--accent', s.accentOverride);
     } else {
-      document.documentElement.style.removeProperty('--accent');
+      root.style.removeProperty('--accent');
     }
-    restartFxCanvas(s.fxMode || 'none');
+    const colorKey = JSON.stringify([s.skinId, s.accentOverride]);
+    const colorChanged = colorKey !== fxColorKey;
+    if (colorChanged) {
+      fxColorKey = colorKey;
+      fxAccent = getComputedStyle(root).getPropertyValue('--accent').trim() || '#3d5a80';
+    }
+    const mode = s.fxMode || 'none';
+    if (colorChanged || mode !== activeFxMode) {
+      activeFxMode = mode;
+      restartFxCanvas(mode);
+    }
+    if (fontChanged) shelfWindow?.measure();
   }
 
   function restartFxCanvas(mode) {
-    cancelAnimationFrame(fxRaf);
+    stopFxCanvas();
+    stopFxCanvas = () => {};
     const canvas = $('#fx-canvas');
     const ctx = canvas.getContext('2d');
+    if (!ctx) return;
     const resize = () => {
       canvas.width = window.innerWidth;
       canvas.height = window.innerHeight;
     };
-    resize();
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     if (mode === 'none' || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    resize();
 
+    let fxParticles = [];
     if (mode === 'particles') {
       fxParticles = Array.from({ length: 34 }, () => ({
         x: Math.random() * canvas.width,
@@ -260,17 +288,31 @@
     }
 
     let t = 0;
-    function frame() {
+    let raf = 0;
+    let resizeTimer;
+    const scheduleFrame = () => {
+      if (!document.hidden && !raf) raf = requestAnimationFrame(frame);
+    };
+    const visibilityChanged = () => {
       if (document.hidden) {
-        fxRaf = requestAnimationFrame(frame);
-        return;
+        cancelAnimationFrame(raf);
+        raf = 0;
+      } else {
+        scheduleFrame();
       }
+    };
+    const resizeLater = () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(resize, 120);
+    };
+    function frame() {
+      raf = 0;
+      if (document.hidden) return;
       t += 0.008;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#3d5a80';
 
       if (mode === 'particles') {
-        ctx.fillStyle = accent;
+        ctx.fillStyle = fxAccent;
         for (let i = 0; i < fxParticles.length; i++) {
           const p = fxParticles[i];
           p.x += p.vx;
@@ -290,14 +332,24 @@
           w * (0.28 + 0.12 * Math.sin(t)), h * (0.22 + 0.08 * Math.cos(t * 0.8)), 20,
           w * 0.3, h * 0.25, w * 0.55
         );
-        g1.addColorStop(0, accent + '26');
+        g1.addColorStop(0, fxAccent);
         g1.addColorStop(1, 'transparent');
         ctx.fillStyle = g1;
+        ctx.globalAlpha = 0.15;
         ctx.fillRect(0, 0, w, h);
+        ctx.globalAlpha = 1;
       }
-      fxRaf = requestAnimationFrame(frame);
+      scheduleFrame();
     }
-    fxRaf = requestAnimationFrame(frame);
+    document.addEventListener('visibilitychange', visibilityChanged);
+    window.addEventListener('resize', resizeLater, { passive: true });
+    stopFxCanvas = () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(resizeTimer);
+      document.removeEventListener('visibilitychange', visibilityChanged);
+      window.removeEventListener('resize', resizeLater);
+    };
+    scheduleFrame();
   }
 
   async function updateSettings(patch) {
@@ -330,9 +382,11 @@
 
   function readerContext(item, onClose, remotePeer = null) {
     let progressSaved = Promise.resolve(true);
+    let progressQueuedNotice = false;
     return {
       overlay: $('#reader-overlay'),
       get remotePeer() { return currentPeer(remotePeer); },
+      vaultPreviewSessionId: item.vaultPreviewSessionId || null,
       api,
       icon,
       toast,
@@ -342,13 +396,16 @@
       getSettings: () => state.settings,
       updateSettings,
       saveProgress: (itemId, lastPosition, totalUnits, progress) => {
+        if (item.vaulted) return Promise.resolve(true);
         const endpoint = remotePeer ? '/api/lan/proxy/progress' : '/api/progress';
         const body = {
           itemId,
           lastPosition: Math.floor(lastPosition),
           totalUnits: Math.floor(totalUnits),
           progress: Math.max(0, Math.min(1, progress)),
-          lastOpenedAt: Math.max(Date.now(), item.lastOpenedAt || 0)
+          lastOpenedAt: Math.max(Date.now(), item.lastOpenedAt || 0),
+          title: item.title, mediaType: item.mediaType, fileSizeBytes: item.fileSizeBytes,
+          contentFingerprint: item.contentFingerprint
         };
         const key = JSON.stringify([remotePeer ? peerKey(remotePeer) : 'local', itemId]);
         const send = async () => {
@@ -358,7 +415,11 @@
             keepalive: true,
             body: JSON.stringify({ ...target, ...body })
           });
-          if (result?.updated !== true) return false;
+          if (result?.queued && !progressQueuedNotice) {
+            progressQueuedNotice = true;
+            toast('进度已保存在电脑，设备重新在线后会自动同步。');
+          }
+          if (result?.updated !== true && !result?.queued) return false;
           const { lastPosition, totalUnits, progress, lastOpenedAt } = body;
           const patch = { lastPosition, totalUnits, progress, lastOpenedAt };
           if (remotePeer) {
@@ -394,9 +455,20 @@
     const background = document.querySelectorAll('#nav-rail, #topbar, #shelf-location, .tab-panel, #task-capsule');
     const ctx = readerContext(item, progressSaved => {
       background.forEach(el => { el.inert = false; });
-      if (state.tab === 'bookshelf' && state.activeRepoKey === 'local') updateShelfResume();
+      if (state.tab === 'bookshelf') {
+        if (shelfRenderPending) {
+          shelf.scrollTop = scrollTop;
+          renderBookshelf();
+        } else if (state.activeRepoKey === 'local') {
+          updateShelfResume();
+        }
+      }
       shelf.scrollTop = scrollTop;
-      opener?.focus({ preventScroll: true });
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
+      else if (opener?.dataset.itemAction) {
+        const card = shelf.querySelector(`[data-item-id="${CSS.escape(String(item.id))}"]`);
+        card?.querySelector(`[data-item-action="${opener.dataset.itemAction}"]`)?.focus({ preventScroll: true });
+      }
       const elapsedSec = Math.floor((Date.now() - openedAt) / 1000);
       if (!overrideUrl && elapsedSec >= 5) {
         api('/api/stats/session', {
@@ -432,6 +504,7 @@
     else if (type === 'PPTX') R.openPptxReader(item, ctx);
     else if (type === 'DOCX') R.openDocxReader(item, ctx);
     else if (type === 'VIDEO') R.openVideoPlayer(item, ctx, overrideUrl);
+    else if (type === 'AUDIO') R.openAudioPlayer(item, ctx, overrideUrl);
     else { toast(`暂不支持直接预览该类型：${type}`); return; }
     background.forEach(el => { el.inert = true; });
     ctx.overlay.querySelector('button')?.focus({ preventScroll: true });
@@ -500,7 +573,7 @@
         method: 'POST',
         body: JSON.stringify(peerAddress(peer))
       });
-      toast(`进度已同步 · 更新 ${res.updatedCount ?? res.updated ?? 0} 项`);
+      toast(`同步完成 · 进度 ${res.updatedCount ?? res.updated ?? 0} 项 · 资料 ${res.metadataUpdated ?? 0} 项`);
       await Promise.all([pollLibraryVersion(), loadActiveRemoteCatalog(peer, { retainItems: true })]);
     } catch (e) {
       toast(`同步失败：${e.message}`);
@@ -576,25 +649,101 @@
   function lanDiagnosticsCard() {
     return `<section class="lan-diagnostics" aria-label="本机局域网访问地址">
       <h3 class="inline-icon">${icon('wifi', 17)} 本机局域网访问地址</h3>
+      <div class="lan-address" data-lan-pairing>
+        <span>配对码：<strong data-pairing-code>------</strong></span>
+        <button type="button" class="btn sm" data-copy-pairing disabled>${icon('copy', 15)} 复制配对码</button>
+        <button type="button" class="btn sm" data-rotate-pairing disabled>${icon('sync', 15)} 刷新</button>
+        <button type="button" class="btn sm" data-show-pairing-qr>显示配对二维码</button>
+      </div>
+      <div data-pairing-qr hidden>
+        <img width="224" height="224" alt="MyReader 局域网配对二维码" />
+        <p class="muted" role="status">用 MyReader 扫码配对。二维码仅可使用一次，有效期 2 分钟。</p>
+      </div>
       <div data-lan-addresses class="lan-addresses"><span class="muted">正在读取本机地址…</span></div>
+      <p class="muted" data-lan-bridge role="status"></p>
       <p class="muted" data-lan-firewall role="status"></p>
       <div class="filter-actions">
         <button class="btn sm" data-fix-firewall disabled>${icon('shield', 16)} 放行防火墙端口</button>
+        <button class="btn sm" data-sync-settings>同步设置与冲突记录</button>
         <span class="muted" data-firewall-hint></span>
       </div>
     </section>`;
   }
 
+  function openLanSyncSettings() {
+    const rules = { latest: '按最新修改时间', furthest: '优先保留最远阅读位置', desktop: '优先使用电脑资料', peer: '优先使用对端资料' };
+    const kinds = { progress: '阅读进度', metadata: '书签与资料', folder: '文件夹' };
+    openModal('局域网同步设置', `
+      <form class="vault-form">
+        <label><input type="checkbox" name="auto" checked /> 自动同步已配对设备</label>
+        <label>冲突处理
+          <select name="rule" class="select-input">${Object.entries(rules).map(([id, label]) =>
+            `<option value="${id}">${label}</option>`).join('')}</select>
+        </label>
+        <button class="btn primary" type="submit" disabled>保存设置</button>
+      </form>
+      <h3>冲突记录</h3><div data-sync-log></div>
+      <p class="muted" role="status"></p>`, async modal => {
+      const form = modal.querySelector('form');
+      const status = modal.querySelector('[role="status"]');
+      try {
+        const [settings, log] = await Promise.all([api('/api/lan/sync-settings'), api('/api/lan/conflicts')]);
+        form.elements.auto.checked = settings.lanAutoSync;
+        form.elements.rule.value = settings.lanConflictRule;
+        modal.querySelector('[data-sync-log]').innerHTML = log.items.map(event => `
+          <div class="list-row"><strong>${esc(event.title)}</strong>
+            <span>${esc(kinds[event.kind] || event.kind)} · ${event.chosen === 'desktop' ? '采用电脑记录' : '采用对端记录'}</span>
+            <span class="muted">${new Date(Math.max(event.desktopAt, event.peerAt)).toLocaleString()}</span></div>`).join('') ||
+            '<p class="muted">暂无冲突记录</p>';
+        form.querySelector('button').disabled = false;
+      } catch (err) { status.textContent = err.message; }
+      form.onsubmit = async event => {
+        event.preventDefault();
+        try {
+          await api('/api/lan/sync-settings', { method: 'POST', body: JSON.stringify({
+            lanAutoSync: form.elements.auto.checked, lanConflictRule: form.elements.rule.value
+          }) });
+          status.textContent = '已保存同步设置';
+        } catch (err) { status.textContent = err.message; }
+      };
+    });
+  }
+
   function mountLanDiagnostics(modal) {
     const addresses = modal.querySelector('[data-lan-addresses]');
+    const pairingCodeEl = modal.querySelector('[data-pairing-code]');
+    const copyPairingBtn = modal.querySelector('[data-copy-pairing]');
+    const rotatePairingBtn = modal.querySelector('[data-rotate-pairing]');
+    const qrPanel = modal.querySelector('[data-pairing-qr]');
+    const qrButton = modal.querySelector('[data-show-pairing-qr]');
     const firewall = modal.querySelector('[data-lan-firewall]');
     const hint = modal.querySelector('[data-firewall-hint]');
     const fix = modal.querySelector('[data-fix-firewall]');
     const localDesktop = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+    modal.querySelector('[data-sync-settings]').onclick = openLanSyncSettings;
+    qrButton.disabled = !localDesktop;
+    qrButton.onclick = () => {
+      const img = qrPanel.querySelector('img');
+      const status = qrPanel.querySelector('[role="status"]');
+      img.onload = () => { status.textContent = '用 MyReader 扫码配对。二维码仅可使用一次，有效期 2 分钟。'; };
+      img.onerror = () => { status.textContent = '暂时无法生成二维码，请检查局域网连接。'; };
+      img.src = `/api/lan/pairing-qr?t=${Date.now()}`;
+      qrPanel.hidden = false;
+      qrButton.textContent = '更新配对二维码';
+    };
 
     async function load() {
       try {
         const data = await api('/api/lan/diagnostics');
+        const bridges = data.activeBridges || [];
+        const bridgeStatus = modal.querySelector('[data-lan-bridge]');
+        bridgeStatus.textContent = bridges.flatMap(bridge => (bridge.streams || []).map(stream =>
+          `${bridge.host} · 已传输 ${formatBytes(stream.bytesSent)} / ${formatBytes(stream.totalBytes)}`)).join(' · ');
+        if (pairingCodeEl) {
+          pairingCodeEl.textContent = data.pairingCode || '------';
+          if (copyPairingBtn) copyPairingBtn.disabled = !data.pairingCode;
+          if (rotatePairingBtn) rotatePairingBtn.disabled = !localDesktop;
+        }
         addresses.innerHTML = (data.localUrls || []).map(url => `<div class="lan-address">
           <code>${esc(url)}</code><button class="btn sm" data-copy-lan="${esc(url)}" aria-label="复制 ${esc(url)}">${icon('copy', 15)} 复制</button>
         </div>`).join('') || '<span class="muted">未找到可用的局域网 IPv4 地址</span>';
@@ -612,6 +761,34 @@
       } catch (err) {
         addresses.textContent = `读取局域网诊断失败：${err.message}`;
       }
+    }
+
+    if (copyPairingBtn) {
+      copyPairingBtn.onclick = async () => {
+        const code = pairingCodeEl?.textContent?.trim();
+        if (!code || code === '------') return;
+        try {
+          await navigator.clipboard.writeText(code);
+          toast('已复制 6 位配对码');
+        } catch {
+          toast(`本机配对码：${code}`);
+        }
+      };
+    }
+    if (rotatePairingBtn) {
+      rotatePairingBtn.onclick = async () => {
+        rotatePairingBtn.disabled = true;
+        try {
+          const res = await api('/api/lan/pairing-code/rotate', { method: 'POST', body: '{}' });
+          if (pairingCodeEl && res.pairingCode) pairingCodeEl.textContent = res.pairingCode;
+          qrPanel.hidden = true;
+          toast('已刷新配对码');
+        } catch (err) {
+          toast(`刷新失败：${err.message}`);
+        } finally {
+          if (modal.isConnected) rotatePairingBtn.disabled = !localDesktop;
+        }
+      };
     }
 
     addresses.onclick = async e => {
@@ -697,9 +874,27 @@
       try {
         if (!peer.paired || action === 'handshake') {
           const route = action === 'handshake' ? 'handshake-peer' : 'peers/add';
-          const result = await api(`/api/lan/${route}`, {
-            method: 'POST', body: JSON.stringify(peerAddress(peer))
-          });
+          const reqPayload = { ...peerAddress(peer) };
+          const codeInput = modal.querySelector('#connect-repo-pairing')?.value?.trim();
+          if (codeInput) reqPayload.pairingCode = codeInput;
+          let result;
+          try {
+            result = await api(`/api/lan/${route}`, {
+              method: 'POST', body: JSON.stringify(reqPayload)
+            });
+          } catch (firstErr) {
+            if (String(firstErr.message || '').includes('pairing_required')) {
+              const entered = window.prompt('该设备首次连接需要验证 6 位配对码，请输入对端显示的配对码：', '');
+              if (!entered || !/^[0-9]{6}$/.test(entered.trim())) {
+                throw new Error('请输入有效的 6 位数字配对码');
+              }
+              result = await api(`/api/lan/${route}`, {
+                method: 'POST', body: JSON.stringify({ ...reqPayload, pairingCode: entered.trim() })
+              });
+            } else {
+              throw firstErr;
+            }
+          }
           if (action === 'handshake') {
             const current = result.peer;
             toast(current.linkMode === 'bridge' && !current.bridgeActive ? '正在建立反向桥接' : interconnectStatus(current).label);
@@ -724,31 +919,40 @@
   function openConnectRepoModal() {
     openModal('连接同步仓库', `
       ${lanDiagnosticsCard()}
-      <p class="muted">打开另一台设备的 MyReader 局域网共享，再选择设备或输入其地址。</p>
+      <p class="muted">打开另一台设备的 MyReader 局域网共享，输入其 6 位配对码后选择设备或输入地址连接。</p>
       <div class="list-table" data-interconnect-peers="connect"></div>
       <form class="inline-form" id="repo-connect-form">
         <input id="connect-repo-addr" class="text-input" aria-label="设备 IP 与端口" placeholder="设备 IP:端口（例如 192.168.1.5:18923）" required />
+        <input id="connect-repo-pairing" class="text-input" style="max-width:160px;" maxlength="6" inputmode="numeric" aria-label="6 位配对码" placeholder="6 位配对码" />
         <button class="btn primary" type="submit">${icon('plus', 17)} 连接仓库</button>
       </form>`, m => {
       mountInterconnect(m);
       m.querySelector('form').onsubmit = async e => {
         e.preventDefault();
         const form = e.currentTarget;
-        const [host, portText] = form.querySelector('input').value.trim().split(':');
+        const [host, portText] = form.querySelector('#connect-repo-addr').value.trim().split(':');
+        const pairingCode = form.querySelector('#connect-repo-pairing').value.trim();
         if (!host) return;
         const port = Number(portText || 18923);
         const button = form.querySelector('button');
         button.disabled = true;
         try {
-          const res = await api('/api/lan/peers/add', { method: 'POST', body: JSON.stringify({ host: host.trim(), port }) });
+          const payload = { host: host.trim(), port };
+          if (pairingCode) payload.pairingCode = pairingCode;
+          const res = await api('/api/lan/peers/add', { method: 'POST', body: JSON.stringify(payload) });
           await refreshPeers();
           if (m.isConnected) {
             closeModal();
             selectRepository(peerKey(res.peer || res));
           }
-          toast('已连接仓库');
+          toast('已配对并连接仓库');
         } catch (err) {
-          toast(`连接失败：${err.message}`);
+          if (String(err.message || '').includes('pairing_required')) {
+            toast('需要输入对端 6 位配对码');
+            form.querySelector('#connect-repo-pairing')?.focus();
+          } else {
+            toast(`连接失败：${err.message}`);
+          }
         } finally { button.disabled = false; }
       };
     });
@@ -787,13 +991,14 @@
      TAB 1 · BOOKSHELF
      ======================================================================= */
   const CATEGORIES = [
-    ['ALL', '全部'], ['PDF', 'PDF'], ['VIDEO', '视频'], ['DOCX', 'Word'],
+    ['ALL', '全部'], ['PDF', 'PDF'], ['VIDEO', '视频'], ['AUDIO', '有声书'], ['DOCX', 'Word'],
     ['NOVEL', '小说'], ['COMIC', '漫画'], ['PPTX', 'PPT'], ['IMAGE', '图片']
   ];
   const COVER_TYPES = {
     PDF: ['PDF', 'file', 'pdf'], DOCX: ['DOCX', 'file', 'word'],
     TEXT: ['TXT', 'book', 'novel'], EPUB: ['EPUB', 'book', 'novel'],
     COMIC: ['CBZ', 'images', 'comic'], VIDEO: ['VIDEO', 'film', 'video'],
+    AUDIO: ['AUDIO', 'play', 'video'],
     PPTX: ['PPTX', 'slides', 'slides'], IMAGE: ['IMAGE', 'images', 'image']
   };
   const percent = value => Math.min(100, Math.max(0, Math.round((Number(value) || 0) * 100)));
@@ -841,7 +1046,7 @@
     const openAttrs = `type="button" data-item-action="open" aria-label="${openLabel}：${title}" ${selection}`;
     const more = selected === undefined
       ? `<button class="item-more" type="button" data-item-action="more" aria-label="管理：${title}">${icon('more', 17)}</button>`
-      : `<span class="shelf-check" aria-hidden="true">${selected ? icon('check', 14) : ''}</span>`;
+      : `<span class="shelf-check" aria-hidden="true">${icon('check', 14)}</span>`;
     const cardAttrs = `data-index="${index}" data-item-id="${esc(item.id)}" ${selected === undefined ? '' : `data-selected="${selected}"`}`;
     if (view === 'list') {
       return `<article class="shelf-row" ${cardAttrs}>
@@ -992,7 +1197,10 @@
     const { recent, handoff } = shelfResume();
     const resume = recent || handoff?.item;
     if (!resume) {
-      strip?.remove();
+      if (strip) {
+        strip.remove();
+        shelfWindow?.refresh();
+      }
       return;
     }
     const thumb = thumbnailUrl(resume, recent ? null : handoff.peer);
@@ -1024,12 +1232,126 @@
     if (strip) strip.replaceWith(next);
     else host.prepend(next);
     if (focusedAction) next.querySelector(`[data-shelf-action="${focusedAction}"]`)?.focus({ preventScroll: true });
+    shelfWindow?.refresh();
+  }
+
+  let shelfWindow;
+  let shelfRenderPending = false;
+
+  function mountShelfWindow(host, list, peer, batch, scrollTop) {
+    const region = host.querySelector('.shelf-window');
+    if (!region) return null;
+    const cards = region.firstElementChild;
+    const view = state.view;
+    const renderRange = (start, end) => list.slice(start, end).map((item, offset) =>
+      renderGalleryItem(item, start + offset, view, { peer, selected: batch.active ? batch.ids.has(item.id) : undefined })
+    ).join('');
+
+    let first = 0;
+    let last = 1;
+    let columns = 1;
+    let rowStep = 1;
+    let raf = 0;
+    cards.innerHTML = renderRange(first, last);
+
+    function update(targetScroll = host.scrollTop) {
+      if (!host.clientHeight || host.inert) return;
+      const regionTop = region.getBoundingClientRect().top - host.getBoundingClientRect().top + host.scrollTop;
+      const rowCount = Math.ceil(list.length / columns);
+      const viewportTop = Math.max(0, targetScroll - regionTop);
+      const startRow = Math.min(rowCount - 1, Math.max(0, Math.floor(viewportTop / rowStep) - 2));
+      const endRow = Math.min(rowCount, Math.ceil((viewportTop + host.clientHeight) / rowStep) + 2);
+      const start = startRow * columns;
+      const end = Math.min(endRow * columns, list.length);
+      region.style.paddingBlockStart = `${startRow * rowStep}px`;
+      region.style.paddingBlockEnd = `${(rowCount - endRow) * rowStep}px`;
+
+      if (start === first && end === last) return;
+      // Preserve overlapping cards, including a focused button or a loaded cover.
+      const keepStart = Math.max(start, first);
+      const keepEnd = Math.min(end, last);
+      if (keepStart >= keepEnd) {
+        cards.innerHTML = renderRange(start, end);
+      } else {
+        for (let i = first; i < keepStart; i++) cards.firstElementChild.remove();
+        for (let i = last; i > keepEnd; i--) cards.lastElementChild.remove();
+        if (start < keepStart) cards.insertAdjacentHTML('afterbegin', renderRange(start, keepStart));
+        if (end > keepEnd) cards.insertAdjacentHTML('beforeend', renderRange(keepEnd, end));
+      }
+      first = start;
+      last = end;
+      if (!peer) localCardsById = new Map(Array.from(cards.children, card => [card.dataset.itemId, card]));
+    }
+
+    function measure(targetScroll = host.scrollTop) {
+      if (!host.clientHeight || host.inert) return;
+      const style = getComputedStyle(cards);
+      columns = view === 'grid' ? style.gridTemplateColumns.split(' ').length : 1;
+      rowStep = Math.max(1, cards.firstElementChild.getBoundingClientRect().height + (parseFloat(style.rowGap) || 0));
+      update(targetScroll);
+    }
+
+    const refresh = () => {
+      if (!raf) raf = requestAnimationFrame(() => {
+        raf = 0;
+        update();
+      });
+    };
+    host.addEventListener('scroll', refresh, { passive: true });
+    const observer = new ResizeObserver(() => measure());
+    observer.observe(host);
+    cards.onkeydown = e => {
+      if (e.key !== 'Tab') return;
+      const direction = e.shiftKey ? -1 : 1;
+      const card = direction < 0 ? cards.firstElementChild : cards.lastElementChild;
+      const controls = card.querySelectorAll('button');
+      if (e.target !== (direction < 0 ? controls[0] : controls[controls.length - 1])) return;
+      const index = direction < 0 ? first - 1 : last;
+      if (index < 0 || index >= list.length) return;
+      e.preventDefault();
+      const top = region.getBoundingClientRect().top - host.getBoundingClientRect().top + host.scrollTop;
+      host.scrollTop = top + Math.floor(index / columns) * rowStep;
+      update();
+      const next = cards.querySelector(`[data-index="${index}"]`).querySelectorAll('button');
+      (direction < 0 ? next[next.length - 1] : next[0]).focus({ preventScroll: true });
+    };
+    if (!peer) localCardsById.set(list[0].id, cards.firstElementChild);
+    measure(scrollTop);
+    return {
+      refresh,
+      measure,
+      close() {
+        cancelAnimationFrame(raf);
+        observer.disconnect();
+        host.removeEventListener('scroll', refresh);
+      }
+    };
+  }
+
+  function setBatchCardSelected(card, selected) {
+    card.dataset.selected = selected;
+    card.querySelectorAll('[aria-pressed]').forEach(button => button.setAttribute('aria-pressed', String(selected)));
+  }
+
+  function updateBatchToolbar(toolbar, batch, count) {
+    toolbar.querySelector('[role="status"]').textContent = `已选 ${batch.ids.size} 项`;
+    const all = toolbar.querySelector('[data-shelf-action="batch-all"]');
+    all.textContent = count && batch.ids.size === count ? '取消全选' : '全选';
+    all.disabled = !count || batch.busy;
+    toolbar.querySelectorAll('button:not([data-shelf-action="batch-all"])')
+      .forEach(button => { button.disabled = batch.busy || !batch.ids.size; });
   }
 
   function renderBookshelf() {
     const host = $('#tab-bookshelf');
-    if (host.inert) return;
+    if (host.inert) {
+      shelfRenderPending = true;
+      return;
+    }
+    shelfRenderPending = false;
     const scrollTop = host.scrollTop;
+    shelfWindow?.close();
+    shelfWindow = null;
     const peer = getActivePeer();
     const items = peer ? state.remoteCatalog : state.catalog;
     const query = state.searchQuery.trim().toLowerCase();
@@ -1051,7 +1373,6 @@
     const batch = state.batch;
     const visibleIds = new Set(list.map(item => item.id));
     for (const id of batch.ids) if (!visibleIds.has(id)) batch.ids.delete(id);
-    const allSelected = !!list.length && batch.ids.size === list.length;
     const batchDisabled = batch.busy || !batch.ids.size ? 'disabled' : '';
 
     const folders = [...new Set([...(peer ? [] : state.folders), ...items.map(folderName), state.folderFilter])].filter(Boolean);
@@ -1066,10 +1387,12 @@
         : peer
           ? shelfEmpty('这个仓库还是空的', '设备共享的文件会显示在这里。', 'folder')
           : shelfEmpty('添置你的第一本书', '把文件拖到窗口，或导入 PDF、小说、漫画、视频和其他文档。', 'library', `<button class="btn primary" data-shelf-action="import">${icon('plus', 16)} 导入文件</button>`)
-      : `<div class="${gridView ? 'book-grid' : 'book-list'}">
-          ${gridView ? '' : '<div class="shelf-row list-heading" aria-hidden="true"><span>名称</span><span>文件夹</span><span>格式</span><span>大小</span><span>进度</span><span></span></div>'}
-          ${list.map((item, i) => renderGalleryItem(item, i, state.view, { peer, selected: batch.active ? batch.ids.has(item.id) : undefined })).join('')}
-        </div>`;
+      : gridView
+        ? '<div class="shelf-window"><div class="book-grid shelf-mounted"></div></div>'
+        : `<div class="book-list">
+            <div class="shelf-row list-heading" aria-hidden="true"><span>名称</span><span>文件夹</span><span>格式</span><span>大小</span><span>进度</span><span></span></div>
+            <div class="shelf-window"><div class="shelf-mounted"></div></div>
+          </div>`;
 
     host.innerHTML = `
       <div class="shelf-filter">
@@ -1094,26 +1417,29 @@
       </div>
       ${batch.active ? `<div class="shelf-batch" role="group" aria-label="批量操作">
         <span role="status">已选 ${batch.ids.size} 项</span>
-        <button class="btn sm" data-shelf-action="batch-all" ${!list.length || batch.busy ? 'disabled' : ''}>${allSelected ? '取消全选' : '全选'}</button>
+        <button class="btn sm" data-shelf-action="batch-all">全选</button>
         ${peer ? `<button class="btn sm primary" data-shelf-action="batch-download" ${batchDisabled}>${icon('download', 15)} 批量下载保存到电脑</button>` : `
           <button class="btn sm" data-shelf-action="batch-folder" ${batchDisabled}>${icon('folder', 15)} 批量移动文件夹</button>
           <button class="btn sm" data-shelf-action="batch-push" ${batchDisabled}>${icon('smartphone', 15)} 批量推送到手机</button>
           <button class="btn sm danger" data-shelf-action="batch-delete" ${batchDisabled}>${icon('trash', 15)} 批量删除</button>`}
       </div>` : ''}
       ${collection}`;
-    localCardsById = !peer
-      ? new Map(Array.from(host.querySelectorAll('[data-item-id]'), card => [card.dataset.itemId, card]))
-      : new Map();
+    localCardsById = new Map();
     updateShelfResume();
+    shelfWindow = mountShelfWindow(host, list, peer, batch, scrollTop);
+    const toolbar = host.querySelector('.shelf-batch');
+    if (toolbar) updateBatchToolbar(toolbar, batch, list.length);
 
     host.onclick = e => {
       const button = e.target.closest('button');
-      const item = list[Number(e.target.closest('[data-index]')?.dataset.index)];
+      const card = e.target.closest('[data-index]');
+      const item = list[Number(card?.dataset.index)];
       if (batch.active && item) {
         if (batch.busy) return;
-        if (batch.ids.has(item.id)) batch.ids.delete(item.id);
-        else batch.ids.add(item.id);
-        renderBookshelf();
+        const selected = !batch.ids.delete(item.id);
+        if (selected) batch.ids.add(item.id);
+        setBatchCardSelected(card, selected);
+        updateBatchToolbar(toolbar, batch, list.length);
         return;
       }
       if (!button) return;
@@ -1139,10 +1465,13 @@
         return;
       }
       switch (button.dataset.shelfAction) {
-        case 'batch-all':
-          batch.ids = allSelected ? new Set() : visibleIds;
-          renderBookshelf();
+        case 'batch-all': {
+          const selected = batch.ids.size !== list.length;
+          batch.ids = selected ? new Set(visibleIds) : new Set();
+          host.querySelectorAll('[data-selected]').forEach(card => setBatchCardSelected(card, selected));
+          updateBatchToolbar(toolbar, batch, list.length);
           break;
+        }
         case 'batch-folder': openBatchFolder(batch, [...batch.ids]); break;
         case 'batch-push': openPhonePush([...batch.ids], ids => clearBatchItems(batch, ids)); break;
         case 'batch-delete': runShelfBatch(batch, 'delete', [...batch.ids]); break;
@@ -2382,16 +2711,110 @@
   }
 
   /* =======================================================================
-     TAB 3 · ZERO-KNOWLEDGE PRIVACY VAULT (WebCrypto MRV1 AES-256-GCM)
+     TAB 3 · ZERO-KNOWLEDGE PRIVACY VAULT (WebCrypto MRV2/MRV1 AES-256-GCM)
      ======================================================================= */
+  function postVaultSwMessage(msg) {
+    if (!navigator.serviceWorker) return Promise.resolve();
+    return navigator.serviceWorker.getRegistration('/').then(reg => {
+      const target = reg?.active || navigator.serviceWorker.controller;
+      if (!target) return;
+      return new Promise(resolve => {
+        const ch = new MessageChannel();
+        ch.port1.onmessage = () => resolve();
+        setTimeout(resolve, 600);
+        target.postMessage(msg, [ch.port2]);
+      });
+    }).catch(() => {});
+  }
+
+  async function ensureVaultServiceWorker() {
+    if (!navigator.serviceWorker) return null;
+    const reg = await navigator.serviceWorker.register('/vault-sw.js', { scope: '/' });
+    await navigator.serviceWorker.ready;
+    return reg.active || navigator.serviceWorker.controller;
+  }
+
+  function clearVaultIdleTimer() {
+    if (state.vault.idleTimer) {
+      clearTimeout(state.vault.idleTimer);
+      state.vault.idleTimer = null;
+    }
+  }
+
+  function resetVaultIdleTimer() {
+    clearVaultIdleTimer();
+    if (!state.vault.key && !state.vault.activeReaderClose) return;
+    const ms = Math.max(1, Number(state.vault.idleMin || 5)) * 60 * 1000;
+    state.vault.idleTimer = setTimeout(() => {
+      if (!state.vault.key && !state.vault.activeReaderClose) return;
+      if (typeof state.vault.activeReaderClose === 'function') {
+        try { state.vault.activeReaderClose(); } catch {}
+      }
+      clearVaultSession();
+      if (state.tab === 'vault') renderVaultTab();
+      toast('私密空间已超时自动锁定');
+    }, ms);
+  }
+
+  let vaultActivityLast = 0;
+  function onVaultUserActivity() {
+    if (!state.vault.key && !state.vault.activeReaderClose) return;
+    const now = Date.now();
+    if (now - vaultActivityLast < 2000) return;
+    vaultActivityLast = now;
+    resetVaultIdleTimer();
+  }
+  window.addEventListener('pointerdown', onVaultUserActivity, { passive: true });
+  window.addEventListener('keydown', onVaultUserActivity, { passive: true });
+  window.addEventListener('wheel', onVaultUserActivity, { passive: true });
+
   async function loadVaultTab() {
     try {
       state.vault.config = await api('/api/vault/config');
       const key = state.vault.key;
       if (key) {
+        const C = window.MyReaderVaultCrypto;
         const list = await api(`/api/vault/items?decoy=${state.vault.isDecoy ? 1 : 0}`);
         if (key === state.vault.key) {
-          state.vault.items = list.items || [];
+          const rawItems = list.items || [];
+          const resolvedItems = [];
+          const migrations = [];
+          for (const it of rawItems) {
+            if (it.encMeta) {
+              try {
+                const meta = await C.decryptMetadata(it.encMeta, key);
+                resolvedItems.push({
+                  ...it,
+                  title: meta.title || it.title || '加密文件',
+                  fileName: meta.fileName || '',
+                  mediaType: meta.mediaType || 'PDF',
+                  originalSize: Number(meta.originalSize ?? it.encryptedSizeBytes ?? 0),
+                  fileSizeBytes: Number(meta.originalSize ?? it.encryptedSizeBytes ?? 0)
+                });
+              } catch {
+                resolvedItems.push({ ...it, title: '元数据解密失败' });
+              }
+            } else {
+              resolvedItems.push(it);
+              try {
+                const encMeta = await C.encryptMetadata({
+                  title: it.title || '加密文件',
+                  fileName: it.fileName || '',
+                  mediaType: it.mediaType || 'PDF',
+                  originalSize: Number(it.originalSize ?? it.fileSizeBytes ?? it.encryptedSizeBytes ?? 0)
+                }, key);
+                migrations.push({ id: it.id, encMeta });
+              } catch {}
+            }
+          }
+          if (migrations.length && key === state.vault.key) {
+            api('/api/vault/migrate-meta', {
+              method: 'POST',
+              body: JSON.stringify({ items: migrations })
+            }).catch(() => {});
+          }
+          state.vault.items = resolvedItems;
+          resetVaultIdleTimer();
           const ids = new Set(state.vault.items.map(it => it.id));
           for (const [id, url] of state.vault.thumbUrls) {
             if (ids.has(id)) continue;
@@ -2409,9 +2832,13 @@
 
   let vaultThumbObserver;
   function clearVaultSession() {
+    clearVaultIdleTimer();
+    state.vault.activeReaderClose = null;
     Object.assign(state.vault, { key: null, items: [] });
     state.vault.thumbUrls.forEach(url => URL.revokeObjectURL(url));
     state.vault.thumbUrls.clear();
+    postVaultSwMessage({ type: 'VAULT_LOCK' });
+    api('/api/vault/lock', { method: 'POST', body: '{}' }).catch(() => {});
   }
 
   function renderVaultTab() {
@@ -2432,7 +2859,9 @@
             <button type="submit" class="btn primary">${icon(setup ? 'lock' : 'unlock', 17)} ${setup ? '创建加密空间' : '解锁'}</button>
             <span class="vault-technology">${icon('shield', 13)} 本机加密 · AES-256-GCM</span>
           </form>
+          <button class="btn sm" data-lan-vault>打开已配对设备的私密空间</button>
         </div>`;
+      host.querySelector('[data-lan-vault]').onclick = openLanVaultModal;
       host.querySelector('form').onsubmit = async e => {
         e.preventDefault();
         const form = e.currentTarget;
@@ -2486,14 +2915,28 @@
       <div class="vault-toolbar">
         <span class="vault-status">${icon('shield', 20)} <strong>已解锁</strong><span>${items.length} 项加密内容</span></span>
         <div class="filter-actions">
+          <label class="muted" style="display:inline-flex;align-items:center;gap:6px;">自动锁定
+            <select id="vault-idle-sel" class="select-input" aria-label="空闲自动锁定时间">
+              ${[1, 5, 15].map(m => `<option value="${m}" ${state.vault.idleMin === m ? 'selected' : ''}>${m} 分钟</option>`).join('')}
+            </select>
+          </label>
           <button class="btn primary" id="vault-add-btn">${icon('plus', 17)} 加密导入</button>
           <input id="vault-file-input" type="file" multiple hidden />
           <button class="btn" id="vault-lock-btn">${icon('lock', 16)} 锁定</button>
+          <button class="btn sm" data-lan-vault>对端私密空间</button>
         </div>
       </div>
       ${items.length ? `<div class="book-grid">${items.map((it, i) =>
         renderGalleryItem(it, i, 'grid', { vaulted: true, thumb: thumbUrls.get(it.id) || '' })).join('')}</div>`
         : shelfEmpty('私密空间还是空的', '导入需要在本机加密保存的文件。', 'shield')}`;
+
+    host.querySelector('#vault-idle-sel').onchange = (e) => {
+      state.vault.idleMin = Number(e.target.value) || 5;
+      try { localStorage.setItem('myreader.vaultIdleMin', String(state.vault.idleMin)); } catch {}
+      resetVaultIdleTimer();
+      toast(`已设置空闲 ${state.vault.idleMin} 分钟自动锁定`);
+    };
+    host.querySelector('[data-lan-vault]').onclick = openLanVaultModal;
 
     host.querySelector('#vault-lock-btn').onclick = () => {
       clearVaultSession();
@@ -2512,20 +2955,30 @@
       try {
         for (const f of files) {
           if (key !== state.vault.key) break;
+          resetVaultIdleTimer();
           const ext = (f.name.split('.').pop() || '').toLowerCase();
-          const mediaType = ['mp4', 'mkv', 'webm', 'mov'].includes(ext) ? 'VIDEO'
-            : ['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(ext) ? 'IMAGE'
-            : ['txt', 'epub'].includes(ext) ? 'TEXT' : 'PDF';
+          const mediaType = ['mp4', 'mkv', 'webm', 'mov', 'm4v', 'avi'].includes(ext) ? 'VIDEO'
+            : ['mp3', 'm4b', 'm4a', 'ogg', 'wav', 'flac', 'aac'].includes(ext) ? 'AUDIO'
+            : ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'avif'].includes(ext) ? 'IMAGE'
+            : ext === 'epub' ? 'EPUB'
+            : ext === 'docx' ? 'WORD'
+            : ext === 'pptx' ? 'PPT'
+            : ['cbz', 'cbr', 'cb7', 'zip'].includes(ext) ? 'COMIC'
+            : ['txt', 'md', 'log', 'json', 'csv'].includes(ext) ? 'TEXT'
+            : 'PDF';
           const encBlob = await C.encryptBlob(f, key);
           if (key !== state.vault.key) break;
+          const encMeta = await C.encryptMetadata({
+            title: f.name.replace(/\.[^.]+$/, '') || f.name,
+            fileName: f.name,
+            mediaType,
+            originalSize: f.size
+          }, key);
           const res = await fetch('/api/vault/upload', {
             method: 'POST',
             headers: {
-              'X-File-Name': encodeURIComponent(f.name),
-              'X-Title': encodeURIComponent(f.name.replace(/\.[^.]+$/, '')),
-              'X-Media-Type': mediaType,
+              'X-Encrypted-Meta': encMeta,
               'X-Is-Decoy': isDecoy ? '1' : '0',
-              'X-Original-Size': String(f.size),
               'Content-Type': 'application/octet-stream'
             },
             body: encBlob
@@ -2595,24 +3048,285 @@
     } catch {}
   }
 
-  async function openVaultItem(item, key) {
-    toast('正在解密文件…');
-    try {
-      const res = await fetch(`/api/vault/blob/${encodeURIComponent(item.id)}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const mime = { VIDEO: 'video/mp4', PDF: 'application/pdf', IMAGE: 'image/jpeg', TEXT: 'text/plain;charset=utf-8' };
-      const blob = await window.MyReaderVaultCrypto.decryptArrayBuffer(await res.arrayBuffer(), key, mime[item.mediaType]);
-      if (key !== state.vault.key) return;
-      if (item.mediaType === 'TEXT') {
-        const text = await blob.text();
-        if (key === state.vault.key) openModal(item.title, `<div class="reading-excerpt">${esc(text)}</div>`);
-      } else {
-        const url = URL.createObjectURL(blob);
-        openItem(item, url, () => URL.revokeObjectURL(url));
+  function vaultPreviewApiType(mediaType) {
+    const norm = normalizeMediaType(mediaType);
+    if (norm === 'DOCX') return 'WORD';
+    if (norm === 'PPTX') return 'PPT';
+    return norm;
+  }
+
+  function guessVaultVideoMime(fileName = '') {
+    const ext = String(fileName).split('.').pop()?.toLowerCase();
+    if (ext === 'webm') return 'video/webm';
+    if (ext === 'mkv') return 'video/x-matroska';
+    if (ext === 'mov') return 'video/quicktime';
+    if (ext === 'mp3') return 'audio/mpeg';
+    if (ext === 'm4b' || ext === 'm4a') return 'audio/mp4';
+    if (ext === 'ogg') return 'audio/ogg';
+    if (ext === 'wav') return 'audio/wav';
+    if (ext === 'flac') return 'audio/flac';
+    return 'video/mp4';
+  }
+
+  function bindVaultReaderClose(item) {
+    state.vault.activeReaderClose = () => {
+      const overlay = $('#reader-overlay');
+      const backBtn = overlay?.querySelector('[id$="-back"]');
+      if (backBtn) backBtn.click();
+      else if (overlay && !overlay.classList.contains('hidden')) {
+        overlay.classList.add('hidden');
+        overlay.innerHTML = '';
       }
+    };
+    return { ...item, vaulted: true };
+  }
+
+  async function openVaultItem(item, key) {
+    const C = window.MyReaderVaultCrypto;
+    const type = normalizeMediaType(item.mediaType);
+    const blobUrl = `/api/vault/blob/${encodeURIComponent(item.id)}`;
+    resetVaultIdleTimer();
+
+    try {
+      if (type === 'VIDEO' || type === 'AUDIO') {
+        let swWorker = null;
+        try {
+          swWorker = await ensureVaultServiceWorker();
+        } catch {}
+        if (swWorker) {
+          const header = await C.fetchHeader(blobUrl);
+          if (key !== state.vault.key) return;
+          const mimeType = guessVaultVideoMime(item.fileName || item.title);
+          await postVaultSwMessage({
+            type: 'REGISTER_STREAM',
+            itemId: item.id,
+            key,
+            blobUrl,
+            header,
+            mimeType
+          });
+          if (key !== state.vault.key) {
+            postVaultSwMessage({ type: 'UNREGISTER_STREAM', itemId: item.id });
+            return;
+          }
+          const vItem = bindVaultReaderClose(item);
+          openItem(vItem, `/vault-stream/${encodeURIComponent(item.id)}`, () => {
+            state.vault.activeReaderClose = null;
+            postVaultSwMessage({ type: 'UNREGISTER_STREAM', itemId: item.id });
+          });
+          return;
+        }
+        const rawSize = Number(item.fileSizeBytes || item.encryptedSizeBytes || 0);
+        if (rawSize > 64 * 1024 * 1024) {
+          toast('当前浏览器不支持 Service Worker 流式解密，无法播放超大加密视频');
+          return;
+        }
+      }
+
+      if (type === 'EPUB' || type === 'DOCX' || type === 'PPTX' || type === 'COMIC' || type === 'TEXT') {
+        toast('正在流式解密文档…');
+        const previewType = vaultPreviewApiType(item.mediaType);
+        const fallbackExt = { EPUB: '.epub', WORD: '.docx', PPT: '.pptx', COMIC: '.cbz', TEXT: '.txt' }[previewType] || '.txt';
+        const fileName = item.fileName || `${item.title || 'preview'}${fallbackExt}`;
+        const chunkCap = 900 * 1024;
+        let sessionId = null;
+        let bufferParts = [];
+        let bufferBytes = 0;
+        let sentOffset = 0;
+
+        const flushPreviewBuffer = async (totalSize) => {
+          if (!bufferBytes && sessionId) return;
+          const combined = new Uint8Array(bufferBytes);
+          let pos = 0;
+          for (const part of bufferParts) {
+            combined.set(part, pos);
+            pos += part.length;
+          }
+          bufferParts = [];
+          bufferBytes = 0;
+          if (!sessionId) {
+            const res = await fetch('/api/vault/preview-session', {
+              method: 'POST',
+              headers: {
+                'X-Media-Type': previewType,
+                'X-File-Name': encodeURIComponent(fileName),
+                'X-Total-Size': String(totalSize),
+                'Content-Type': 'application/octet-stream'
+              },
+              body: combined
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = await res.json();
+            sessionId = data.sessionId;
+          } else {
+            const res = await fetch(`/api/vault/preview-session/${encodeURIComponent(sessionId)}`, {
+              method: 'POST',
+              headers: {
+                'X-Offset': String(sentOffset),
+                'Content-Type': 'application/octet-stream'
+              },
+              body: combined
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          }
+          sentOffset += combined.length;
+        };
+
+        try {
+          await C.decryptChunkedToCallback(blobUrl, key, async (plain, _offset, totalSize) => {
+            if (key !== state.vault.key) throw new Error('私密空间已锁定');
+            bufferParts.push(plain);
+            bufferBytes += plain.length;
+            if (bufferBytes >= chunkCap) {
+              await flushPreviewBuffer(totalSize);
+            }
+          });
+          if (key !== state.vault.key) {
+            if (sessionId) api(`/api/vault/preview-session/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }).catch(() => {});
+            return;
+          }
+          const hdrTotal = sentOffset + bufferBytes;
+          await flushPreviewBuffer(hdrTotal);
+        } catch (err) {
+          if (sessionId) api(`/api/vault/preview-session/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }).catch(() => {});
+          throw err;
+        }
+
+        const vItem = bindVaultReaderClose({ ...item, vaultPreviewSessionId: sessionId });
+        openItem(vItem, null, () => {
+          state.vault.activeReaderClose = null;
+          api(`/api/vault/preview-session/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }).catch(() => {});
+        });
+        return;
+      }
+
+      toast('正在解密文件…');
+      const parts = [];
+      await C.decryptChunkedToCallback(blobUrl, key, (plain) => {
+        if (key !== state.vault.key) throw new Error('私密空间已锁定');
+        parts.push(plain);
+      });
+      if (key !== state.vault.key) return;
+      const mime = { VIDEO: 'video/mp4', PDF: 'application/pdf', IMAGE: 'image/jpeg' };
+      const blob = new Blob(parts, { type: mime[type] || 'application/octet-stream' });
+      const url = URL.createObjectURL(blob);
+      const vItem = bindVaultReaderClose(item);
+      openItem(vItem, url, () => {
+        state.vault.activeReaderClose = null;
+        URL.revokeObjectURL(url);
+      });
     } catch (err) {
       toast(`解密失败：${err.message}`);
     }
+  }
+
+  function openLanVaultModal() {
+    const peers = state.lanPeers.filter(peer => peer.paired && !peer.isPcHost);
+    if (!peers.length) { toast('请先配对手机，并在手机上开启私密空间局域网共享。'); return; }
+    openModal('对端私密空间', `
+      <form class="vault-form"><label>设备<select name="peer" class="select-input">
+        ${peers.map((peer, i) => `<option value="${i}">${esc(peer.deviceName || peer.host)}</option>`).join('')}
+        </select></label>
+        <label>共享口令<input type="password" class="text-input" name="passphrase" required minlength="4" autocomplete="off" /></label>
+        <button class="btn primary" type="submit">读取目录</button></form>
+      <p class="muted" role="status"></p><div data-remote-vault-items></div>`, modal => {
+      const form = modal.querySelector('form');
+      const status = modal.querySelector('[role="status"]');
+      const list = modal.querySelector('[data-remote-vault-items]');
+      const C = window.MyReaderVaultCrypto;
+      let session, expiry;
+      function lockCatalog() {
+        session = null;
+        list.replaceChildren();
+      }
+      form.elements.peer.onchange = lockCatalog;
+      form.onsubmit = async event => {
+        event.preventDefault();
+        const submit = form.querySelector('button');
+        const address = peerAddress(peers[Number(form.elements.peer.value)]);
+        const passphrase = form.elements.passphrase.value;
+        form.elements.passphrase.value = '';
+        lockCatalog();
+        submit.disabled = true;
+        form.elements.peer.disabled = true;
+        status.textContent = '正在读取加密共享目录…';
+        try {
+          const keys = await C.deriveLanKeys(passphrase);
+          const headers = await C.lanAuthHeaders(keys.authKey, '/api/vault/catalog');
+          const items = await api(`/api/lan/vault/catalog?${new URLSearchParams(address)}`, { headers });
+          if (!Array.isArray(items)) throw new Error('无效的设备目录');
+          if (!modal.isConnected) return;
+          session = { keys, address, items };
+          clearTimeout(expiry);
+          expiry = setTimeout(lockCatalog, 5 * 60 * 1000);
+          status.textContent = items.length ? '' : '没有共享的文件';
+          const supported = new Set(['VIDEO', 'PDF', 'IMAGE']);
+          list.innerHTML = items.map((item, i) => `<div class="list-row">
+            <strong>${esc(item.title)}</strong><button type="button" class="btn sm" data-remote-vault="${i}"
+              ${supported.has(normalizeMediaType(item.mediaType)) ? '' : 'disabled'}>
+              ${supported.has(normalizeMediaType(item.mediaType)) ? '解密预览' : '此格式暂不可预览'}</button></div>`).join('');
+        } catch (err) { status.textContent = err.message; }
+        finally { submit.disabled = false; form.elements.peer.disabled = false; }
+      };
+      list.onclick = async event => {
+        const button = event.target.closest('[data-remote-vault]');
+        if (!button || !session) return;
+        const active = session;
+        const item = active.items[Number(button.dataset.remoteVault)];
+        const { address, keys } = active;
+        const type = normalizeMediaType(item.mediaType);
+        const itemId = crypto.randomUUID();
+        const lanAuth = { authKey: keys.authKey, path: `/api/vault/file/${encodeURIComponent(item.id)}` };
+        const blobUrl = `/api/lan/vault/file?${new URLSearchParams({ ...address, itemId: item.id })}`;
+        button.disabled = true;
+        status.textContent = '正在解密…';
+        try {
+          const header = await C.fetchHeader(blobUrl, lanAuth);
+          if (type === 'VIDEO' || type === 'AUDIO') {
+            if (!await ensureVaultServiceWorker()) throw new Error('当前浏览器无法流式解密');
+            if (!modal.isConnected || session !== active) return;
+            const mimeType = guessVaultVideoMime(item.title);
+            await postVaultSwMessage({ type: 'REGISTER_STREAM', itemId, key: keys.key,
+              blobUrl, header, mimeType, lanAuth });
+            if (!modal.isConnected || session !== active) {
+              postVaultSwMessage({ type: 'UNREGISTER_STREAM', itemId });
+              return;
+            }
+            lockCatalog();
+            clearTimeout(expiry);
+            closeModal();
+            const streamItem = bindVaultReaderClose({ ...item, id: itemId });
+            resetVaultIdleTimer();
+            openItem(streamItem, `/vault-stream/${itemId}`, () => {
+              state.vault.activeReaderClose = null;
+              resetVaultIdleTimer();
+              postVaultSwMessage({ type: 'UNREGISTER_STREAM', itemId });
+            });
+            return;
+          }
+          if (header.plaintextLength > 128 * 1024 * 1024) throw new Error('此文件超过 128 MiB 内存预览限制');
+          const parts = [];
+          await C.decryptChunkedToCallback(blobUrl, keys.key, plain => {
+            if (!modal.isConnected || session !== active) throw new Error('预览已关闭');
+            parts.push(plain);
+          }, null, lanAuth);
+          if (!modal.isConnected || session !== active) return;
+          const mime = type === 'PDF' ? 'application/pdf' : 'image/jpeg';
+          const url = URL.createObjectURL(new Blob(parts, { type: mime }));
+          lockCatalog();
+          clearTimeout(expiry);
+          closeModal();
+          const privateItem = bindVaultReaderClose({ ...item, id: itemId });
+          resetVaultIdleTimer();
+          openItem(privateItem, url, () => {
+            state.vault.activeReaderClose = null;
+            resetVaultIdleTimer();
+            URL.revokeObjectURL(url);
+          });
+        } catch (err) { status.textContent = err.message; }
+        finally { button.disabled = false; }
+      };
+    });
   }
 
 
@@ -2653,6 +3367,139 @@
     return /^#[0-9a-f]{6}$/i.test(color) ? color : 'var(--accent)';
   }
 
+  function openRemoteLibrariesModal() {
+    openModal('WebDAV 与 OPDS 书库', `
+      <div class="filter-actions"><select class="select-input" data-remote-source aria-label="远程书库"></select>
+        <button class="btn sm" data-remote-browse>浏览</button>
+        <button class="btn sm" data-remote-cache>已缓存</button>
+        <button class="btn sm" data-remote-remove>移除</button></div>
+      <details><summary>添加或编辑书库</summary>
+        <form class="vault-form">
+          <label>协议<select name="type" class="select-input"><option value="webdav">WebDAV</option><option value="opds">OPDS</option></select></label>
+          <label>名称<input class="text-input" name="name" /></label>
+          <label>地址<input class="text-input" type="url" name="url" placeholder="https://…" required /></label>
+          <label>用户名<input class="text-input" name="username" autocomplete="username" /></label>
+          <label>密码<input class="text-input" type="password" name="password" autocomplete="current-password" /></label>
+          <div class="filter-actions"><button class="btn sm" type="button" data-remote-edit>编辑所选书库</button>
+            <button class="btn sm" type="button" data-remote-new>新建</button>
+            <button class="btn primary" type="submit">保存书库</button></div>
+        </form>
+      </details>
+      <div class="filter-actions"><button class="btn sm" data-remote-back hidden>返回上一级</button><span class="muted" role="status"></span></div>
+      <div data-remote-entries></div>`, modal => {
+      const select = modal.querySelector('[data-remote-source]');
+      const list = modal.querySelector('[data-remote-entries]');
+      const status = modal.querySelector('[role="status"]');
+      const browseButton = modal.querySelector('[data-remote-browse]');
+      const removeButton = modal.querySelector('[data-remote-remove]');
+      const back = modal.querySelector('[data-remote-back]');
+      const form = modal.querySelector('form');
+      const details = modal.querySelector('details');
+      let sources = [], history = [], editId = null, generation = 0;
+      const request = (action, body) => api(`/api/remote-libraries/${action}`, { method: 'POST', body: JSON.stringify(body) });
+
+      async function loadSources(current = select.value) {
+        const data = await api('/api/remote-libraries');
+        sources = data.sources;
+        select.innerHTML = sources.map(source => `<option value="${esc(source.id)}">${esc(source.name)}</option>`).join('');
+        if (sources.some(source => source.id === current)) select.value = current;
+        browseButton.disabled = removeButton.disabled = !sources.length;
+        if (!sources.length) details.open = true;
+        return data.cached;
+      }
+
+      async function browse(url, remember = false) {
+        const current = ++generation;
+        list.replaceChildren();
+        status.textContent = '正在读取书库…';
+        try {
+          const result = await request('browse', { id: select.value, url });
+          if (current !== generation || !modal.isConnected) return;
+          if (remember) history.push(result.location);
+          back.hidden = history.length < 2;
+          status.textContent = result.items.length ? '' : '当前目录没有可打开的文件';
+          list.innerHTML = result.items.map((entry, i) => `<div class="list-row">
+            <strong>${esc(entry.title)}</strong><button type="button" class="btn sm" data-entry="${i}">
+            ${entry.kind === 'folder' ? '打开目录' : '缓存并阅读'}</button></div>`).join('');
+          list.onclick = async event => {
+            const button = event.target.closest('[data-entry]');
+            if (!button) return;
+            const entry = result.items[Number(button.dataset.entry)];
+            if (entry.kind === 'folder') return browse(entry.url, true);
+            button.disabled = true;
+            status.textContent = '正在下载到本机书库…';
+            try {
+              const item = await request('cache', { id: select.value, url: entry.url, title: entry.title });
+              if (!modal.isConnected || current !== generation) return;
+              closeModal();
+              openItem(item);
+            } catch (err) { status.textContent = err.message; }
+            finally { button.disabled = false; }
+          };
+        } catch (err) {
+          if (current === generation) status.textContent = err.message;
+        }
+      }
+
+      function resetBrowse() {
+        ++generation;
+        history = [];
+        back.hidden = true;
+        list.replaceChildren();
+      }
+      select.onchange = () => { resetBrowse(); status.textContent = ''; };
+      browseButton.onclick = () => { resetBrowse(); browse(undefined, true); };
+      back.onclick = () => { history.pop(); browse(history.at(-1)); };
+      modal.querySelector('[data-remote-edit]').onclick = () => {
+        const source = sources.find(entry => entry.id === select.value);
+        if (!source) return;
+        editId = source.id;
+        for (const field of ['type', 'name', 'url', 'username']) form.elements[field].value = source[field];
+        form.elements.password.value = '';
+        status.textContent = `正在编辑 ${source.name}`;
+      };
+      modal.querySelector('[data-remote-new]').onclick = () => { form.reset(); editId = null; status.textContent = ''; };
+      removeButton.onclick = async () => {
+        if (!select.value || !confirm('移除这个远程书库配置？已缓存的文件仍可从本机书库打开。')) return;
+        try {
+          await request('remove', { id: select.value });
+          if (editId === select.value) { editId = null; form.reset(); }
+          resetBrowse();
+          await loadSources();
+          status.textContent = '已移除书库配置';
+        } catch (err) { status.textContent = err.message; }
+      };
+      modal.querySelector('[data-remote-cache]').onclick = async () => {
+        resetBrowse();
+        const current = generation;
+        try {
+          const items = await loadSources();
+          if (current !== generation || !modal.isConnected) return;
+          status.textContent = items.length ? '可离线阅读' : '还没有缓存的文件';
+          list.innerHTML = items.map((item, i) => `<div class="list-row">
+            <strong>${esc(item.title)}</strong><button class="btn sm" data-cached="${i}">阅读</button></div>`).join('');
+          list.onclick = event => {
+            const button = event.target.closest('[data-cached]');
+            if (button) { closeModal(); openItem(items[Number(button.dataset.cached)]); }
+          };
+        } catch (err) { status.textContent = err.message; }
+      };
+      form.onsubmit = async event => {
+        event.preventDefault();
+        try {
+          const source = await request('save', { ...Object.fromEntries(new FormData(form)), id: editId || '' });
+          await loadSources(source.id);
+          editId = null;
+          form.reset();
+          details.open = false;
+          resetBrowse();
+          await browse(undefined, true);
+        } catch (err) { status.textContent = err.message; }
+      };
+      loadSources().catch(err => { status.textContent = err.message; });
+    });
+  }
+
   function renderToolsTab() {
     const host = $('#tab-tools');
     const st = state.storage;
@@ -2663,6 +3510,7 @@
       ['bookmark', '书签笔记与 Markdown 导出', '集中查找摘录、书签和阅读笔记', openNotesCenterModal],
       ['palette', '皮肤与动效工坊', '更换主题、强调色与阅读字号', openSkinStudioModal],
       ['activity', '后台任务中心', '查看压缩、转换与传输进度', openTasksModal],
+      ['book', 'WebDAV 与 OPDS 书库', '浏览远程目录并缓存离线阅读', openRemoteLibrariesModal],
       ['wifi', '局域网主机状态与配对', '连接设备并同步阅读进度', openLanModal]
     ];
     const activity = stats?.heatmap28?.length ? stats.heatmap28 : Array.from({ length: 28 }, () => ({}));
@@ -3340,6 +4188,7 @@
   let localCardsById = new Map();
   let libraryRoot = '';
   let libraryPollRunning = false;
+  let libraryPollPending = false;
 
   async function refreshLocalShelf() {
     const request = ++shelfRequest;
@@ -3379,7 +4228,11 @@
   }
 
   async function pollLibraryVersion() {
-    if (libraryPollRunning || (document.hidden && !document.hasFocus())) return;
+    if (document.hidden) return;
+    if (libraryPollRunning) {
+      libraryPollPending = true;
+      return;
+    }
     libraryPollRunning = true;
     try {
       const current = await api('/api/version');
@@ -3387,7 +4240,10 @@
       if (Number.isInteger(next) && (next !== libraryVersion || current.primaryDir !== libraryRoot)) {
         const prior = libraryVersion;
         const changedRoot = libraryRoot && current.primaryDir !== libraryRoot;
-        if (!await refreshLocalShelf()) return;
+        if (!await refreshLocalShelf()) {
+          libraryPollPending = true;
+          return;
+        }
         libraryVersion = next;
         libraryRoot = current.primaryDir;
         setStoragePath(current.primaryDir);
@@ -3409,8 +4265,14 @@
         await refreshShelfProgress();
       }
     } catch {
-      // The next visible poll retries without interrupting the current shelf.
-    } finally { libraryPollRunning = false; }
+      // The next change or reconnect retries without interrupting the current shelf.
+    } finally {
+      libraryPollRunning = false;
+      if (libraryPollPending) {
+        libraryPollPending = false;
+        pollLibraryVersion();
+      }
+    }
   }
 
   async function refreshHandoff() {
@@ -3449,6 +4311,111 @@
     }
   }
 
+  function startDesktopEvents() {
+    const kinds = ['library', 'progress', 'tasks', 'peers', 'handoff'];
+    const pending = new Set();
+    let stream;
+    let retryTimer;
+    let fallbackTimer;
+    let refreshTimer;
+    let delay = 1000;
+    let refreshing = false;
+
+    async function refresh() {
+      refreshTimer = undefined;
+      if (document.hidden || refreshing || !pending.size) return;
+      const changes = new Set(pending);
+      pending.clear();
+      refreshing = true;
+      const requests = [];
+      if (changes.has('library') || changes.has('progress')) requests.push(pollLibraryVersion());
+      if (changes.has('tasks')) requests.push(pollTasks());
+      if (changes.has('peers')) requests.push(refreshPeers().then(refreshHandoff));
+      else if (changes.has('handoff')) requests.push(refreshHandoff());
+      try {
+        await Promise.allSettled(requests);
+      } finally {
+        refreshing = false;
+        if (pending.size) queueRefresh([]);
+      }
+    }
+
+    function queueRefresh(changes, wait = 100) {
+      for (const kind of changes) pending.add(kind);
+      if (document.hidden || refreshing) return;
+      if (wait === 0) {
+        clearTimeout(refreshTimer);
+        refreshTimer = undefined;
+      }
+      refreshTimer ??= setTimeout(refresh, wait);
+    }
+
+    function scheduleFallback() {
+      fallbackTimer ??= setTimeout(() => {
+        fallbackTimer = undefined;
+        if (document.hidden || (stream && stream.readyState === EventSource.OPEN)) return;
+        queueRefresh(kinds, 0);
+        scheduleFallback();
+      }, 15000);
+    }
+
+    function connect() {
+      retryTimer = undefined;
+      if (document.hidden || stream) return;
+      if (typeof EventSource !== 'function') {
+        scheduleFallback();
+        return;
+      }
+      const next = new EventSource('/api/events');
+      stream = next;
+      next.onopen = () => {
+        if (next !== stream) return;
+        delay = 1000;
+        clearTimeout(fallbackTimer);
+        fallbackTimer = undefined;
+        queueRefresh(kinds, 0);
+      };
+      for (const kind of kinds) {
+        next.addEventListener(kind, () => {
+          if (next === stream) queueRefresh([kind]);
+        });
+      }
+      next.onerror = () => {
+        if (next !== stream) return;
+        next.close();
+        stream = undefined;
+        if (document.hidden) return;
+        retryTimer = setTimeout(connect, delay);
+        delay = Math.min(delay * 2, 30000);
+        scheduleFallback();
+      };
+    }
+
+    function suspend() {
+      clearTimeout(retryTimer);
+      clearTimeout(fallbackTimer);
+      clearTimeout(refreshTimer);
+      retryTimer = fallbackTimer = refreshTimer = undefined;
+      stream?.close();
+      stream = undefined;
+      delay = 1000;
+    }
+
+    function align() {
+      if (document.hidden) return;
+      queueRefresh(kinds, 0);
+      if (retryTimer === undefined) connect();
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) suspend();
+      else align();
+    });
+    window.addEventListener('focus', align);
+    window.addEventListener('pagehide', suspend);
+    window.addEventListener('pageshow', align);
+    connect();
+  }
 
   async function init() {
     document.querySelectorAll('[data-icon]').forEach(el => el.insertAdjacentHTML('afterbegin', icon(el.dataset.icon)));
@@ -3604,13 +4571,7 @@
     await refreshCatalog();
     if (state.tab === 'bookshelf' && !$('#tab-bookshelf').firstElementChild) renderBookshelf();
     await pollTasks();
-    setInterval(pollTasks, 1800);
-    setInterval(refreshPeers, 4000);
-    setInterval(refreshHandoff, 30000);
-    setInterval(pollLibraryVersion, 2500);
-    document.addEventListener('visibilitychange', pollLibraryVersion);
-    window.addEventListener('focus', pollLibraryVersion);
-    window.addEventListener('focus', refreshPeers);
+    startDesktopEvents();
   }
 
 

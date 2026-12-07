@@ -1,10 +1,12 @@
 """Reader, storage, and transfer engines for the MyReader PC Companion."""
 
 
+import atexit
 import base64
 import codecs
 import copy
 import html
+import hmac
 import io
 import ipaddress
 import json
@@ -13,6 +15,7 @@ import mmap
 import os
 import posixpath
 import re
+import secrets
 import shutil
 import socket
 import ssl
@@ -29,7 +32,7 @@ import warnings
 import xml.etree.ElementTree as ET
 import zlib
 from collections import OrderedDict, defaultdict
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -38,6 +41,7 @@ from hashlib import sha1
 from html.parser import HTMLParser
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
+from queue import Empty, Queue
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, quote_plus, unquote, urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -245,24 +249,357 @@ def _natural_key(name):
     return parts, name
 
 
+class _ComicHandlePool:
+    """Thread-safe bounded pool of open ZipFile handles keyed by file stat signature."""
+
+    def __init__(self, maxsize=8):
+        self.maxsize = max(1, int(maxsize))
+        self._lock = threading.RLock()
+        self._entries = OrderedDict()
+
+    def acquire(self, key):
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                self._entries.move_to_end(key)
+                return entry
+            source = _ImageZipSource(io.FileIO(key[0]))
+            try:
+                archive = ZipFile(source)
+                source.reading_directory = False
+            except Exception:
+                source.close()
+                raise
+            entry = (threading.RLock(), source, archive)
+            self._entries[key] = entry
+            evict = []
+            while len(self._entries) > self.maxsize:
+                _, victim = self._entries.popitem(last=False)
+                evict.append(victim)
+        for v_lock, v_src, v_arc in evict:
+            with v_lock:
+                try:
+                    v_arc.close()
+                finally:
+                    v_src.close()
+        return entry
+
+    @contextmanager
+    def open_archive(self, path):
+        key = _cache_key(Path(path).resolve())
+        entry_lock, _source, archive = self.acquire(key)
+        with entry_lock:
+            yield archive
+
+    def invalidate(self, path):
+        try:
+            target = Path(path).resolve()
+        except OSError:
+            target = Path(path)
+        with self._lock:
+            victims = [(k, self._entries.pop(k)) for k in list(self._entries) if k[0] == target]
+        for _k, (v_lock, v_src, v_arc) in victims:
+            with v_lock:
+                try:
+                    v_arc.close()
+                finally:
+                    v_src.close()
+
+    def close_for_root(self, root):
+        try:
+            root_path = Path(root).resolve()
+        except OSError:
+            root_path = Path(root)
+        with self._lock:
+            victims = [(k, self._entries.pop(k)) for k in list(self._entries) if k[0].is_relative_to(root_path)]
+        for _k, (v_lock, v_src, v_arc) in victims:
+            with v_lock:
+                try:
+                    v_arc.close()
+                finally:
+                    v_src.close()
+
+    def stats(self):
+        with self._lock:
+            return {"size": len(self._entries), "maxsize": self.maxsize}
+
+    def close_all(self):
+        with self._lock:
+            victims = list(self._entries.values())
+            self._entries.clear()
+        for v_lock, v_src, v_arc in victims:
+            with v_lock:
+                try:
+                    v_arc.close()
+                finally:
+                    v_src.close()
+
+
+_COMIC_ZIP_POOL = _ComicHandlePool(maxsize=8)
+atexit.register(_COMIC_ZIP_POOL.close_all)
+
+
+def _read_rar_vint(buf, pos):
+    val = 0
+    shift = 0
+    while pos < len(buf) and shift < 64:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+    raise ValueError("Invalid RAR vint")
+
+
+def _parse_stored_rar4(data):
+    """Parse uncompressed (method 0x30) entries from a RAR4 archive safely."""
+    pos = 7
+    entries = {}
+    while pos + 7 <= len(data):
+        head_crc, head_type, head_flags, head_size = struct.unpack_from("<HBHH", data, pos)
+        if head_size < 7 or pos + head_size > len(data):
+            break
+        if head_type == 0x7B:  # ENDARC
+            break
+        if head_type == 0x74:  # FILE_HEAD
+            if pos + 32 > len(data):
+                break
+            pack_size, unp_size = struct.unpack_from("<II", data, pos + 7)
+            method = data[pos + 25]
+            name_size = struct.unpack_from("<H", data, pos + 26)[0]
+            cursor = pos + 32
+            if head_flags & 0x0100:  # LHD_LARGE
+                if cursor + 8 > pos + head_size:
+                    break
+                high_pack, high_unp = struct.unpack_from("<II", data, cursor)
+                pack_size |= high_pack << 32
+                unp_size |= high_unp << 32
+                cursor += 8
+            if cursor + name_size > pos + head_size:
+                break
+            raw_name = data[cursor:cursor + name_size]
+            if head_flags & 0x0200:
+                raw_name = raw_name.split(b"\x00", 1)[0]
+            name = raw_name.decode("utf-8", errors="replace").replace("\\", "/")
+            data_start = pos + head_size
+            data_end = data_start + pack_size
+            if data_end > len(data):
+                break
+            is_dir = bool(head_flags & 0xE0 == 0xE0)
+            if not is_dir and method == 0x30 and not (head_flags & 0x04):
+                if 0 < unp_size <= _IMAGE_LIMIT and pack_size == unp_size:
+                    entries[name] = (data_start, unp_size)
+            pos = data_end
+            continue
+        add_size = struct.unpack_from("<I", data, pos + 7)[0] if (head_flags & 0x8000) and pos + 11 <= len(data) else 0
+        pos += head_size + add_size
+    return entries
+
+
+def _parse_stored_rar5(data):
+    """Parse uncompressed (method 0) entries from a RAR5 archive safely."""
+    pos = 8
+    entries = {}
+    while pos < len(data):
+        if pos + 4 > len(data):
+            break
+        pos += 4  # CRC32
+        head_size, pos = _read_rar_vint(data, pos)
+        head_end = pos + head_size
+        if head_size == 0 or head_end > len(data):
+            break
+        head_type, pos = _read_rar_vint(data, pos)
+        head_flags, pos = _read_rar_vint(data, pos)
+        if head_flags & 0x0001:  # extra area
+            _, pos = _read_rar_vint(data, pos)
+        data_size = 0
+        if head_flags & 0x0002:  # data area
+            data_size, pos = _read_rar_vint(data, pos)
+        if head_type == 5:  # ENDARC
+            break
+        if head_type == 2:  # FILE
+            file_flags, pos = _read_rar_vint(data, pos)
+            unp_size, pos = _read_rar_vint(data, pos)
+            _attrs, pos = _read_rar_vint(data, pos)
+            if file_flags & 0x0002:  # mtime
+                pos += 4
+            if file_flags & 0x0004:  # crc32
+                pos += 4
+            comp_info, pos = _read_rar_vint(data, pos)
+            _host_os, pos = _read_rar_vint(data, pos)
+            name_len, pos = _read_rar_vint(data, pos)
+            if pos + name_len > head_end:
+                break
+            name = data[pos:pos + name_len].decode("utf-8", errors="replace").replace("\\", "/")
+            method = (comp_info >> 7) & 0x07
+            is_dir = bool(file_flags & 0x0001)
+            if not is_dir and method == 0 and 0 < unp_size <= _IMAGE_LIMIT and data_size == unp_size and head_end + data_size <= len(data):
+                entries[name] = (head_end, unp_size)
+        pos = head_end + data_size
+    return entries
+
+
+def _safe_comic_relname(name):
+    if not name or re.search(r'[\\:\x00-\x1f]', name):
+        return False
+    parts = name.split("/")
+    if any(not part or part in (".", "..") or part.startswith(".") or part.casefold() == "__macosx" for part in parts):
+        return False
+    return posixpath.splitext(name)[1].lower() in _IMAGE_TYPES
+
+
 class ComicArchiveParser:
+    _EXTRACT_CACHE_MAX = 4
+
+    @classmethod
+    def _detect_format(cls, path):
+        path = Path(path)
+        if path.is_dir():
+            return "dir"
+        try:
+            with path.open("rb") as f:
+                head = f.read(16)
+        except OSError:
+            return "zip"
+        if head.startswith(b"PK\x03\x04") or head.startswith(b"PK\x05\x06"):
+            return "zip"
+        if head.startswith(b"Rar!\x1a\x07\x01\x00"):
+            return "rar5"
+        if head.startswith(b"Rar!\x1a\x07\x00"):
+            return "rar4"
+        if head.startswith(b"7z\xbc\xaf\x27\x1c"):
+            return "7z"
+        return "zip"
+
+    @classmethod
+    def _cli_extractor(cls, fmt):
+        if fmt == "7z":
+            for tool in ("7z", "7za", "7zr", "bsdtar", "tar"):
+                exe = shutil.which(tool)
+                if exe:
+                    return tool, exe
+        elif fmt in ("rar4", "rar5"):
+            for tool in ("7z", "7za", "unrar", "bsdtar", "tar"):
+                exe = shutil.which(tool)
+                if exe:
+                    return tool, exe
+        return None, None
+
     @classmethod
     def _index(cls, path):
-        return cls._cached(*_cache_key(Path(path).resolve()))
+        resolved = Path(path).resolve()
+        if resolved.is_dir():
+            names = []
+            for root_dir, _dirs, files in os.walk(resolved):
+                rel_base = Path(root_dir).relative_to(resolved).as_posix()
+                for fname in files:
+                    if fname.startswith("."):
+                        continue
+                    rel = fname if rel_base == "." else f"{rel_base}/{fname}"
+                    fp = Path(root_dir) / fname
+                    if _safe_comic_relname(rel) and safe_path(fp, resolved) and 0 < fp.stat().st_size <= _IMAGE_LIMIT:
+                        names.append(rel)
+            return tuple(sorted(names, key=_natural_key))
+        return cls._cached(*_cache_key(resolved))
+
+    @classmethod
+    @lru_cache(maxsize=32)
+    def _cached(cls, path, mtime, size, ctime):
+        fmt = cls._detect_format(path)
+        if fmt == "zip":
+            try:
+                with _COMIC_ZIP_POOL.open_archive(path) as archive:
+                    entries = archive.infolist()
+                    if len(entries) > 20_000:
+                        raise BadZipFile("Image archive has too many entries")
+                    names = tuple(sorted(
+                        (entry.filename for entry in entries
+                         if _image_member(entry) and archive.getinfo(entry.filename) is entry),
+                        key=_natural_key,
+                    ))
+                    if not names:
+                        _COMIC_ZIP_POOL.invalidate(path)
+                    return names
+            except _IMAGE_ARCHIVE_ERRORS:
+                _COMIC_ZIP_POOL.invalidate(path)
+                return ()
+        if fmt in ("rar4", "rar5"):
+            try:
+                data = path.read_bytes()
+                parsed = _parse_stored_rar5(data) if fmt == "rar5" else _parse_stored_rar4(data)
+                names = [n for n in parsed if _safe_comic_relname(n)]
+                if names:
+                    return tuple(sorted(names, key=_natural_key))
+            except OSError:
+                return ()
+        tool, exe = cls._cli_extractor(fmt)
+        if exe:
+            try:
+                names = cls._cli_list_images(tool, exe, path)
+                return tuple(sorted(names, key=_natural_key))
+            except (OSError, subprocess.SubprocessError, ValueError):
+                return ()
+        return ()
 
     @staticmethod
-    @lru_cache(maxsize=32)
-    def _cached(path, mtime, size, ctime):
-        try:
-            with _open_image_zip(path) as archive:
-                entries = archive.infolist()
-                if len(entries) > 20_000:
-                    raise BadZipFile("Image archive has too many entries")
-                names = [entry.filename for entry in entries
-                         if _image_member(entry) and archive.getinfo(entry.filename) is entry]
-                return tuple(sorted(names, key=_natural_key))
-        except _IMAGE_ARCHIVE_ERRORS:
-            return ()
+    def _cli_list_images(tool, exe, path):
+        if tool in ("bsdtar", "tar"):
+            res = subprocess.run([exe, "-tf", str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if res.returncode != 0:
+                return []
+            raw_lines = res.stdout.decode("utf-8", errors="replace").splitlines()
+            return [line.strip().replace("\\", "/") for line in raw_lines if _safe_comic_relname(line.strip().replace("\\", "/"))]
+        if tool == "unrar":
+            res = subprocess.run([exe, "lb", str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if res.returncode != 0:
+                return []
+            raw_lines = res.stdout.decode("utf-8", errors="replace").splitlines()
+            return [line.strip().replace("\\", "/") for line in raw_lines if _safe_comic_relname(line.strip().replace("\\", "/"))]
+        res = subprocess.run([exe, "l", "-slt", str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if res.returncode != 0:
+            return []
+        names = []
+        cur_path = None
+        cur_size = 0
+        for line in res.stdout.decode("utf-8", errors="replace").splitlines():
+            if not line.strip():
+                if cur_path and _safe_comic_relname(cur_path) and 0 < cur_size <= _IMAGE_LIMIT:
+                    names.append(cur_path)
+                cur_path = None
+                cur_size = 0
+            elif line.startswith("Path = "):
+                cur_path = line[7:].strip().replace("\\", "/")
+            elif line.startswith("Size = "):
+                try:
+                    cur_size = int(line[7:].strip())
+                except ValueError:
+                    cur_size = 0
+        if cur_path and _safe_comic_relname(cur_path) and 0 < cur_size <= _IMAGE_LIMIT:
+            names.append(cur_path)
+        return names
+
+    @staticmethod
+    def _cli_extract_page(tool, exe, archive_path, member_name):
+        with tempfile.TemporaryDirectory(prefix="myreader-comic-") as tmp:
+            tmp_dir = Path(tmp)
+            if tool in ("bsdtar", "tar"):
+                cmd = [exe, "-xf", str(archive_path), "-C", str(tmp_dir), member_name]
+            elif tool == "unrar":
+                cmd = [exe, "x", "-o+", "-idq", str(archive_path), member_name, str(tmp_dir)]
+            else:
+                cmd = [exe, "x", "-y", f"-o{tmp_dir}", str(archive_path), member_name]
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if res.returncode != 0:
+                raise ValueError("Comic page could not be extracted")
+            target = tmp_dir / member_name
+            if not target.is_file() or not safe_path(target, tmp_dir) or target.stat().st_size > _IMAGE_LIMIT:
+                raise ValueError("Extracted comic page is invalid")
+            return target.read_bytes()
 
     @classmethod
     def is_valid(cls, path):
@@ -276,19 +613,45 @@ class ComicArchiveParser:
     @classmethod
     @contextmanager
     def open_page(cls, path, index):
-        names = cls._index(path)
+        resolved = Path(path).resolve()
+        names = cls._index(resolved)
         if not 0 <= index < len(names):
             raise IndexError("Comic page not found")
         name = names[index]
-        try:
-            with _open_image_zip(path) as archive:
-                entry = archive.getinfo(name)
-                if not _image_member(entry):
-                    raise IndexError("Comic page not found")
-                with archive.open(entry) as page:
-                    yield page, entry.file_size, _IMAGE_TYPES[posixpath.splitext(name)[1].lower()]
-        except _IMAGE_ARCHIVE_ERRORS as exc:
-            raise ValueError("Comic page could not be read") from exc
+        mime = _IMAGE_TYPES[posixpath.splitext(name)[1].lower()]
+        if resolved.is_dir():
+            target = resolved.joinpath(*name.split("/"))
+            if not safe_path(target, resolved) or not target.is_file():
+                raise IndexError("Comic page not found")
+            size = target.stat().st_size
+            with target.open("rb") as page:
+                yield page, size, mime
+            return
+        fmt = cls._detect_format(resolved)
+        if fmt == "zip":
+            try:
+                with _COMIC_ZIP_POOL.open_archive(resolved) as archive:
+                    entry = archive.getinfo(name)
+                    if not _image_member(entry):
+                        raise IndexError("Comic page not found")
+                    with archive.open(entry) as page:
+                        yield page, entry.file_size, mime
+                return
+            except _IMAGE_ARCHIVE_ERRORS as exc:
+                raise ValueError("Comic page could not be read") from exc
+        if fmt in ("rar4", "rar5"):
+            raw = resolved.read_bytes()
+            parsed = _parse_stored_rar5(raw) if fmt == "rar5" else _parse_stored_rar4(raw)
+            if name in parsed:
+                offset, size = parsed[name]
+                yield io.BytesIO(raw[offset:offset + size]), size, mime
+                return
+        tool, exe = cls._cli_extractor(fmt)
+        if exe:
+            data = cls._cli_extract_page(tool, exe, resolved, name)
+            yield io.BytesIO(data), len(data), mime
+            return
+        raise ValueError("Unsupported comic archive format (.cbr/.cb7 requires 7z/unrar or stored entries)")
 
     @classmethod
     def read_page(cls, path, index):
@@ -324,6 +687,7 @@ class PcThumbnailManager:
     RAW_IMAGE_LIMIT = 250 * 1024
     _PILLOW_OPEN_LOCK = threading.Lock()
     _GENERATION_SLOTS = threading.BoundedSemaphore(2)
+    _PDF_FAILURE_LIMIT = 2048
     _PDF_FILTER = re.compile(rb"/Filter\s*(?:/DCTDecode\b|\[\s*/DCTDecode\s*\])")
     _PDF_STREAM = re.compile(rb">>\s*stream(?:\r\n|\r|\n)")
     _PDF_STREAM_END = re.compile(rb"[\x00\t\n\f\r ]endstream\b")
@@ -332,7 +696,9 @@ class PcThumbnailManager:
 
     def __init__(self, cache_dir):
         self.cache_dir = Path(cache_dir).absolute()
-        self._locks = tuple(threading.Lock() for _ in range(16))
+        self._state_lock = threading.Lock()
+        self._pending = {}
+        self._failed_pdfs = OrderedDict()
         self._cache_write_lock = threading.Lock()
 
     def get_thumbnail(self, path, media_type):
@@ -340,18 +706,52 @@ class PcThumbnailManager:
         _, mtime, size, _ = _cache_key(path)
         key = sha1(os.fsencode(path) + f"\0{mtime}\0{size}".encode("ascii")).hexdigest()
         cache = self.cache_dir / f"{key}.jpg"
-        with self._locks[int(key[0], 16)]:
-            if safe_path(cache, self.cache_dir.parent):
-                try:
-                    with cache.open("rb") as stream:
-                        data = stream.read(_IMAGE_LIMIT + 1)
-                    if len(data) <= _IMAGE_LIMIT and (mime := _image_type(data)):
-                        return data, mime
-                except OSError:
-                    pass
+        request_key = (key, media_type)
+        with self._state_lock:
+            pending = self._pending.get(request_key)
+            owner = pending is None
+            if owner:
+                pending = self._pending[request_key] = Future()
+        if not owner:
+            return pending.result()
 
-            with self._GENERATION_SLOTS:
-                return self._generate_thumbnail(path, media_type, cache, mtime, size)
+        try:
+            result = self._load_or_generate(path, media_type, cache, mtime, size)
+            pending.set_result(result)
+            return result
+        except BaseException as exc:
+            pending.set_exception(exc)
+            raise
+        finally:
+            with self._state_lock:
+                del self._pending[request_key]
+
+    def _load_or_generate(self, path, media_type, cache, mtime, size):
+        if safe_path(cache, self.cache_dir.parent):
+            try:
+                with cache.open("rb") as stream:
+                    data = stream.read(_IMAGE_LIMIT + 1)
+                if len(data) <= _IMAGE_LIMIT and (mime := _image_type(data)):
+                    return data, mime
+            except OSError:
+                pass
+
+        pdf_version = (path, mtime, size) if media_type == "PDF" else None
+        if pdf_version is not None:
+            with self._state_lock:
+                if pdf_version in self._failed_pdfs:
+                    self._failed_pdfs.move_to_end(pdf_version)
+                    return None
+
+        # The common generation limit also caps PDF PowerShell children across all repositories.
+        with self._GENERATION_SLOTS:
+            result = self._generate_thumbnail(path, media_type, cache, mtime, size)
+        if result is None and pdf_version is not None:
+            with self._state_lock:
+                self._failed_pdfs[pdf_version] = None
+                if len(self._failed_pdfs) > self._PDF_FAILURE_LIMIT:
+                    self._failed_pdfs.popitem(last=False)
+        return result
 
     def _generate_thumbnail(self, path, media_type, cache, mtime, size):
         try:
@@ -367,14 +767,14 @@ class PcThumbnailManager:
             return None
 
         with self._cache_write_lock:
-            if _cache_key(path)[1:3] == (mtime, size) and safe_path(cache, self.cache_dir.parent):
-                try:
+            try:
+                if _cache_key(path)[1:3] == (mtime, size) and safe_path(cache, self.cache_dir.parent):
                     self.cache_dir.mkdir(exist_ok=True)
                     with staged_path(self.cache_dir, ".thumb-") as temp:
                         temp.write_bytes(data)
                         temp.replace(cache)
-                except OSError:
-                    pass  # The generated cover can still be served when the cache is unavailable.
+            except OSError:
+                pass  # The generated cover can still be served when the cache is unavailable.
         return data, mime
 
     @classmethod
@@ -857,7 +1257,12 @@ class _EpubChapterHtml(HTMLParser):
                 except (KeyError, ValueError, FileNotFoundError):
                     pass
         elif tag in self.TAGS and len(self.open_tags) < 128:
-            self.parts.append(f"<{tag}>")
+            attr_str = ""
+            if tag in ("td", "th") and attrs:
+                for k, v in attrs:
+                    if k in ("colspan", "rowspan") and v and v.isdigit() and 1 < int(v) <= 32:
+                        attr_str += f' {k}="{int(v)}"'
+            self.parts.append(f"<{tag}{attr_str}>")
             if tag not in self.VOID:
                 self.open_tags.append(tag)
 
@@ -1010,8 +1415,7 @@ class TextBookParser:
                 yield stream, entry.file_size, mime
 
     @classmethod
-    @lru_cache(maxsize=12)
-    def _cached(cls, path, mtime, size, ctime, charset):
+    def _parse_uncached(cls, path, charset):
         if path.suffix.lower() == ".epub":
             return tuple(cls._epub(path)), "utf-8"
         text, detected = cls.detect_and_decode(path.read_bytes(), charset)
@@ -1039,6 +1443,66 @@ class TextBookParser:
             chapters.append((f"Part {len(chapters) + 1}", text[start:end].strip(), None))
             start = end
         return tuple(chapters or [(path.stem, "", None)]), detected
+
+    _CACHE_MAX_ENTRIES = 12
+    _CACHE_MAX_BYTES = 48 * 1024 * 1024
+    _CACHE_LOCK = threading.RLock()
+    _CACHE_ENTRIES = OrderedDict()  # key -> (result, byte_cost)
+    _CACHE_BYTES = 0
+    _CACHE_HITS = 0
+    _CACHE_MISSES = 0
+
+    @classmethod
+    def _estimate_cost(cls, result):
+        chapters, _ = result
+        return sum(len(title.encode("utf-8", "ignore")) + len(content.encode("utf-8", "ignore")) + 64
+                   for title, content, _ in chapters)
+
+    class _CachedAccessor:
+        def __call__(self, path, mtime, size, ctime, charset):
+            key = (path, mtime, size, ctime, charset)
+            with TextBookParser._CACHE_LOCK:
+                entry = TextBookParser._CACHE_ENTRIES.get(key)
+                if entry is not None:
+                    TextBookParser._CACHE_ENTRIES.move_to_end(key)
+                    TextBookParser._CACHE_HITS += 1
+                    return entry[0]
+                TextBookParser._CACHE_MISSES += 1
+            result = TextBookParser._parse_uncached(path, charset)
+            cost = TextBookParser._estimate_cost(result)
+            if cost <= TextBookParser._CACHE_MAX_BYTES:
+                with TextBookParser._CACHE_LOCK:
+                    if key not in TextBookParser._CACHE_ENTRIES:
+                        while (TextBookParser._CACHE_ENTRIES and
+                               (len(TextBookParser._CACHE_ENTRIES) >= TextBookParser._CACHE_MAX_ENTRIES or
+                                TextBookParser._CACHE_BYTES + cost > TextBookParser._CACHE_MAX_BYTES)):
+                            _, (_, evicted_cost) = TextBookParser._CACHE_ENTRIES.popitem(last=False)
+                            TextBookParser._CACHE_BYTES = max(0, TextBookParser._CACHE_BYTES - evicted_cost)
+                        TextBookParser._CACHE_ENTRIES[key] = (result, cost)
+                        TextBookParser._CACHE_BYTES += cost
+            return result
+
+        @staticmethod
+        def cache_clear():
+            with TextBookParser._CACHE_LOCK:
+                TextBookParser._CACHE_ENTRIES.clear()
+                TextBookParser._CACHE_BYTES = 0
+                TextBookParser._CACHE_HITS = 0
+                TextBookParser._CACHE_MISSES = 0
+
+        @staticmethod
+        def cache_info():
+            with TextBookParser._CACHE_LOCK:
+                return {
+                    "hits": TextBookParser._CACHE_HITS,
+                    "misses": TextBookParser._CACHE_MISSES,
+                    "currsize": len(TextBookParser._CACHE_ENTRIES),
+                    "maxsize": TextBookParser._CACHE_MAX_ENTRIES,
+                    "currbytes": TextBookParser._CACHE_BYTES,
+                    "maxbytes": TextBookParser._CACHE_MAX_BYTES,
+                }
+
+    _cached = _CachedAccessor()
 
     @staticmethod
     def _epub(path):
@@ -1189,6 +1653,12 @@ class PptxParser:
         tree = _xml(archive, member)
         rels = _relationships(archive, member)
         title = ""
+        bg_color = None
+        bg_el = _first(tree, "bg")
+        if bg_el is not None:
+            srgb = _first(bg_el, "srgbClr")
+            if srgb is not None and re.fullmatch(r"[0-9A-Fa-f]{6}", srgb.get("val", "")):
+                bg_color = "#" + srgb.get("val")
         paragraphs, images, tables, elements = [], [], [], []
         for node in tree.iter():
             kind = _local(node.tag)
@@ -1196,7 +1666,23 @@ class PptxParser:
                 body = next(_children(node, "txBody"), None)
                 if body is None:
                     continue
-                lines = [text for p in _children(body, "p") if (text := _drawing_text(p).strip())]
+                lines = []
+                styled_paras = []
+                for p in _children(body, "p"):
+                    text = _drawing_text(p).strip()
+                    if not text:
+                        continue
+                    p_pr = next(_children(p, "pPr"), None)
+                    algn = p_pr.get("algn", "") if p_pr is not None else ""
+                    r_pr = _first(p, "rPr")
+                    bold = bool(r_pr is not None and r_pr.get("b") in ("1", "true"))
+                    sz = None
+                    if r_pr is not None and (r_pr.get("sz") or "").isdigit():
+                        sz = max(10, min(44, round(int(r_pr.get("sz")) / 100)))
+                    clr_el = _first(r_pr, "srgbClr") if r_pr is not None else None
+                    color = ("#" + clr_el.get("val")) if clr_el is not None and re.fullmatch(r"[0-9A-Fa-f]{6}", clr_el.get("val", "")) else None
+                    lines.append(text)
+                    styled_paras.append({"text": text, "align": algn, "bold": bold, "fontSize": sz, "color": color})
                 if not lines:
                     continue
                 placeholder = _first(node, "ph")
@@ -1205,7 +1691,7 @@ class PptxParser:
                     title = " ".join(lines)
                 paragraphs.extend(lines)
                 elements.append({"type": "text", "isTitle": is_title, "paragraphs": lines,
-                                 "rect": cls._rect(node, width, height)})
+                                 "styledParagraphs": styled_paras, "rect": cls._rect(node, width, height)})
             elif kind == "pic":
                 blip = _first(node, "blip")
                 entry = rels.get(_rel_id(blip, "embed")) if blip is not None else None
@@ -1234,6 +1720,7 @@ class PptxParser:
                 lines.extend(_drawing_text(p).strip() for p in _descendants(notes_tree, "p"))
             notes = "\n".join(filter(None, lines))
         return {"index": index, "title": title or (paragraphs[0] if paragraphs else f"Slide {index + 1}"),
+                "backgroundColor": bg_color,
                 "paragraphs": paragraphs, "texts": paragraphs, "text": "\n".join(paragraphs),
                 "images": [image["mediaName"] for image in images],
                 "tables": tables, "notes": notes, "speakerNotes": notes, "elements": elements}
@@ -1276,27 +1763,64 @@ class DocxParser:
     @classmethod
     def parse(cls, path):
         with ZipFile(path) as archive:
+            names = set(archive.namelist())
             root = _xml(archive, cls.DOCUMENT)
+            rels = _relationships(archive, cls.DOCUMENT)
         body = _first(root, "body")
         if body is None:
             raise ValueError("DOCX document body is missing")
         paragraphs = []
-        for paragraph in _children(body, "p"):
-            props = next(_children(paragraph, "pPr"), None)
-            pstyle = _first(props, "pStyle") if props is not None else None
-            style = _attribute(pstyle, "val") if pstyle is not None else ""
-            heading = re.match(r"(?:[1-9]$|heading|title|subtitle|标题|標題)", style, re.I)
-            outline = _first(props, "outlineLvl") if props is not None else None
-            is_heading = bool(heading) or (
-                outline is not None and re.fullmatch(r"[0-8]", _attribute(outline, "val")) is not None
-            )
-            paragraphs.append({"index": len(paragraphs), "text": cls._text(paragraph), "style": style,
-                               "isHeading": is_heading, "bold": cls._format(paragraph, "b"),
-                               "italic": cls._format(paragraph, "i")})
-        tables = [[["\n".join(cls._text(p) for p in _children(cell, "p"))
-                    for cell in _children(row, "tc")] for row in _children(table, "tr")]
-                  for table in _children(body, "tbl")]
-        return {"paragraphs": paragraphs, "tables": tables}
+        images = []
+        blocks = []
+        tables = []
+        for child in body:
+            local = _local(child.tag)
+            if local == "p":
+                props = next(_children(child, "pPr"), None)
+                pstyle = _first(props, "pStyle") if props is not None else None
+                style = _attribute(pstyle, "val") if pstyle is not None else ""
+                heading = re.match(r"(?:[1-9]$|heading|title|subtitle|标题|標題)", style, re.I)
+                outline = _first(props, "outlineLvl") if props is not None else None
+                is_heading = bool(heading) or (
+                    outline is not None and re.fullmatch(r"[0-8]", _attribute(outline, "val")) is not None
+                )
+                p_obj = {"index": len(paragraphs), "text": cls._text(child), "style": style,
+                         "isHeading": is_heading, "bold": cls._format(child, "b"),
+                         "italic": cls._format(child, "i")}
+                paragraphs.append(p_obj)
+                if p_obj["text"] or not any(_local(el.tag) in ("blip", "imagedata") for el in child.iter()):
+                    blocks.append({"type": "paragraph", **p_obj})
+                for el in child.iter():
+                    tag = _local(el.tag)
+                    rid = ""
+                    if tag == "blip":
+                        rid = _rel_id(el, "embed") or _attribute(el, "embed")
+                    elif tag == "imagedata":
+                        rid = _rel_id(el, "id") or _attribute(el, "id")
+                    target = rels.get(rid) if rid else None
+                    if target and target in names and target.startswith("word/media/"):
+                        media_name = target.removeprefix("word/media/")
+                        images.append(media_name)
+                        blocks.append({"type": "image", "mediaName": media_name})
+            elif local == "tbl":
+                rows = [["\n".join(cls._text(p) for p in _children(cell, "p"))
+                         for cell in _children(row, "tc")] for row in _children(child, "tr")]
+                tables.append(rows)
+                blocks.append({"type": "table", "rows": rows})
+        return {"paragraphs": paragraphs, "tables": tables, "images": images, "blocks": blocks}
+
+    @staticmethod
+    @contextmanager
+    def open_media(path, media_name):
+        name = media_name.removeprefix("word/media/")
+        if not name or "\\" in name or "\0" in name or any(part in ("", ".", "..") for part in name.split("/")):
+            raise ValueError("Invalid media name")
+        with ZipFile(path) as archive:
+            entry = archive.getinfo("word/media/" + name)
+            if entry.file_size > 32 * 1024 * 1024:
+                raise ValueError("DOCX media exceeds the size limit")
+            with archive.open(entry) as content:
+                yield content, entry.file_size
 
     @classmethod
     def save_paragraphs(cls, path, new_paragraphs):
@@ -1410,6 +1934,173 @@ class DocxParser:
         return True
 
 
+class PcVideoTranscoder:
+    """Detect browser-incompatible containers/codecs and stream live ffmpeg remux/transcode."""
+
+    COMPATIBLE_VIDEO_CODECS = frozenset({"h264", "avc1", "vp8", "vp9", "av1"})
+    COMPATIBLE_AUDIO_CODECS = frozenset({"aac", "mp3", "opus", "vorbis", "mp4a"})
+    INCOMPATIBLE_AUDIO_CODECS = frozenset({"ac3", "eac3", "dts", "dca", "truehd", "mlp", "flac", "wmapro", "wmav2", "wmav1"})
+    INCOMPATIBLE_VIDEO_CODECS = frozenset({"hevc", "h265", "mpeg2video", "mpeg4", "msmpeg4v3", "msmpeg4v2", "wmv3", "vc1"})
+    INCOMPATIBLE_CONTAINERS = frozenset({".mkv", ".avi"})
+
+    @staticmethod
+    def find_ffmpeg():
+        return shutil.which("ffmpeg")
+
+    @staticmethod
+    def find_ffprobe():
+        return shutil.which("ffprobe")
+
+    @classmethod
+    def decide_strategy(cls, path, video_codec="", audio_codec=""):
+        suffix = Path(path).suffix.lower()
+        v = (video_codec or "").strip().lower()
+        a = (audio_codec or "").strip().lower()
+        if v in cls.INCOMPATIBLE_VIDEO_CODECS or (v and v not in cls.COMPATIBLE_VIDEO_CODECS):
+            return "transcode_video"
+        if a in cls.INCOMPATIBLE_AUDIO_CODECS or a.startswith("pcm_") or (a and a not in cls.COMPATIBLE_AUDIO_CODECS):
+            return "transcode_audio"
+        if suffix in cls.INCOMPATIBLE_CONTAINERS:
+            return "remux"
+        return "direct"
+
+    @classmethod
+    def probe(cls, path):
+        path = Path(path)
+        ffmpeg_bin = cls.find_ffmpeg()
+        ffprobe_bin = cls.find_ffprobe()
+        suffix = path.suffix.lower()
+        video_codec = ""
+        audio_codec = ""
+        duration = 0.0
+        subtitle_tracks = []
+        if ffprobe_bin and path.is_file():
+            try:
+                res = subprocess.run(
+                    [ffprobe_bin, "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(path)],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if res.returncode == 0:
+                    payload = json.loads(res.stdout.decode("utf-8", errors="replace"))
+                    fmt = payload.get("format") or {}
+                    try:
+                        duration = float(fmt.get("duration") or 0.0)
+                    except (TypeError, ValueError):
+                        duration = 0.0
+                    for stream in payload.get("streams") or []:
+                        kind = stream.get("codec_type")
+                        codec = (stream.get("codec_name") or "").lower()
+                        if kind == "video" and not video_codec:
+                            video_codec = codec
+                        elif kind == "audio" and not audio_codec:
+                            audio_codec = codec
+                        elif kind == "subtitle":
+                            tags = stream.get("tags") or {}
+                            subtitle_tracks.append({
+                                "index": len(subtitle_tracks),
+                                "streamIndex": int(stream.get("index", len(subtitle_tracks))),
+                                "codec": codec,
+                                "language": tags.get("language", ""),
+                                "title": tags.get("title", ""),
+                            })
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass
+        strategy = cls.decide_strategy(path, video_codec, audio_codec)
+        return {
+            "container": suffix.lstrip("."),
+            "videoCodec": video_codec,
+            "audioCodec": audio_codec,
+            "duration": duration,
+            "subtitleTracks": subtitle_tracks,
+            "ffmpegAvailable": bool(ffmpeg_bin),
+            "needsTranscode": strategy != "direct",
+            "strategy": strategy,
+        }
+
+    @classmethod
+    def build_transcode_cmd(cls, ffmpeg_bin, path, strategy, start_sec=0.0):
+        cmd = [str(ffmpeg_bin), "-nostdin", "-loglevel", "error"]
+        if start_sec and start_sec > 0:
+            cmd.extend(["-ss", f"{float(start_sec):.3f}"])
+        cmd.extend(["-i", str(path)])
+        if strategy == "remux":
+            cmd.extend(["-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy"])
+        elif strategy == "transcode_audio":
+            cmd.extend(["-map", "0:v:0?", "-map", "0:a:0?", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k"])
+        else:
+            cmd.extend([
+                "-map", "0:v:0?", "-map", "0:a:0?",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k",
+            ])
+        cmd.extend(["-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"])
+        return cmd
+
+    @classmethod
+    def extract_subtitle_vtt(cls, path, stream_index):
+        ffmpeg_bin = cls.find_ffmpeg()
+        if not ffmpeg_bin:
+            raise ValueError("ffmpeg is unavailable for embedded subtitle extraction")
+        idx = int(stream_index)
+        if idx < 0:
+            raise ValueError("Invalid subtitle stream index")
+        res = subprocess.run(
+            [str(ffmpeg_bin), "-nostdin", "-loglevel", "error", "-i", str(path),
+             "-map", f"0:{idx}", "-f", "webvtt", "pipe:1"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if res.returncode != 0:
+            raise ValueError("Failed to extract embedded subtitle track")
+        return res.stdout.decode("utf-8", errors="replace")
+
+    @staticmethod
+    def ass_to_vtt(raw_text):
+        """Convert .ass/.ssa dialogue events into clean WebVTT text."""
+        def norm_ts(ts):
+            m = re.match(r"^\s*(\d+):(\d{2}):(\d{2})[.:](\d{1,3})\s*$", ts or "")
+            if not m:
+                return None
+            h, mm, ss, frac = m.groups()
+            ms = frac.ljust(3, "0")[:3] if len(frac) != 2 else frac + "0"
+            return f"{int(h):02d}:{mm}:{ss}.{ms}"
+
+        lines = ["WEBVTT", ""]
+        in_events = False
+        fields = ["layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text"]
+        for raw_line in str(raw_text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                in_events = line.lower() == "[events]"
+                continue
+            if not in_events:
+                continue
+            if line.lower().startswith("format:"):
+                fields = [part.strip().lower() for part in line.split(":", 1)[1].split(",")]
+                continue
+            if line.lower().startswith("dialogue:"):
+                payload = line.split(":", 1)[1].lstrip()
+                parts = payload.split(",", max(0, len(fields) - 1))
+                if len(parts) < len(fields):
+                    continue
+                row = dict(zip(fields, parts))
+                start = norm_ts(row.get("start"))
+                end = norm_ts(row.get("end"))
+                text = row.get("text", "")
+                if not start or not end:
+                    continue
+                text = re.sub(r"\{[^}]*\}", "", text)
+                text = text.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ").strip()
+                if text:
+                    lines.append(f"{start} --> {end}")
+                    lines.append(text)
+                    lines.append("")
+        return "\n".join(lines)
+
+
 def _jpeg_dimensions(stream):
     if stream.read(2) != b"\xff\xd8":
         raise ValueError("Invalid JPEG header")
@@ -1494,10 +2185,14 @@ class _TaskReporter:
         self.cancelled = cancelled
 
     def update(self, progress, detail=""):
+        progress = min(float(progress), 1) if math.isfinite(progress) and progress >= 0 else -1
+        detail = str(detail)
         with self.manager._lock:
             state = self.manager._tasks[self.task_id]
-            state.update(progress=min(float(progress), 1) if math.isfinite(progress) and progress >= 0 else -1,
-                         detail=str(detail))
+            if (state["progress"], state["detail"]) == (progress, detail):
+                return
+            state.update(progress=progress, detail=detail)
+        self.manager._notify_change()
 
     def is_cancelled(self):
         return self.cancelled.is_set()
@@ -1508,12 +2203,13 @@ class _TaskReporter:
 
 
 class PcBackgroundTaskManager:
-    def __init__(self, receipt_file=None):
+    def __init__(self, receipt_file=None, *, on_change=None):
         self._lock = threading.RLock()
         self._pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="MyReader")
         self._tasks = {}
         self._events = {}
         self._receipt_file = receipt_file
+        self._on_change = on_change
         if receipt_file and receipt_file.is_file():
             try:
                 for task in json.loads(receipt_file.read_text(encoding="utf-8")):
@@ -1527,6 +2223,10 @@ class PcBackgroundTaskManager:
     def _save(self):
         if self._receipt_file:
             atomic_json(self._receipt_file, list(self._tasks.values()))
+
+    def _notify_change(self):
+        if self._on_change is not None:
+            self._on_change()
 
     def enqueue(self, kind, title, subtitle, runner, *, on_done=None, persist_start=True):
         task_id = uuid.uuid4().hex
@@ -1546,6 +2246,7 @@ class PcBackgroundTaskManager:
                 self._tasks.pop(task_id)
                 self._events.pop(task_id)
                 raise
+        self._notify_change()
         return task_id
 
     def _run(self, task_id, event, runner, on_done):
@@ -1569,10 +2270,13 @@ class PcBackgroundTaskManager:
         finally:
             if on_done:
                 on_done()
-        with self._lock:
-            self._tasks[task_id].update(fields, finishedAt=int(time.time() * 1000))
-            self._events.pop(task_id, None)
-            self._save()
+        try:
+            with self._lock:
+                self._tasks[task_id].update(fields, finishedAt=int(time.time() * 1000))
+                self._events.pop(task_id, None)
+                self._save()
+        finally:
+            self._notify_change()
 
     def list_tasks(self):
         with self._lock:
@@ -1585,9 +2289,12 @@ class PcBackgroundTaskManager:
     def cancel(self, task_id):
         with self._lock:
             event = self._events.get(task_id)
-            if event:
+            changed = event is not None and not event.is_set()
+            if changed:
                 event.set()
-            return event is not None
+        if changed:
+            self._notify_change()
+        return event is not None
 
     def clear_finished(self):
         with self._lock:
@@ -1595,7 +2302,9 @@ class PcBackgroundTaskManager:
             for key in finished:
                 del self._tasks[key]
             self._save()
-            return len(finished)
+        if finished:
+            self._notify_change()
+        return len(finished)
 
     def close(self):
         with self._lock:
@@ -2860,6 +3569,82 @@ BUILTIN_LEGADO_SOURCES = (
 )
 
 
+class _RegexWorker:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.process = None
+
+    def _start(self):
+        # Keep editable regexes in a killable subprocess in both launch modes.
+        command = ([sys.executable, "--internal-regex-worker-loop"] if getattr(sys, "frozen", False)
+                   else [sys.executable, "-I", str(Path(__file__).with_name("pc_regex_worker.py")), "--loop"])
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        requests, responses = Queue(), Queue()
+
+        def exchange():
+            try:
+                with process.stdin, process.stdout:
+                    while (data := requests.get()) is not None:
+                        process.stdin.write(data)
+                        process.stdin.flush()
+                        line = process.stdout.readline(64 * 1024 * 1024)
+                        if not line.endswith(b"\n"):
+                            break
+                        responses.put(json.loads(line))
+            except (OSError, ValueError, RecursionError):
+                pass
+            finally:
+                responses.put(None)
+
+        thread = threading.Thread(target=exchange, daemon=True, name="MyReader regex I/O")
+        self.process, self._requests, self._responses, self._thread = process, requests, responses, thread
+        thread.start()
+
+    def _stop(self):
+        if self.process is not None:
+            self._requests.put(None)
+            self.process.kill()
+            self.process.wait()
+            self._thread.join()
+            self.process = None
+
+    def close(self):
+        with self._lock:
+            self._stop()
+
+    def matches(self, pattern, page, deadline, limit):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+            raise TimeoutError("Source pattern timed out")
+        try:
+            request_id = uuid.uuid4().hex
+            data = json.dumps({"id": request_id, "pattern": pattern, "text": page, "limit": limit}).encode("utf-8")
+            if self.process is None:
+                self._start()
+            self._requests.put(data + b"\n")
+            response = self._responses.get(timeout=max(0, deadline - time.monotonic()))
+            if not isinstance(response, dict) or response.get("id") != request_id:
+                self._stop()
+                raise ValueError("Source regex could not be applied")
+            if "error" in response:
+                raise ValueError("Source regex could not be applied")
+            return response["matches"]
+        except Empty as exc:
+            self._stop()
+            raise TimeoutError("Source pattern timed out") from exc
+        except OSError as exc:
+            self._stop()
+            raise ValueError("Source regex could not be applied") from exc
+        finally:
+            self._lock.release()
+
+
+_REGEX_WORKER = _RegexWorker()
+atexit.register(_REGEX_WORKER.close)
+
+
 class PcWebNovelScraper:
     TIMEOUT = 8
     LINK_PATTERN = r'<a[^>]+href=["\x27](?P<url>[^"\x27]+)["\x27][^>]*>(?P<title>.*?)</a>'
@@ -3092,39 +3877,14 @@ class PcWebNovelScraper:
     def _fetch(cls, url, source, deadline):
         url = cls._resolve(source["baseUrl"], url, source)
         origin = _http_url(url)[1]
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("Source timed out")
-        with _network_get(url, remaining, origin) as response:
-            data = bytearray()
-            read = getattr(response, "read1", response.read)
-            while chunk := read(CHUNK_SIZE):
-                data.extend(chunk)
-                if len(data) > 4 * 1024 * 1024:
-                    raise ValueError("Source page is too large")
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("Source timed out")
-            return response.geturl(), _decode_web_page(bytes(data), response.headers)
+        scheme, host, port = origin
+        referer = f"{scheme}://{host}" if port in (80, 443) else f"{scheme}://{host}:{port}"
+        final_url, data, headers = _public_fetch(url, deadline, 4 * 1024 * 1024, headers={"Referer": referer})
+        return final_url, _decode_web_page(data, headers)
 
     @staticmethod
     def _matches(pattern, page, deadline, limit):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("Source timed out")
-        data = json.dumps({"pattern": pattern, "text": page, "limit": limit}, ensure_ascii=False).encode("utf-8")
-        # Keep editable regexes in a killable subprocess in both launch modes.
-        if getattr(sys, "frozen", False):
-            command = [sys.executable, "--internal-regex-worker"]
-        else:
-            command = [sys.executable, "-I", str(Path(__file__).with_name("pc_regex_worker.py"))]
-        try:
-            proc = subprocess.run(command, input=data, capture_output=True,
-                                  check=True, timeout=remaining, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except subprocess.TimeoutExpired as exc:
-            raise TimeoutError("Source pattern timed out") from exc
-        except subprocess.CalledProcessError as exc:
-            raise ValueError("Source regex could not be applied") from exc
-        return json.loads(proc.stdout)
+        return _REGEX_WORKER.matches(pattern, page, deadline, limit)
 
     @classmethod
     def _links(cls, base, source, matches):
@@ -3635,17 +4395,24 @@ class PcReverseBridge:
     REQUEST_HEADERS = frozenset((
         "range", "content-type", "x-file-name", "x-title", "x-folder-tag", "x-progress",
         "x-last-position", "x-total-units", "x-last-opened-at", "x-bookmarks-json",
+        "authorization", "x-myreader-token", "x-myreader-metadata", "content-range",
+        "x-myreader-transfer-id", "x-content-fingerprint",
     ))
 
-    def __init__(self, endpoint, target, local_port, peer_info):
+    def __init__(self, endpoint, target, local_port, peer_info, outbound_token=None, inbound_token=None):
         self.endpoint = endpoint
         self.target = target  # A validated numeric address, pinned for these workers.
         self.local_port = local_port
         self.peer_info = peer_info
+        self.outbound_token = outbound_token
+        self.inbound_token = inbound_token
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._sockets = set()
         self._connected = set()
+        self._bulk = threading.BoundedSemaphore(2)
+        self._streams = {}
+        self._bytes_sent = 0
         self._workers = [threading.Thread(target=self._poll, args=(lane,), daemon=True,
                                          name=f"MyReader bridge {endpoint[0]}:{endpoint[1]} #{lane}")
                          for lane in range(1, 4)]
@@ -3674,6 +4441,11 @@ class PcReverseBridge:
     def connected(self):
         with self._lock:
             return bool(self._connected) and not self._stop.is_set()
+
+    def stream_progress(self):
+        with self._lock:
+            return {"bytesSent": self._bytes_sent,
+                    "streams": [{"bytesSent": sent, "totalBytes": total} for sent, total in self._streams.values()]}
 
     @contextmanager
     def _connection(self, target, *, timeout=None):
@@ -3704,9 +4476,11 @@ class PcReverseBridge:
         while not self._stop.is_set():
             try:
                 payload = json.dumps(self.peer_info()).encode("utf-8")
+                headers = {"Content-Type": "application/json", "Connection": "close"}
+                if self.outbound_token:
+                    headers["Authorization"] = f"Bearer {self.outbound_token}"
                 with self._connection(self.target) as upstream:
-                    upstream.request("POST", "/api/bridge/poll", payload,
-                                     {"Content-Type": "application/json", "Connection": "close"})
+                    upstream.request("POST", "/api/bridge/poll", payload, headers)
                     with upstream.getresponse() as response:
                         if response.status not in (200, 204):
                             raise OSError(f"Bridge poll returned HTTP {response.status}")
@@ -3739,18 +4513,24 @@ class PcReverseBridge:
         local_path = unquote(urlsplit(path).path)
         method = request.get("method")
         pull = method == "POST" and local_path == "/api/lan/pull-item"
-        if local_path.startswith(("/api/lan/", "/api/library/reveal/", "/api/storage/")) and not pull:
+        allowed = ((method == "GET" and (local_path in ("/api/info", "/api/catalog", "/api/handoff/latest")
+                                         or re.fullmatch(r"/api/(?:bookmarks|metadata)/[^/]+", local_path)))
+                   or (method in ("GET", "HEAD") and re.fullmatch(r"/api/(?:file|thumb)/.+", local_path))
+                   or (method == "POST" and (local_path in ("/api/progress", "/api/upload", "/api/lan/pull-item", "/api/lan/library-state")
+                                              or re.fullmatch(r"/api/metadata/[^/]+", local_path))))
+        if not allowed or re.search(r"[\x00-\x1f\x7f\\]", local_path):
             self._respond(req_id, 403)
             return
         try:
-            if method not in ("GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"):
-                raise ValueError("Unsupported bridge method")
             raw_headers = request.get("headers", {})
             if not isinstance(raw_headers, dict):
                 raise ValueError("Invalid bridge headers")
             headers = {name.lower(): value for name, value in raw_headers.items()
                        if name.lower() in self.REQUEST_HEADERS and isinstance(value, str)
                        and not re.search(r"[^\x20-\x7e\x80-\xff]", value)}
+            if self.inbound_token:
+                headers.pop("x-myreader-token", None)
+                headers["authorization"] = f"Bearer {self.inbound_token}"
             body = base64.b64decode(request.get("bodyBase64", ""), validate=True)
             if len(body) > self.MAX_REQUEST_BODY:
                 raise ValueError("Bridge request body is too large")
@@ -3760,15 +4540,18 @@ class PcReverseBridge:
                 payload = json.loads(body)
                 if not isinstance(payload, dict):
                     raise ValueError("Bridge pull requires a JSON object")
-                base_url = payload.get("peerBaseUrl")
-                if base_url is None or (isinstance(base_url, str) and not base_url.strip()):
-                    payload["peerBaseUrl"] = PcLanPeerManager._endpoint(*self.target)
+                payload["peerBaseUrl"] = PcLanPeerManager._endpoint(*self.target)
                 body = json.dumps(payload, allow_nan=False).encode("utf-8")
         except (ValueError, TypeError):
             self._respond(req_id, 400)
             return
 
         with ExitStack() as stack:
+            if pull or local_path == "/api/upload" or method == "GET" and local_path.startswith("/api/file/"):
+                if not self._bulk.acquire(blocking=False):
+                    self._respond(req_id, 503)
+                    return
+                stack.callback(self._bulk.release)
             try:
                 target = ("127.0.0.1", self.local_port)
                 local = stack.enter_context(self._connection(target, timeout=self.PULL_REQUEST_TIMEOUT)
@@ -3783,6 +4566,8 @@ class PcReverseBridge:
     def _respond(self, req_id, status, response=None, *, head_only=False):
         headers = {"X-Bridge-Status": str(status), "X-Bridge-Content-Type": "application/octet-stream",
                    "Connection": "close"}
+        if self.outbound_token:
+            headers["Authorization"] = f"Bearer {self.outbound_token}"
         if response is not None:
             for name in ("Content-Type", "Content-Range", "Accept-Ranges"):
                 value = response.getheader(name)
@@ -3799,12 +4584,24 @@ class PcReverseBridge:
                 upstream.putheader(name, value)
             upstream.putheader("Content-Length", str(length))
             upstream.endheaders()
-            while length:
-                chunk = response.read(min(CHUNK_SIZE, length))
-                if not chunk:
-                    raise OSError("Incomplete local bridge response")
-                upstream.send(chunk)
-                length -= len(chunk)
+            total = length
+            if total:
+                with self._lock:
+                    self._streams[req_id] = (0, total)
+            try:
+                while length:
+                    chunk = response.read(min(CHUNK_SIZE, length))
+                    if not chunk:
+                        raise OSError("Incomplete local bridge response")
+                    upstream.send(chunk)
+                    length -= len(chunk)
+                    with self._lock:
+                        self._bytes_sent += len(chunk)
+                        self._streams[req_id] = (total - length, total)
+            finally:
+                if total:
+                    with self._lock:
+                        self._streams.pop(req_id, None)
             with upstream.getresponse() as ack:
                 if ack.status not in (200, 204, 404):  # A reader can cancel before the response arrives.
                     raise OSError(f"Bridge response returned HTTP {ack.status}")
@@ -3817,9 +4614,9 @@ class PcReverseBridgeManager:
         self._lock = threading.Lock()
         self._closed = False
 
-    def start(self, key, target, local_port, endpoint):
+    def start(self, key, target, local_port, endpoint, outbound_token=None, inbound_token=None):
         with self._lock:
-            self._start(key, target, local_port, endpoint)
+            self._start(key, target, local_port, endpoint, outbound_token, inbound_token)
 
     def move(self, key, target):
         with self._lock:
@@ -3827,15 +4624,17 @@ class PcReverseBridgeManager:
             if previous:
                 self._start(key, target, previous.local_port, target)
 
-    def _start(self, key, target, local_port, endpoint):
+    def _start(self, key, target, local_port, endpoint, outbound_token=None, inbound_token=None):
         if self._closed:
             return
         previous = self._peers.get(key)
-        if previous and (previous.target, previous.local_port, previous.endpoint) == (target, local_port, endpoint):
+        if previous and (previous.target, previous.local_port, previous.endpoint,
+                         previous.outbound_token, previous.inbound_token) == (
+                             target, local_port, endpoint, outbound_token, inbound_token):
             return
         if previous:
             previous.stop()
-        bridge = PcReverseBridge(endpoint, target, local_port, self._peer_info)
+        bridge = PcReverseBridge(endpoint, target, local_port, self._peer_info, outbound_token, inbound_token)
         self._peers[key] = bridge
         bridge.start()
 
@@ -3850,10 +4649,11 @@ class PcReverseBridgeManager:
             bridge = self._peers.get(key)
             return bool(bridge and bridge.connected())
 
-    def diagnostics(self):
+    def diagnostics(self, *, progress=False):
         with self._lock:
             return [{"host": bridge.endpoint[0], "port": bridge.endpoint[1], "mode": "bridge",
-                     "state": "connected" if bridge.connected() else "connecting"}
+                     "state": "connected" if bridge.connected() else "connecting",
+                     **(bridge.stream_progress() if progress else {})}
                     for bridge in self._peers.values()]
 
     def close(self):
@@ -3931,6 +4731,7 @@ class PcRemotePreviewCache:
     def _evict(self, key):
         entry = self._entries[key]
         if entry is not None:
+            _COMIC_ZIP_POOL.invalidate(entry[0])
             entry[0].unlink()
         del self._entries[key]
         del self._users[key]
@@ -3972,6 +4773,7 @@ class PcRemotePreviewCache:
             self._condition.notify_all()
             self._condition.wait_for(lambda: not any(self._users.values()))
             if self._temp is not None:
+                _COMIC_ZIP_POOL.close_for_root(self._temp.name)
                 self._temp.cleanup()
                 self._temp = None
             self._entries.clear()
@@ -3985,9 +4787,9 @@ class PcLanPeerManager:
     LEGACY_PROGRESS_LIMIT = 128
     HANDSHAKE_NETWORKS = LAN_IPV4_NETWORKS + (ipaddress.IPv6Network("fc00::/7"),)
     LAN_NETWORKS = LAN_IPV4_NETWORKS + tuple(ipaddress.ip_network(network) for network in (
-        "127.0.0.0/8", "169.254.0.0/16",
-        "::1/128", "fc00::/7", "fe80::/10",
+        "fc00::/7", "fe80::/10",
     ))
+    CREDENTIAL_FIELDS = ("inboundToken", "outboundToken", "tokenHost")
     MIME_EXTENSIONS = {
         "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif",
         "image/bmp": ".bmp", "image/heic": ".heic", "image/heif": ".heif",
@@ -4007,6 +4809,12 @@ class PcLanPeerManager:
         self._save_peers = save_peers
         self._bridges = bridges
         self._lock = threading.RLock()
+        self._handshake_lock = threading.Lock()
+        self._pending_tokens = {}
+        self._pairing_failures = OrderedDict()
+        self._pairing_code = self._new_pairing_code()
+        self._pairing_token = None
+        self._pairing_expires = 0
         self._stop = threading.Event()
         self._thread = None
         self._handoff_workers = ThreadPoolExecutor(max_workers=8, thread_name_prefix="MyReader handoff")
@@ -4015,6 +4823,72 @@ class PcLanPeerManager:
 
     def set_reconnect_callback(self, callback):
         self._reconnect = callback
+
+    @staticmethod
+    def _new_pairing_code():
+        return f"{secrets.randbelow(1_000_000):06d}"
+
+    @property
+    def pairing_code(self):
+        with self._lock:
+            return self._pairing_code
+
+    def rotate_pairing_code(self):
+        with self._lock:
+            previous = self._pairing_code
+            while self._pairing_code == previous:
+                self._pairing_code = self._new_pairing_code()
+            self._pairing_token = None
+            return self._pairing_code
+
+    def issue_pairing_token(self):
+        with self._lock:
+            self._pairing_token = secrets.token_urlsafe(32)
+            self._pairing_expires = time.monotonic() + 120
+            return self._pairing_token
+
+    def check_pairing_code(self, source, code):
+        with self._lock:
+            now = time.monotonic()
+            if (self._pairing_token and now < self._pairing_expires
+                    and self._valid_token(code) and hmac.compare_digest(code, self._pairing_token)):
+                self._pairing_token = None
+                self._pairing_failures.pop(source, None)
+                return True
+            failures, expires = self._pairing_failures.pop(source, (0, 0))
+            if expires <= now:
+                failures = 0
+            if failures >= 5:
+                self._pairing_failures[source] = (failures, expires)
+                return False
+            if isinstance(code, str) and re.fullmatch(r"[0-9]{6}", code) and hmac.compare_digest(code, self._pairing_code):
+                return True
+            self._pairing_failures[source] = (failures + 1, now + 30)
+            if len(self._pairing_failures) > 4096:
+                self._pairing_failures.popitem(last=False)
+            return False
+
+    @staticmethod
+    def _valid_token(token):
+        return isinstance(token, str) and re.fullmatch(r"[A-Za-z0-9._~+/=-]{1,512}", token) is not None
+
+    def authenticated_peer(self, token, *, device_id=None):
+        if not self._valid_token(token):
+            return None
+        with self._lock:
+            if device_id is not None:
+                records = (self._paired.get(self._device_key(device_id), {}),)
+            else:
+                records = self._paired.values()
+            for record in records:
+                if (issued := record.get("inboundToken")) and hmac.compare_digest(token, issued):
+                    return dict(record)
+        return None
+
+    def _outbound_token(self, target):
+        with self._lock:
+            return next((record["outboundToken"] for record in self._paired.values()
+                         if record.get("outboundToken") and (record.get("tokenHost"), record["port"]) == target), None)
 
     @staticmethod
     def _device_key(device_id):
@@ -4054,6 +4928,11 @@ class PcLanPeerManager:
                 if key == self._device_key(self.device_id):
                     continue
                 saved = dict(self._peer_record(*address, record), pairedAt=int(record["pairedAt"]))
+                for field in ("inboundToken", "outboundToken"):
+                    if self._valid_token(record.get(field)):
+                        saved[field] = record[field]
+                if record.get("tokenHost"):
+                    saved["tokenHost"] = str(ipaddress.ip_address(record["tokenHost"]))
                 if key in pairs:
                     saved["pairedAt"] = min(saved["pairedAt"], pairs[key]["pairedAt"])
                 if (mode := record.get("linkMode", record.get("connectionMode"))) in ("direct", "bridge"):
@@ -4068,7 +4947,8 @@ class PcLanPeerManager:
             pairs = self._saved_pairs(records)
             removed = {key for key, record in self._paired.items() if key not in pairs
                        or self._address(record) != self._address(pairs[key])
-                       or record.get("linkMode") != pairs[key].get("linkMode")}
+                       or any(record.get(field) != pairs[key].get(field)
+                              for field in ("linkMode", *self.CREDENTIAL_FIELDS))}
             self._paired = {key: self._paired[key] if self._paired.get(key) == pair else pair
                             for key, pair in pairs.items()}
             for key in removed:
@@ -4136,10 +5016,14 @@ class PcLanPeerManager:
                 return address
         return self._lan_target(*address)
 
-    @staticmethod
     @contextmanager
-    def open_peer(target, route, *, method="GET", timeout=8, body=None, range_header=None):
+    def open_peer(self, target, route, *, method="GET", timeout=8, body=None, range_header=None,
+                  authenticate=True, request_headers=None):
         headers = {"User-Agent": "MyReader-PC/2.0", "Accept-Encoding": "identity", "Connection": "close"}
+        if request_headers:
+            headers.update(request_headers)
+        if authenticate and (token := self._outbound_token(target)):
+            headers["Authorization"] = f"Bearer {token}"
         if body is not None:
             headers["Content-Type"] = "application/json"
         if range_header is not None:
@@ -4220,6 +5104,8 @@ class PcLanPeerManager:
             key = claimed or self._find_address(address)
             saved = self._paired.get(key)
             moved = saved is not None and self._address(saved) != address
+            if moved and (saved.get("outboundToken") or saved.get("inboundToken")):
+                return
             if not moved:
                 previous = self._peers.get(key) or saved or self._peers.pop(address, {})
                 if saved is None and claimed and address in self._paired:
@@ -4268,7 +5154,9 @@ class PcLanPeerManager:
         seen = max(discovered.get("lastSeenAt", 0), self._paired_seen.get(key, 0))
         bridge_active = bool(self._bridges and self._bridges.is_active(key))
         address = self._address(saved or discovered)
-        return dict(saved | discovered, baseUrl=self._endpoint(*address), paired=bool(saved), manual=bool(saved),
+        public = {field: value for field, value in (saved | discovered).items()
+                  if field not in self.CREDENTIAL_FIELDS}
+        return dict(public, baseUrl=self._endpoint(*address), paired=bool(saved), manual=bool(saved),
                     lastSeenAt=seen or saved.get("pairedAt", 0), linkMode=saved.get("linkMode", "unknown"),
                     bridgeActive=bridge_active, online=bridge_active or bool(seen and seen >= self._now() - self.ttl * 1000))
 
@@ -4278,13 +5166,13 @@ class PcLanPeerManager:
             peers = (self._public_peer(key) for key in self._paired.keys() | self._peers.keys())
             return sorted(peers, key=lambda peer: (-peer["lastSeenAt"], peer["host"], peer["port"]))
 
-    def _json_request(self, target, route, payload=None, *, deadline=None, accepted_status=(200,)):
+    def _json_request(self, target, route, payload=None, *, deadline=None, accepted_status=(200,), authenticate=True):
         body = json.dumps(payload, allow_nan=False).encode("utf-8") if payload is not None else None
         timeout = 8 if deadline is None else deadline - time.monotonic()
         if timeout <= 0:
             raise TimeoutError("Peer request timed out")
         with self.open_peer(target, route, method="GET" if body is None else "POST", timeout=timeout,
-                            body=body) as response:
+                            body=body, authenticate=authenticate) as response:
             if response.status not in accepted_status:
                 raise HTTPError(route, response.status, f"Peer returned HTTP {response.status}", response.headers, None)
             try:
@@ -4315,11 +5203,16 @@ class PcLanPeerManager:
         if own_id and self._device_key(info.get("deviceId")) == own_id:
             raise ValueError("This host is the current device")
 
-    def _pair_verified(self, address, info, mode=None):
+    def _pair_verified(self, address, info, mode=None, credentials=None, *, public=True):
         with self._lock:
             self._expire()
             key = self._device_key(info.get("deviceId")) or self._find_address(address)
             previous = self._paired.get(key) or self._paired.get(address, {})
+            if credentials is None:
+                occupant = self._paired.get(self._find_address(address, paired_only=True), {})
+                if ((previous.get("inboundToken") and self._address(previous) != address)
+                        or (occupant.get("inboundToken") and self._device_key(occupant.get("deviceId")) != key)):
+                    raise PeerAddressForbidden("Pair with the repository again to change its address")
             seen = self._now()
             discovery = self._peers.get(key) or self._peers.get(address, {})
             record = dict(self._peer_record(*address, discovery | previous | info),
@@ -4329,6 +5222,10 @@ class PcLanPeerManager:
             mode = mode or previous.get("linkMode")
             if mode:
                 record.update(linkMode=mode, connectionMode=mode)
+            if self._device_key(previous.get("deviceId")) == key:
+                record.update({field: previous[field] for field in self.CREDENTIAL_FIELDS if field in previous})
+            if credentials is not None:
+                record.update(credentials)
             records = {other: peer for other, peer in self._paired.items()
                        if other == key or self._address(peer) != address}
             records[key] = record
@@ -4347,21 +5244,25 @@ class PcLanPeerManager:
                 self._peers[key] = dict(self._peer_record(*address, record), lastSeenAt=seen)
             if mode == "direct" and self._bridges:
                 self._bridges.remove_peer(key)
-            return self._public_peer(key)
+            return self._public_peer(key) if public else dict(record)
 
-    def accept_handshake(self, source, payload):
-        result = {"ok": True, "directReachable": False, "bridgeSupported": False}
+    def accept_handshake(self, source, payload, *, existing_token=None):
+        result = {"ok": True, "directReachable": False, "reachableUrl": None,
+                  "bridgeSupported": False, "deviceId": self.device_id}
         device_id = self._device_key(payload.get("deviceId"))
-        source_ip = ipaddress.ip_address(source)
-        if (device_id and device_id == self._device_key(self.device_id)) or (not source_ip.is_loopback and not any(
-                source_ip in network for network in self.HANDSHAKE_NETWORKS)):
-            return result
-        origin = self._endpoint(*self._peer_key(source, payload.get("port")))
+        if not device_id or device_id == self._device_key(self.device_id):
+            raise ValueError("A distinct peer deviceId is required")
+        origin_key = self._peer_key(source, payload.get("port"))
+        origin = self._endpoint(*origin_key)
+        peer_token = payload.get("peerToken")
+        if peer_token is not None and not self._valid_token(peer_token):
+            raise ValueError("Invalid peerToken")
         candidates = payload.get("candidateUrls", [])
         if not isinstance(candidates, list):
             raise ValueError("candidateUrls must be an array")
+        selected, peer_info = origin_key, payload
         seen = set()
-        for url in (origin, *candidates):
+        for url in (origin, *candidates[:16]):
             if not isinstance(url, str):
                 continue
             try:
@@ -4379,64 +5280,98 @@ class PcLanPeerManager:
                 continue
             seen.add(key)
             try:
-                info = self._json_request(key, "/api/info", deadline=time.monotonic() + 1.5)
+                info = self._json_request(key, "/api/info", deadline=time.monotonic() + 1.5, authenticate=False)
                 self._validate_peer_info(info)
                 verified_id = self._device_key(info.get("deviceId"))
-                if device_id and verified_id and verified_id != device_id:
+                if verified_id != device_id:
                     continue
                 self._peer_record(*key, info)
             except (OSError, HTTPException, ValueError, TypeError, OverflowError, RecursionError):
                 continue
-            self._pair_verified(key, info, "direct")
-            return dict(result, directReachable=True, reachableUrl=self._endpoint(*key))
-        return result
+            selected, peer_info = key, payload | info | {"deviceId": payload["deviceId"]}
+            result.update(directReachable=True, reachableUrl=self._endpoint(*key))
+            break
+        with self._lock:
+            previous = self._paired.get(device_id, {})
+            if existing_token and not self.authenticated_peer(existing_token, device_id=device_id):
+                return None
+            issued = (previous.get("inboundToken")
+                      or self._pending_tokens.get(device_id)
+                      or secrets.token_urlsafe(32))
+            credentials = {"inboundToken": issued}
+            if peer_token:
+                credentials.update(outboundToken=peer_token, tokenHost=selected[0])
+            elif previous.get("outboundToken") and self._address(previous) != selected:
+                credentials["tokenHost"] = selected[0]
+            self._pair_verified(selected, peer_info, "direct" if result["directReachable"] else None,
+                                credentials=credentials, public=False)
+        return dict(result, authToken=issued)
 
     def paired_keys(self):
         with self._lock:
             return [self._address(peer) for peer in self._paired.values()]
 
-    def handshake_peer(self, host, port, local_port, payload):
+    def handshake_peer(self, host, port, local_port, payload, *, pairing_code=None, connect=False):
         address = self._peer_key(host, port)
-        with self._lock:
-            key = self._find_address(address, paired_only=True)
-            original = self._paired.get(key)
-        if original is None:
-            raise ValueError("Connect to the repository before starting a handshake")
-        mode = "unknown"
-        target = None
-        responded = False
-        try:
+        if pairing_code is not None and not self._valid_token(pairing_code):
+            raise ValueError("Invalid pairing code or token")
+        with self._handshake_lock:
             target = self._lan_target(*address)
-            response = self._json_request(target, "/api/handshake", payload, deadline=time.monotonic() + 8)
-            responded = True
+            if connect:
+                info = self._json_request(target, "/api/info", authenticate=False)
+                self._validate_peer_info(info)
+            else:
+                with self._lock:
+                    info = self._paired.get(self._find_address(address, paired_only=True))
+                if info is None:
+                    return None
+            key = self._device_key(info.get("deviceId")) or address
+            if info.get("authRequired") is True and key == address:
+                raise ValueError("Peer did not identify itself")
+            with self._lock:
+                original = self._paired.get(key)
+                issued = (original or {}).get("inboundToken") or secrets.token_urlsafe(32)
+                self._pending_tokens[key] = issued
+            request = dict(payload, peerToken=issued)
+            if pairing_code is not None:
+                request["pairingCode"] = pairing_code
+            try:
+                return self._finish_handshake(address, target, local_port, key, info, original, request)
+            finally:
+                with self._lock:
+                    self._pending_tokens.pop(key, None)
+
+    def _finish_handshake(self, address, target, local_port, key, info, original, request):
+        response = {}
+        try:
+            response = self._json_request(target, "/api/handshake", request, deadline=time.monotonic() + 8)
+        except (HTTPError, OSError, HTTPException, ValueError, RecursionError) as exc:
+            if (isinstance(exc, HTTPError) and exc.code == 401) or info.get("authRequired") is True:
+                raise
+        with self._lock:
+            if original is not None and key not in self._paired:
+                return None
+            mode, credentials = None, None
             if isinstance(response, dict) and response.get("ok") is True:
+                returned_id = self._device_key(response.get("deviceId"))
+                outbound = response.get("authToken")
+                if outbound is not None:
+                    if not self._valid_token(outbound) or returned_id != key:
+                        raise ValueError("Peer returned invalid handshake credentials")
+                    credentials = {"outboundToken": outbound, "inboundToken": request["peerToken"],
+                                   "tokenHost": target[0]}
                 if response.get("directReachable") is True:
                     mode = "direct"
                 elif response.get("directReachable") is False and response.get("bridgeSupported") is True:
                     mode = "bridge"
-        except (OSError, HTTPException, ValueError, RecursionError):
-            # A saved bridge can resume polling while the phone is temporarily offline.
-            if target is not None and original.get("linkMode") == "bridge":
-                mode = "bridge"
-        with self._lock:
-            if key not in self._paired:
-                return None
-            if self._paired[key] is original and responded:
-                self._paired_seen[key] = self._now()
-            if self._paired[key] is original and (mode != "unknown" or original.get("linkMode")):
-                record = dict(original)
-                if mode == "unknown":
-                    record.pop("linkMode", None)
-                    record.pop("connectionMode", None)
-                else:
-                    record.update(linkMode=mode, connectionMode=mode)
-                if record != original:
-                    self._store_pairs(self._paired | {key: record})
-                if self._bridges:
-                    if mode == "bridge":
-                        self._bridges.start(key, target, local_port, address)
-                    else:
-                        self._bridges.remove_peer(key)
+            if credentials is None and info.get("authRequired") is True:
+                raise ValueError("Peer did not return handshake credentials")
+            current = self._paired.get(key, {})
+            if credentials is None and current.get("outboundToken") and (current.get("tokenHost"), current["port"]) != target:
+                raise PeerAddressForbidden("Pair with the repository again to change its address")
+            record = self._pair_verified(address, info, mode, credentials=credentials, public=False)
+            if self._bridges and record.get("linkMode") == "bridge":
+                self._bridges.start(key, target, local_port, address, record.get("outboundToken"), record.get("inboundToken"))
             return self._public_peer(key)
 
     def remove_peer(self, host, port, *, device_id=None):
@@ -4476,7 +5411,17 @@ class PcLanPeerManager:
             raise ValueError("Invalid MyReader peer catalog")
         return catalog
 
-    def push_progress(self, target, payload):
+    def paired_device(self, target):
+        with self._lock:
+            return next((key for key, peer in self._paired.items()
+                         if peer.get("outboundToken") and (peer.get("tokenHost"), peer["port"]) == target), None)
+
+    def authenticated_targets(self):
+        with self._lock:
+            return [((peer["tokenHost"], peer["port"]), key) for key, peer in self._paired.items()
+                    if peer.get("outboundToken") and peer.get("tokenHost")]
+
+    def push_progress(self, target, payload, *, deadline=None):
         metadata = ("title", "mediaType", "fileSizeBytes")
         key = target, payload["itemId"]
         with self._lock:
@@ -4484,25 +5429,28 @@ class PcLanPeerManager:
             if cached is not None and cached[1] > time.monotonic():
                 payload = cached[0] | payload
                 self._legacy_progress.move_to_end(key)
-        result = self._json_request(target, "/api/progress", payload)
+        options = {"deadline": deadline} if deadline is not None else {}
+        result = self._json_request(target, "/api/progress", payload, **options)
         if not isinstance(result, dict) or result.get("updated") is not False or all(field in payload for field in metadata):
             return result
 
         # Older Android servers require catalog fields and report updated=false when they are missing.
         try:
-            catalog = self._read_catalog(target)
+            catalog = self._read_catalog(target, **options)
         except (URLError, ValueError, RecursionError):
             return result
         item = next((item for item in catalog if item.get("id") == payload["itemId"]), {})
         if not all(field in item for field in metadata):
             return result
         fields = {field: item[field] for field in metadata}
+        if "contentFingerprint" in item:
+            fields["contentFingerprint"] = item["contentFingerprint"]
         with self._lock:
             self._legacy_progress[key] = (fields, time.monotonic() + self.LEGACY_PROGRESS_TTL)
             self._legacy_progress.move_to_end(key)
             if len(self._legacy_progress) > self.LEGACY_PROGRESS_LIMIT:
                 self._legacy_progress.popitem(last=False)
-        return self._json_request(target, "/api/progress", fields | payload)
+        return self._json_request(target, "/api/progress", fields | payload, **options)
 
     def _handoff_candidate(self, peer, deadline):
         try:
@@ -4598,26 +5546,26 @@ class PcLanPeerManager:
         return self._pull_catalog_item(target, item_id, item, index, reporter, (0, 1))
 
     def _pull_catalog_item(self, target, item_id, item, index, reporter, progress_range):
+        from pc_lan_sync import resume_download, valid_fingerprint
+
         route_id = quote(str(item_id), safe="")
-        with staged_path(index.primary_dir) as temp:
+        with index.transfer_part(target, item_id, item) as temp:
             bookmarks = self._json_request(target, "/api/bookmarks/" + route_id)
             if not isinstance(bookmarks, list) or any(not isinstance(mark, dict) for mark in bookmarks):
                 raise ValueError("Invalid peer bookmarks")
             size = item.get("fileSizeBytes")
             if type(size) is not int or size < 0:
                 raise ValueError("Invalid peer file size")
-            if reporter:
+            def report(saved, total):
                 reporter.check_cancelled()
-            with self.open_peer(target, "/api/file/" + route_id) as response, temp.open("wb") as output:
-                if response.status != 200:
-                    raise URLError(f"Peer returned HTTP {response.status}")
-                extension = self.MIME_EXTENSIONS.get(response.headers.get_content_type())
-                observed = response.getheader("Content-Length")
-                if observed is not None and int(observed) != size:
-                    raise ValueError("Peer file size changed")
-                copy_chunks(response, output, size, reporter, progress_range=progress_range)
-                if observed is None and response.read(1):
-                    raise ValueError("Peer sent more bytes than expected")
+                start, end = progress_range
+                reporter.update(start + (end - start) * saved / total if total else -1,
+                                f"{saved:,} bytes transferred")
+
+            _, mime = resume_download(self.open_peer, target, "/api/file/" + route_id, temp, size,
+                                      expected_fingerprint=valid_fingerprint(item.get("contentFingerprint")),
+                                      report=report if reporter else None)
+            extension = self.MIME_EXTENSIONS.get(mime)
             if reporter:
                 reporter.check_cancelled()
             result = index.publish_generated(temp, item.get("title"), item.get("mediaType"), item, bookmarks,
@@ -4626,27 +5574,4 @@ class PcLanPeerManager:
 
     def sync_progress(self, host, port, index):
         target = self._lan_target(*self._peer_key(host, port))
-        remote = self._read_catalog(target)
-        by_signature = defaultdict(list)
-        for item in remote:
-            by_signature[self._signature(item)].append(item)
-        local = defaultdict(list)
-        for item in index.rescan():
-            local[self._signature(item)].append(item)
-        pulled, pushed = 0, 0
-        for signature, matches in local.items():
-            peers = by_signature.get(signature, [])
-            if len(matches) != 1 or len(peers) != 1:
-                continue
-            here, there = matches[0], peers[0]
-            here_time, there_time = here["lastOpenedAt"], int(there.get("lastOpenedAt", 0))
-            if there_time > here_time:
-                pulled += bool(index.update_progress(dict(there, itemId=here["id"])))
-            elif here_time > there_time:
-                response = self._json_request(target, "/api/progress", dict(here, itemId=there["id"]))
-                pushed += bool(response.get("updated"))
-        return {"pulled": pulled, "pushed": pushed, "updatedCount": pulled + pushed}
-
-    @staticmethod
-    def _signature(item):
-        return tuple(item.get(key) for key in ("title", "mediaType", "fileSizeBytes"))
+        return index.sync_peer(target, device_id=self.paired_device(target))

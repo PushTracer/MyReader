@@ -2,7 +2,7 @@ package com.myreader.feature.pdf
 
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.Rect
+import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.util.LruCache
@@ -20,10 +20,23 @@ import java.io.File
  * - Optional smart white-margin auto-crop heuristic for scanned / multi-image PDFs
  * - Background pre-rendering of neighboring pages for instant zero-lag page flips
  */
-class PdfRenderEngine(file: File) : Closeable {
+class PdfRenderEngine(
+    private val pfd: ParcelFileDescriptor,
+    private val tempFileToDelete: File? = null
+) : Closeable {
 
-    private val pfd: ParcelFileDescriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-    private val renderer: PdfRenderer = PdfRenderer(pfd)
+    constructor(file: File, tempFileToDelete: File? = null) : this(
+        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY),
+        tempFileToDelete
+    )
+
+    private val renderer: PdfRenderer = try {
+        PdfRenderer(pfd)
+    } catch (e: Exception) {
+        pfd.close()
+        tempFileToDelete?.delete()
+        throw e
+    }
     private val renderMutex = Mutex()
 
     val pageCount: Int get() = renderer.pageCount
@@ -84,54 +97,148 @@ class PdfRenderEngine(file: File) : Closeable {
 
     /**
      * Fast sampling-based white-border detector for scanned books and manga PDFs.
-     * Samples every 6th pixel to keep execution under ~4ms per page.
+     * Reads sampled rows in bulk via `getPixels` (1 JNI call per sampled row) instead of per-pixel `getPixel`.
      */
     private fun trimWhiteMargins(source: Bitmap): Bitmap {
         val w = source.width
         val h = source.height
-        val step = 6
-        var minX = w
-        var minY = h
-        var maxX = 0
-        var maxY = 0
-
-        for (y in 0 until h step step) {
-            for (x in 0 until w step step) {
-                val px = source.getPixel(x, y)
-                val r = (px shr 16) and 0xFF
-                val g = (px shr 8) and 0xFF
-                val b = px and 0xFF
-                if (r < 242 || g < 242 || b < 242) {
-                    if (x < minX) minX = x
-                    if (x > maxX) maxX = x
-                    if (y < minY) minY = y
-                    if (y > maxY) maxY = y
-                }
-            }
-        }
-
-        if (minX >= maxX || minY >= maxY) return source
-
-        val pad = (w * 0.02f).toInt().coerceAtLeast(8)
-        val rect = Rect(
-            (minX - pad).coerceAtLeast(0),
-            (minY - pad).coerceAtLeast(0),
-            (maxX + pad).coerceAtMost(w),
-            (maxY + pad).coerceAtMost(h)
-        )
-        // Skip cropping if savings are negligible (< 5%)
-        if (rect.width() > w * 0.95f && rect.height() > h * 0.95f) return source
+        val bounds = findContentBounds(w, h, step = 6) { y, outRow ->
+            source.getPixels(outRow, 0, w, 0, y, w, 1)
+            outRow
+        } ?: return source
 
         return runCatching {
-            val cropped = Bitmap.createBitmap(source, rect.left, rect.top, rect.width(), rect.height())
+            val cropped = Bitmap.createBitmap(
+                source,
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top
+            )
             if (cropped !== source) source.recycle()
             cropped
         }.getOrElse { source }
+    }
+
+    /**
+     * Render a crisp screen-resolution tile matching the zoomed/panned PDF viewport via Matrix,
+     * fixing blurry rasterization when zoom exceeds 2600px full-page limits.
+     */
+    suspend fun renderViewportTile(
+        pageIndex: Int,
+        zoom: Float,
+        panX: Float,
+        panY: Float,
+        viewportWidthPx: Int,
+        viewportHeightPx: Int
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        if (pageIndex !in 0 until pageCount || zoom <= 1.05f) return@withContext null
+        val outW = viewportWidthPx.coerceIn(240, 2400)
+        val outH = viewportHeightPx.coerceIn(240, 2800)
+        renderMutex.withLock {
+            runCatching {
+                renderer.openPage(pageIndex).use { page ->
+                    val (scale, tx, ty) = computeTileMatrixValues(
+                        pageWidth = page.width,
+                        pageHeight = page.height,
+                        viewportWidth = outW,
+                        viewportHeight = outH,
+                        zoom = zoom,
+                        panX = panX,
+                        panY = panY
+                    )
+                    val matrix = Matrix().apply {
+                        setScale(scale, scale)
+                        postTranslate(tx, ty)
+                    }
+                    Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888).also { bmp ->
+                        bmp.eraseColor(Color.WHITE)
+                        page.render(bmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    }
+                }
+            }.getOrNull()
+        }
     }
 
     override fun close() {
         bitmapCache.evictAll()
         runCatching { renderer.close() }
         runCatching { pfd.close() }
+        runCatching { tempFileToDelete?.delete() }
+    }
+
+    internal data class CropBounds(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+        val width: Int get() = right - left
+        val height: Int get() = bottom - top
+    }
+
+    internal companion object {
+        internal data class TileTransform(val scale: Float, val translateX: Float, val translateY: Float)
+
+        internal fun computeTileMatrixValues(
+            pageWidth: Int,
+            pageHeight: Int,
+            viewportWidth: Int,
+            viewportHeight: Int,
+            zoom: Float,
+            panX: Float,
+            panY: Float
+        ): TileTransform {
+            val pw = pageWidth.coerceAtLeast(1).toFloat()
+            val ph = pageHeight.coerceAtLeast(1).toFloat()
+            val vw = viewportWidth.coerceAtLeast(1).toFloat()
+            val vh = viewportHeight.coerceAtLeast(1).toFloat()
+            val baseFit = minOf(vw / pw, vh / ph)
+            val effectiveScale = baseFit * zoom
+            val drawnW = pw * effectiveScale
+            val drawnH = ph * effectiveScale
+            val tx = (vw - drawnW) * 0.5f + panX
+            val ty = (vh - drawnH) * 0.5f + panY
+            return TileTransform(effectiveScale, tx, ty)
+        }
+
+        inline fun findContentBounds(
+            width: Int,
+            height: Int,
+            step: Int = 6,
+            readRow: (y: Int, buffer: IntArray) -> IntArray
+        ): CropBounds? {
+            if (width <= 0 || height <= 0) return null
+            val rowBuf = IntArray(width)
+            var minX = width
+            var minY = height
+            var maxX = -1
+            var maxY = -1
+
+            var y = 0
+            while (y < height) {
+                val row = readRow(y, rowBuf)
+                var x = 0
+                while (x < width) {
+                    val px = row[x]
+                    val r = (px shr 16) and 0xFF
+                    val g = (px shr 8) and 0xFF
+                    val b = px and 0xFF
+                    if (r < 242 || g < 242 || b < 242) {
+                        if (x < minX) minX = x
+                        if (x > maxX) maxX = x
+                        if (y < minY) minY = y
+                        if (y > maxY) maxY = y
+                    }
+                    x += step
+                }
+                y += step
+            }
+
+            if (minX >= maxX || minY >= maxY) return null
+
+            val pad = (width * 0.02f).toInt().coerceAtLeast(8)
+            val left = (minX - pad).coerceAtLeast(0)
+            val top = (minY - pad).coerceAtLeast(0)
+            val right = (maxX + pad).coerceAtMost(width)
+            val bottom = (maxY + pad).coerceAtMost(height)
+            if (right - left > width * 0.95f && bottom - top > height * 0.95f) return null
+            return CropBounds(left, top, right, bottom)
+        }
     }
 }
