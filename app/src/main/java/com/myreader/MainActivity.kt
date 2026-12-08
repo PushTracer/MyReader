@@ -41,6 +41,7 @@ class MainActivity : FragmentActivity() {
                 MyReaderApp(
                     container = container,
                     widthSizeClass = windowSizeClass.widthSizeClass,
+                    heightSizeClass = windowSizeClass.heightSizeClass,
                     initialExternalItem = externalOpenedItem.value
                 )
             }

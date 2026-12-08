@@ -34,6 +34,8 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 import myreader_desktop
 import myreader_pc_server
 import pc_engines
+from pc_desktop_native import DesktopInstance, ingest_paths
+from pc_legado_runtime import run_script
 import pc_lan_sync
 import pc_library_state
 import pc_remote_library
@@ -306,6 +308,25 @@ class EmbeddedServerTests(unittest.TestCase):
               patch.object(myreader_desktop, "launch_desktop_window", side_effect=open_fallback)):
             self.assertEqual(0, myreader_desktop.run_desktop([self.root], 0, None, False))
         self.assert_server_stopped(opened_ports[0])
+
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows instance lock")
+    def test_desktop_second_instance_forwards_multiple_paths_and_releases_lock(self):
+        profile = self.root / "native"
+        first, second = DesktopInstance(profile), DesktopInstance(profile)
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        self.assertTrue(first.claim())
+        inbox = Queue()
+        first.listen(inbox.put_nowait)
+        self.assertFalse(second.claim())
+        paths = [str(self.root / name) for name in ("a file.pdf", "another file.txt")]
+        second.forward(paths)
+        self.assertEqual(paths, inbox.get(timeout=2))
+        delivery = first.thread
+        first.close()
+        self.assertFalse(delivery.is_alive())
+        self.assertTrue(second.claim())
 
 
 class PcServerTests(HttpTests):
@@ -1116,6 +1137,26 @@ class StorageAndTaskTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
 
+    def test_subscription_and_transfer_tasks_run_while_workshop_pool_is_busy(self):
+        tasks = PcBackgroundTaskManager()
+        self.addCleanup(tasks.close)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        started = Queue()
+
+        def occupy(reporter):
+            started.put_nowait(True)
+            release.wait(5)
+
+        for _ in range(3):
+            tasks.enqueue("PDF", "Workshop", "", occupy)
+        for _ in range(3):
+            started.get(timeout=1)
+        markers = Queue()
+        for lane in ("network", "subscriptions", "storage"):
+            tasks.enqueue("TEST", lane, "", lambda _, lane=lane: markers.put_nowait(lane), lane=lane)
+        self.assertEqual({"network", "subscriptions", "storage"}, {markers.get(timeout=1) for _ in range(3)})
+
     def test_workers_cancel_queued_and_running_tasks_and_persist_receipts(self):
         receipts = self.root / ".tasks.json"
         tasks = PcBackgroundTaskManager(receipts)
@@ -1217,6 +1258,171 @@ class DesktopApiTests(HttpTests):
     def task_finished(self, task_id):
         tasks = self.json_request("GET", "/api/tasks")["tasks"]
         return next((task for task in tasks if task["id"] == task_id and task["status"] != "RUNNING"), None)
+
+    def test_native_import_links_files_and_moves_folders_without_copying(self):
+        external = self.base / "incoming"
+        external.mkdir()
+        book = external / "same.txt"
+        book.write_text("sample", encoding="utf-8")
+        types = myreader_pc_server.EXT_TO_MEDIA_TYPE
+        added = ingest_paths(self.index, [str(book)], "add", types)
+        self.assertEqual([], added["errors"])
+        file, = added["items"]
+        self.assertTrue(file["direct"])
+        self.assertTrue(book.samefile(self.index.item_path(file["id"])))
+        self.assertEqual(added, ingest_paths(self.index, [str(book)], "add", types))
+        linked_folder = external / "linked"
+        linked_folder.mkdir()
+        (linked_folder / "volume.txt").write_text("linked", encoding="utf-8")
+        linked = ingest_paths(self.index, [str(linked_folder)], "add", types)
+        self.assertEqual([], linked["errors"])
+        self.assertTrue((linked_folder / "volume.txt").samefile(self.root / "linked" / "volume.txt"))
+        self.assertEqual(linked, ingest_paths(self.index, [str(linked_folder)], "add", types))
+        album = external / "album"
+        album.mkdir()
+        (album / "chapter.txt").write_text("chapter", encoding="utf-8")
+        inode = (album / "chapter.txt").stat().st_ino
+        moved = ingest_paths(self.index, [str(album)], "move", types)
+        self.assertEqual([], moved["errors"])
+        self.assertFalse(album.exists())
+        self.assertFalse(moved["items"][0]["direct"])
+        self.assertEqual(inode, (self.root / "album" / "chapter.txt").stat().st_ino)
+        self.assertEqual([file["id"]], [entry["id"] for entry in
+                         self.json_request("GET", "/api/catalog?itemId=" + file["id"])])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows Recycle Bin")
+    def test_recycle_routes_to_windows_and_preserves_catalog_on_failure(self):
+        item, path, _ = self.add_sample()
+        route = "/api/file/" + item["id"] + "?recycle=1"
+        with patch("send2trash.send2trash", side_effect=OSError("Recycle Bin unavailable")) as recycle:
+            self.assertEqual(409, self.request("DELETE", route)[0])
+            recycle.assert_called_once_with(str(path))
+        self.assertEqual(item["id"], self.catalog()["sample"]["id"])
+        with patch("send2trash.send2trash", side_effect=lambda source: Path(source).unlink()) as recycle:
+            self.assertEqual(200, self.request("DELETE", route)[0])
+            recycle.assert_called_once_with(str(path))
+        self.assertNotIn("sample", self.catalog())
+
+    def test_paused_sharing_blocks_bridge_requests_but_leaves_local_reader_running(self):
+        self.index.sharing_paused.set()
+        self.assertEqual(503, self.request("GET", "/api/catalog", headers={"X-MyReader-Bridge": "1"})[0])
+        self.assertEqual(503, self.request("GET", "/api/info", headers={"Host": "192.168.1.4"})[0])
+        self.assertEqual(200, self.request("GET", "/api/catalog")[0])
+        self.index.sharing_paused.clear()
+        self.assertEqual(200, self.request("GET", "/api/catalog", headers={"X-MyReader-Bridge": "1"})[0])
+
+    def test_legado_xpath_js_and_origin_scoped_persistent_cookies(self):
+        public = "http://example.com"
+        observed = []
+
+        class Site(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                observed.append((self.headers.get("Host"), self.headers.get("Cookie")))
+                if self.path.startswith("/q?"):
+                    body = b'<main><article><a href="/book">sample</a></article></main>'
+                    self.send_response(200)
+                    self.send_header("Set-Cookie", "session=fixture; Path=/; HttpOnly")
+                elif self.path == "/redirect":
+                    body = b""
+                    self.send_response(302)
+                    self.send_header("Location", "http://example.net/elsewhere")
+                else:
+                    body = b'<p id="chapter">chapter text</p>'
+                    self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        site_port = self.start_server(Site)
+        configured = {
+            "bookSourceName": "XPath and script", "bookSourceUrl": public,
+            "searchUrl": '@js: "/q?key=" + encodeURIComponent(key)',
+            "ruleSearch": {"bookList": "@XPath://article", "name": ".//a/text()<js>result.toUpperCase()</js>",
+                           "bookUrl": "@XPath:.//a/@href"},
+            "ruleContent": {"content": "//p[@id='chapter']/text()@js: result.replace('text', 'content')"}
+        }
+        imported = self.post("/api/novel/import-legado", {"jsonText": json.dumps(configured)})
+        source_id = next(item["id"] for item in imported["sources"] if item["name"] == configured["bookSourceName"])
+        real_addresses = pc_engines._public_addresses
+
+        def local_fixture(host, port):
+            if host in ("example.com", "example.net"):
+                return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", site_port))]
+            return real_addresses(host, port)
+
+        with patch.object(pc_engines, "_public_addresses", side_effect=local_fixture):
+            found, = self.post("/api/novel/search", {"query": "sample", "sourceId": source_id})["results"]
+            self.assertEqual(("SAMPLE", public + "/book"), (found["title"], found["bookUrl"]))
+            chapter = {"sourceId": source_id, "chapterUrl": public + "/redirect"}
+            self.assertEqual("chapter content", self.post("/api/novel/chapter-content", chapter)["content"])
+            self.assertEqual([("example.com", None), ("example.com", "session=fixture"), ("example.net", None)], observed)
+            reopened = PcLibraryIndex(self.root, [self.extra], "Reopened", config_file=self.config_file)
+            self.addCleanup(reopened.close)
+            runtime = reopened._source_runtime(reopened.novel_source(source_id))
+            cookies = runtime["_cookies"]
+            self.assertEqual("session=fixture", cookies.header(public + "/book", ("http", "example.com", 80)))
+            self.assertIsNone(cookies.header(public + "/book", ("http", "example.com", 81)))
+            source = dict(runtime, id="unrelated-source")
+            self.assertIsNone(reopened._source_runtime(source)["_cookies"].header(
+                public + "/book", ("http", "example.com", 80)))
+
+    def test_restricted_js_has_no_host_apis_and_enforces_time_and_output_limits(self):
+        deadline = lambda: time.monotonic() + 2
+        self.assertEqual(["undefined"] * 7, run_script(
+            "[typeof fetch, typeof XMLHttpRequest, typeof require, typeof java, typeof std, typeof os, typeof readFile]",
+            "", deadline=deadline()))
+        self.assertEqual("abc", run_script("result += 'c';", "ab", deadline=deadline()))
+        for script in ("for (;;) {}", "'x'.repeat(1024 * 1024 + 1)", "java.ajax('http://127.0.0.1/')"):
+            with self.subTest(script=script), self.assertRaises(ValueError):
+                run_script(script, "", deadline=deadline())
+        with self.assertRaises(pc_engines.PeerAddressForbidden):
+            url, _, _, _, _ = pc_engines._legado_request('@js: "http://127.0.0.1/x"', "https://example.com")
+            pc_engines._public_fetch(url, deadline(), 1024)
+
+    def test_novel_and_comic_subscription_cache_only_missing_chapters(self):
+        routes = [("builtin_novel_wikisource_zh", "TEXT"), ("builtin_comic_mangadex", "COMIC")]
+        for source_id, media in routes:
+            with self.subTest(media=media):
+                book_url = "https://example.com/subscription/" + media
+                read = self.post("/api/novel/reading-list", {"sourceId": source_id, "bookUrl": book_url,
+                                                           "title": media, "isFavorite": True})
+                chapters = [{"title": "Chapter 1", "url": book_url + "/one"}]
+                body = {"key": read["key"]}
+                cached = []
+
+                def fetch(url, source):
+                    cached.append(url)
+                    return {"content": "Chapter text"}
+
+                def comic(source, parts, output, reporter, **_):
+                    cached.extend(part["url"] for part in parts)
+                    with ZipFile(output, "w") as archive:
+                        archive.writestr("001.png", b"\x89PNG\r\n\x1a\n")
+                    return 1
+
+                def task(action):
+                    task_id = self.post("/api/novel/subscriptions/" + action, body)["taskId"]
+                    result = wait_for(lambda: self.task_finished(task_id))
+                    self.assertEqual("COMPLETED", result["status"], result)
+
+                with (patch.object(PcWebNovelScraper, "fetch_book_details", side_effect=lambda *_: {"chapters": chapters}),
+                      patch.object(PcWebNovelScraper, "chapter_payload", side_effect=fetch),
+                      patch.object(myreader_pc_server, "download_comic_to_cbz", side_effect=comic)):
+                    task("check")
+                    self.assertEqual([], cached)
+                    record = next(item for item in self.index.online_reads() if item["key"] == read["key"])
+                    self.assertEqual((1, 1), (record["availableChapters"], record["uncachedChapters"]))
+                    task("cache")
+                    chapters.append({"title": "Chapter 2", "url": book_url + "/two"})
+                    task("cache")
+                    task("cache")
+                self.assertEqual([chapter["url"] for chapter in chapters], cached)
+                item = self.catalog()[media + " - Chapter 1"]
+                self.assertEqual(media, item["mediaType"])
+
 
     def test_hide_covers_setting_defaults_and_persists_across_restart(self):
         route = "/api/settings"

@@ -17,9 +17,14 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -40,12 +45,15 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.windowsizeclass.WindowHeightSizeClass
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -72,6 +80,7 @@ import com.myreader.core.storage.LibraryItemEntity
 import com.myreader.core.storage.MediaType
 import com.myreader.core.storage.ReaderDocument
 import com.myreader.core.tasks.GlobalTaskFloatingOverlay
+import com.myreader.core.tasks.TaskCenterModalSheet
 import com.myreader.core.tasks.TaskStatus
 import com.myreader.feature.audio.AudiobookPlayerScreen
 import com.myreader.feature.bookshelf.BookshelfScreen
@@ -88,6 +97,9 @@ import com.myreader.feature.ppt.PptxViewerScreen
 import com.myreader.feature.reader.TextReaderScreen
 import com.myreader.feature.reader.scraper.WebNovelScreen
 import com.myreader.feature.storage.StorageSenseScreen
+import com.myreader.feature.tablet.LocalTabletNoteAccess
+import com.myreader.feature.tablet.TabletNoteAccess
+import com.myreader.feature.tablet.tabletNoteIdentity
 import com.myreader.feature.tools.ToolsHubScreen
 import com.myreader.feature.video.VideoPlayerScreen
 import com.myreader.feature.word.DocxBlock
@@ -141,12 +153,17 @@ private sealed class SubRoute {
 fun MyReaderApp(
     container: AppContainer,
     widthSizeClass: WindowWidthSizeClass,
-    initialExternalItem: LibraryItemEntity? = null
+    initialExternalItem: LibraryItemEntity? = null,
+    heightSizeClass: WindowHeightSizeClass = WindowHeightSizeClass.Medium
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
     val scope = rememberCoroutineScope()
     val isExpanded = widthSizeClass != WindowWidthSizeClass.Compact
+    val useReaderSidebar = widthSizeClass == WindowWidthSizeClass.Expanded &&
+        heightSizeClass != WindowHeightSizeClass.Compact
+    val compactNavigation = widthSizeClass == WindowWidthSizeClass.Compact ||
+        heightSizeClass == WindowHeightSizeClass.Compact
 
     LaunchedEffect(Unit) {
         runCatching { container.skinRepository.initialize() }
@@ -515,6 +532,25 @@ fun MyReaderApp(
         Box(modifier = Modifier.fillMaxSize()) {
             when (val sub = activeSubRoute) {
             is SubRoute.OpenItem -> {
+                val taskManager = container.backgroundTaskManager
+                val tasks by taskManager.tasks.collectAsState()
+                val runningTaskCount = tasks.count { it.status == TaskStatus.RUNNING }
+                val inPip = LocalIsInPiPMode.current
+                val showTaskFooter = runningTaskCount > 0 && !inPip
+                var showReaderTasks by remember { mutableStateOf(false) }
+                val noteAccess = remember(sub, container) {
+                    val remoteScope = sub.remoteOriginalItemId?.let { remoteId ->
+                        tabletNoteIdentity("lan", sub.remoteDeviceId.ifBlank { sub.remoteBaseUrl.orEmpty().trimEnd('/') }, remoteId)
+                    }
+                    val localPrivate = sub.item.isPrivate && sub.returnToVault &&
+                        !sub.returnToLanSync && !sub.returnToCloudVault
+                    TabletNoteAccess(
+                        dao = if (!sub.item.isPrivate || localPrivate) container.database.bookmarkDao() else null,
+                        storageId = remoteScope?.let { "tablet_note_$it" },
+                        privateKey = if (localPrivate) container.privacyVaultManager::getOrCreateMasterKey else null,
+                        sensitive = sub.item.isPrivate
+                    )
+                }
                 val externalProgress: ((Long, Long, Float) -> Unit)? = remember(sub.item.id, sub.returnToExternalSources) {
                     if (sub.returnToExternalSources) {
                         { position, total, fraction -> externalStore.saveProgress(sub.item.id, position, total, fraction) }
@@ -524,90 +560,117 @@ fun MyReaderApp(
                     buildRemoteProgressCallback(sub)
                 }
                 val progressCallback = externalProgress ?: lanProgress
-                when (sub.item.resolvedType()) {
-                    MediaType.PDF -> PdfReaderScreen(
-                        item = sub.item,
-                        resolvedFile = sub.resolvedFile,
-                        isExpandedScreen = isExpanded,
-                        database = container.database,
-                        onRemoteProgressUpdate = progressCallback,
-                        document = sub.document,
-                        persistLocalProgress = !sub.returnToExternalSources,
-                        onBack = { closeSubRoute() }
-                    )
-                    MediaType.IMAGE -> ImageViewerScreen(
-                        initialItem = sub.item,
-                        initialResolvedFile = sub.resolvedFile,
-                        galleryItems = if (sub.returnToExternalSources) emptyList() else publicImages,
-                        remoteImageUrl = sub.remoteStreamUrl,
-                        remoteImageHeaders = sub.remoteStreamHeaders,
-                        document = sub.document,
-                        onImageRead = externalProgress?.let { { it(0L, 1L, 1f) } },
-                        onBack = { closeSubRoute() }
-                    )
-                    MediaType.TEXT, MediaType.EPUB -> TextReaderScreen(
-                        item = sub.item,
-                        resolvedFile = sub.resolvedFile,
-                        isExpandedScreen = isExpanded,
-                        database = container.database,
-                        onRemoteProgressUpdate = progressCallback,
-                        document = sub.document,
-                        persistLocalProgress = !sub.returnToExternalSources,
-                        onBack = { closeSubRoute() }
-                    )
-                    MediaType.WORD -> WordEditorScreen(
-                        item = sub.item,
-                        resolvedFile = sub.resolvedFile,
-                        isExpandedScreen = isExpanded,
-                        libraryManager = container.libraryManager,
-                        document = sub.document,
-                        readOnly = sub.returnToExternalSources,
-                        onProgress = externalProgress,
-                        onBack = { closeSubRoute() }
-                    )
-                    MediaType.PPT -> PptxViewerScreen(
-                        item = sub.item,
-                        resolvedFile = sub.resolvedFile,
-                        isExpandedScreen = isExpanded,
-                        database = container.database,
-                        onRemoteProgressUpdate = progressCallback,
-                        document = sub.document,
-                        persistLocalProgress = !sub.returnToExternalSources,
-                        onBack = { closeSubRoute() }
-                    )
-                    MediaType.COMIC -> ComicReaderScreen(
-                        item = sub.item,
-                        resolvedFile = sub.resolvedFile,
-                        isExpandedScreen = isExpanded,
-                        database = container.database,
-                        onRemoteProgressUpdate = progressCallback,
-                        document = sub.document,
-                        persistLocalProgress = !sub.returnToExternalSources,
-                        onBack = { closeSubRoute() }
-                    )
-                    MediaType.VIDEO -> VideoPlayerScreen(
-                        item = sub.item,
-                        vaultManager = container.privacyVaultManager,
-                        database = container.database,
-                        remoteStreamUrl = sub.remoteStreamUrl,
-                        remoteStreamHeaders = sub.remoteStreamHeaders,
-                        remoteEncryptedStreamSpec = sub.remoteEncryptedStreamSpec,
-                        onRemoteProgressUpdate = progressCallback,
-                        documentUri = sub.document?.uri,
-                        persistLocalProgress = !sub.returnToExternalSources,
-                        onBack = { closeSubRoute() }
-                    )
-                    MediaType.AUDIO -> AudiobookPlayerScreen(
-                        item = sub.item,
-                        resolvedFile = sub.resolvedFile,
-                        database = container.database,
-                        remoteStreamUrl = sub.remoteStreamUrl,
-                        remoteStreamHeaders = sub.remoteStreamHeaders,
-                        onRemoteProgressUpdate = progressCallback,
-                        documentUri = sub.document?.uri,
-                        persistLocalProgress = !sub.returnToExternalSources,
-                        onBack = { closeSubRoute() }
-                    )
+                Column(Modifier.fillMaxSize()) {
+                    Box(
+                        Modifier.weight(1f).fillMaxWidth().then(
+                            if (showTaskFooter) Modifier.consumeWindowInsets(WindowInsets.navigationBars) else Modifier
+                        )
+                    ) {
+                        key(sub.openedAtMs, sub.item.id) {
+                            CompositionLocalProvider(LocalTabletNoteAccess provides noteAccess) {
+                            when (sub.item.resolvedType()) {
+                                MediaType.PDF -> PdfReaderScreen(
+                                    item = sub.item,
+                                    resolvedFile = sub.resolvedFile,
+                                    isExpandedScreen = useReaderSidebar,
+                                    database = container.database,
+                                    onRemoteProgressUpdate = progressCallback,
+                                    document = sub.document,
+                                    persistLocalProgress = !sub.returnToExternalSources,
+                                    onBack = { closeSubRoute() }
+                                )
+                                MediaType.IMAGE -> ImageViewerScreen(
+                                    initialItem = sub.item,
+                                    initialResolvedFile = sub.resolvedFile,
+                                    galleryItems = if (sub.returnToExternalSources) emptyList() else publicImages,
+                                    remoteImageUrl = sub.remoteStreamUrl,
+                                    remoteImageHeaders = sub.remoteStreamHeaders,
+                                    document = sub.document,
+                                    onImageRead = externalProgress?.let { { it(0L, 1L, 1f) } },
+                                    onBack = { closeSubRoute() }
+                                )
+                                MediaType.TEXT, MediaType.EPUB -> TextReaderScreen(
+                                    item = sub.item,
+                                    resolvedFile = sub.resolvedFile,
+                                    isExpandedScreen = isExpanded,
+                                    database = container.database,
+                                    onRemoteProgressUpdate = progressCallback,
+                                    document = sub.document,
+                                    persistLocalProgress = !sub.returnToExternalSources,
+                                    onBack = { closeSubRoute() }
+                                )
+                                MediaType.WORD -> WordEditorScreen(
+                                    item = sub.item,
+                                    resolvedFile = sub.resolvedFile,
+                                    isExpandedScreen = useReaderSidebar,
+                                    libraryManager = container.libraryManager,
+                                    document = sub.document,
+                                    readOnly = sub.returnToExternalSources || sub.isEphemeralLanPreview || sub.item.isPrivate,
+                                    onProgress = externalProgress,
+                                    onBack = { closeSubRoute() }
+                                )
+                                MediaType.PPT -> PptxViewerScreen(
+                                    item = sub.item,
+                                    resolvedFile = sub.resolvedFile,
+                                    isExpandedScreen = useReaderSidebar,
+                                    database = container.database,
+                                    onRemoteProgressUpdate = progressCallback,
+                                    document = sub.document,
+                                    persistLocalProgress = !sub.returnToExternalSources,
+                                    onBack = { closeSubRoute() }
+                                )
+                                MediaType.COMIC -> ComicReaderScreen(
+                                    item = sub.item,
+                                    resolvedFile = sub.resolvedFile,
+                                    isExpandedScreen = isExpanded,
+                                    database = container.database,
+                                    onRemoteProgressUpdate = progressCallback,
+                                    document = sub.document,
+                                    persistLocalProgress = !sub.returnToExternalSources,
+                                    onBack = { closeSubRoute() }
+                                )
+                                MediaType.VIDEO -> VideoPlayerScreen(
+                                    item = sub.item,
+                                    vaultManager = container.privacyVaultManager,
+                                    database = container.database,
+                                    remoteStreamUrl = sub.remoteStreamUrl,
+                                    remoteStreamHeaders = sub.remoteStreamHeaders,
+                                    remoteEncryptedStreamSpec = sub.remoteEncryptedStreamSpec,
+                                    onRemoteProgressUpdate = progressCallback,
+                                    documentUri = sub.document?.uri,
+                                    persistLocalProgress = !sub.returnToExternalSources,
+                                    onBack = { closeSubRoute() }
+                                )
+                                MediaType.AUDIO -> AudiobookPlayerScreen(
+                                    item = sub.item,
+                                    resolvedFile = sub.resolvedFile,
+                                    database = container.database,
+                                    remoteStreamUrl = sub.remoteStreamUrl,
+                                    remoteStreamHeaders = sub.remoteStreamHeaders,
+                                    onRemoteProgressUpdate = progressCallback,
+                                    documentUri = sub.document?.uri,
+                                    persistLocalProgress = !sub.returnToExternalSources,
+                                    onBack = { closeSubRoute() }
+                                )
+                            }
+                            }
+                        }
+                    }
+                    if (showTaskFooter) {
+                        Surface(color = MaterialTheme.colorScheme.surface) {
+                            Row(
+                                Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 8.dp),
+                                horizontalArrangement = if (isExpanded) Arrangement.End else Arrangement.Center
+                            ) {
+                                TextButton(onClick = { showReaderTasks = true }) {
+                                    Text("后台任务 ($runningTaskCount)")
+                                }
+                            }
+                        }
+                    }
+                }
+                if (showReaderTasks && !inPip) {
+                    TaskCenterModalSheet(taskManager, onDismiss = { showReaderTasks = false })
                 }
             }
 
@@ -770,7 +833,7 @@ fun MyReaderApp(
                     }
                 }
 
-                if (isExpanded) {
+                if (!compactNavigation) {
                     Row(modifier = Modifier.fillMaxSize()) {
                         NavigationRail(
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
@@ -802,25 +865,26 @@ fun MyReaderApp(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .navigationBarsPadding()
-                                .padding(horizontal = 24.dp, vertical = 14.dp)
+                                .padding(horizontal = 8.dp, vertical = 14.dp)
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 PrimaryTab.entries.forEach { tab ->
                                     val selected = activeTab == tab
                                     Surface(
                                         onClick = { selectPrimaryTab(tab) },
+                                        modifier = Modifier.weight(1f),
                                         shape = RoundedCornerShape(20.dp),
                                         color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
                                         else Color.Transparent
                                     ) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                                            modifier = Modifier.padding(vertical = 9.dp)
                                         ) {
                                             Icon(
                                                 imageVector = tab.icon,
@@ -832,8 +896,8 @@ fun MyReaderApp(
                                             if (selected) {
                                                 Text(
                                                     text = tab.label,
-                                                    style = MaterialTheme.typography.labelLarge,
-                                                    color = MaterialTheme.colorScheme.primary
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    maxLines = 1
                                                 )
                                             }
                                         }
@@ -847,11 +911,11 @@ fun MyReaderApp(
             }
 
             // Persistent Global Floating Task Capsule anchored cleanly away from NavigationRail & Top Bar
-            GlobalTaskFloatingOverlay(
+            if (activeSubRoute !is SubRoute.OpenItem) GlobalTaskFloatingOverlay(
                 taskManager = container.backgroundTaskManager,
-                isExpandedScreen = isExpanded,
-                hasBottomDock = !isExpanded && activeSubRoute == null,
-                modifier = Modifier.align(if (isExpanded) Alignment.BottomEnd else Alignment.BottomCenter)
+                isExpandedScreen = !compactNavigation,
+                hasBottomDock = compactNavigation && activeSubRoute == null,
+                modifier = Modifier.align(if (compactNavigation) Alignment.BottomCenter else Alignment.BottomEnd)
             )
 
             // Copyable crash diagnostic report if previous run crashed unexpectedly

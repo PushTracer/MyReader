@@ -1,5 +1,7 @@
 package com.myreader.feature.reader.scraper
 
+import android.content.Context
+import coil.ImageLoader
 import com.myreader.core.storage.BookSourceEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -13,11 +15,15 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -56,6 +62,7 @@ data class MultiSourceSearchReport(
     val failedSources: List<Pair<String, String>>
 )
 
+@Serializable
 data class ScrapedChapter(
     val title: String,
     val url: String
@@ -82,11 +89,26 @@ data class SourceHealthDiagnostic(
 /**
  * Unified Legado 3.0 + Heuristic Discovery Scraper Engine for BOTH Web Novels (type=0) and Web Comics/Manga (type=2).
  */
-class NovelScraperEngine {
+class NovelScraperEngine private constructor(
+    cookies: CookieJar,
+    private val webLogin: DiscoveryWebLogin?
+) {
+    constructor() : this(CookieJar.NO_COOKIES, null)
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
     private val client = OkHttpClient.Builder()
+        .cookieJar(cookies)
+        .addNetworkInterceptor { chain ->
+            val request = chain.request()
+            val browserCookies = webLogin?.cookiesFor(request.url, request.tag(HttpUrl::class.java))
+            if (browserCookies.isNullOrBlank()) chain.proceed(request)
+            else {
+                val pairs = (browserCookies.split(';') + request.header("Cookie").orEmpty().split(';'))
+                    .map(String::trim).filter { '=' in it }.distinctBy { it.substringBefore('=') }
+                chain.proceed(request.newBuilder().header("Cookie", pairs.joinToString("; ")).build())
+            }
+        }
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(22, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -94,6 +116,14 @@ class NovelScraperEngine {
 
     private val userAgent =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+
+    internal fun comicImageLoader(context: Context, source: BookSourceEntity?): ImageLoader {
+        val origin = source?.baseUrl?.toHttpUrlOrNull()
+        val scoped = client.newBuilder().addInterceptor { chain ->
+            chain.proceed(chain.request().newBuilder().tag(HttpUrl::class.java, origin).build())
+        }.build()
+        return ImageLoader.Builder(context.applicationContext).okHttpClient(scoped).diskCache(null).build()
+    }
 
     /**
      * Fetches a remote Legado 3.0 JSON book-source subscription URL (e.g. GitHub raw from `liufuyou/read`).
@@ -187,9 +217,9 @@ class NovelScraperEngine {
                     baseHeaders = customHeaders
                 )
                 if (spec != null) {
-                    val (rawText, finalUrl) = fetchRawText(spec)
+                    val (rawText, finalUrl) = fetchRawText(spec, sourceRule.baseUrl)
                     val root: Any = parseJsonOrHtml(rawText, finalUrl)
-                    val items = LegadoRuleEngine.evalList(root, sourceRule.searchResultSelector)
+                    val items = LegadoRuleEngine.evalList(root, sourceRule.searchResultSelector, finalUrl)
                     val mapped = items.mapNotNull { node ->
                         val title = if (sourceRule.titleSelector.isBlank()) {
                             if (node is Element) node.text().trim() else ""
@@ -233,7 +263,8 @@ class NovelScraperEngine {
                         )
                     }.distinctBy { it.bookUrl }
                     if (mapped.isNotEmpty()) {
-                        val isStaticCatalog = !sourceRule.searchUrlTemplate.contains("{{key}}") &&
+                        val isStaticCatalog = LegadoJavaScript.parse(sourceRule.searchUrlTemplate) == null &&
+                            !sourceRule.searchUrlTemplate.contains("{{key}}") &&
                             !sourceRule.searchUrlTemplate.contains("{key}") &&
                             !sourceRule.searchUrlTemplate.contains("{query}")
                         if (isStaticCatalog) {
@@ -251,12 +282,12 @@ class NovelScraperEngine {
             }
 
             // Heuristic fallback (also rescues JS-heavy or minimal-rule sources!)
-            val homeDoc = fetchDocument(cleanBase, customHeaders)
+            val homeDoc = fetchDocument(cleanBase, customHeaders, sourceRule?.baseUrl)
             val discoveredUrls = discoverSearchUrls(homeDoc, cleanBase, keyword)
             val results = linkedMapOf<String, ScrapedSearchResult>()
 
             for (candidateUrl in discoveredUrls) {
-                val searchDoc = runCatching { fetchDocument(candidateUrl, customHeaders) }.getOrNull() ?: continue
+                val searchDoc = runCatching { fetchDocument(candidateUrl, customHeaders, sourceRule?.baseUrl) }.getOrNull() ?: continue
                 val extracted = extractSearchLinksHeuristically(searchDoc, cleanBase, keyword)
                 for (r in extracted) {
                     results.putIfAbsent(
@@ -310,7 +341,7 @@ class NovelScraperEngine {
                 }
             }
 
-            var (rawText, activeUrl) = fetchRawText(LegadoRequestSpec(bookUrl, headers = customHeaders))
+            var (rawText, activeUrl) = fetchRawText(LegadoRequestSpec(bookUrl, headers = customHeaders), sourceRule?.baseUrl)
             var root: Any = parseJsonOrHtml(rawText, activeUrl)
 
             // Follow Legado ruleBookInfo.tocUrl if catalog lives on a separate URL
@@ -319,7 +350,7 @@ class NovelScraperEngine {
                 if (tocLink.isNotBlank()) {
                     val resolvedToc = LegadoRuleEngine.resolveUrl(activeUrl, tocLink)
                     if (resolvedToc != activeUrl) {
-                        val fetched = fetchRawText(LegadoRequestSpec(resolvedToc, headers = customHeaders))
+                        val fetched = fetchRawText(LegadoRequestSpec(resolvedToc, headers = customHeaders), sourceRule.baseUrl)
                         rawText = fetched.first
                         activeUrl = fetched.second
                         root = parseJsonOrHtml(rawText, activeUrl)
@@ -337,7 +368,7 @@ class NovelScraperEngine {
 
                 while (pageCount < 8) {
                     pageCount++
-                    val nodes = LegadoRuleEngine.evalList(pageRoot, decoded.listRule)
+                    val nodes = LegadoRuleEngine.evalList(pageRoot, decoded.listRule, activeUrl)
                     for (node in nodes) {
                         val title = if (decoded.nameRule.isNotBlank()) {
                             LegadoRuleEngine.evalString(node, decoded.nameRule, pageUrl)
@@ -363,7 +394,9 @@ class NovelScraperEngine {
                     if (nextRaw.isBlank()) break
                     val nextUrl = LegadoRuleEngine.resolveUrl(pageUrl, nextRaw)
                     if (!nextUrl.startsWith("http") || !visitedTocUrls.add(nextUrl)) break
-                    val nextFetched = runCatching { fetchRawText(LegadoRequestSpec(nextUrl, headers = customHeaders)) }.getOrNull() ?: break
+                    val nextFetched = runCatching {
+                        fetchRawText(LegadoRequestSpec(nextUrl, headers = customHeaders), sourceRule?.baseUrl)
+                    }.getOrNull() ?: break
                     pageUrl = nextFetched.second
                     pageRoot = parseJsonOrHtml(nextFetched.first, pageUrl)
                 }
@@ -390,7 +423,7 @@ class NovelScraperEngine {
             }
             val isComic = sourceRule?.isComicSource == true
             val (contentRule, nextContentUrlRule) = LegadoRuleEngine.decodeContentRule(sourceRule?.contentSelector.orEmpty())
-            val (rawText, finalUrl) = fetchRawText(LegadoRequestSpec(chapterUrl, headers = customHeaders))
+            val (rawText, finalUrl) = fetchRawText(LegadoRequestSpec(chapterUrl, headers = customHeaders), sourceRule?.baseUrl)
             val root = parseJsonOrHtml(rawText, finalUrl)
 
             if (isComic) {
@@ -407,7 +440,9 @@ class NovelScraperEngine {
                     if (nextRaw.isBlank()) break
                     val nextUrl = LegadoRuleEngine.resolveUrl(pageUrl, nextRaw)
                     if (!nextUrl.startsWith("http") || !visited.add(nextUrl)) break
-                    val nextFetched = runCatching { fetchRawText(LegadoRequestSpec(nextUrl, headers = customHeaders)) }.getOrNull() ?: break
+                    val nextFetched = runCatching {
+                        fetchRawText(LegadoRequestSpec(nextUrl, headers = customHeaders), sourceRule?.baseUrl)
+                    }.getOrNull() ?: break
                     pageUrl = nextFetched.second
                     pageRoot = parseJsonOrHtml(nextFetched.first, pageUrl)
                 }
@@ -420,7 +455,8 @@ class NovelScraperEngine {
             }
 
             // Novel prose extraction (with optional Legado nextContentUrl pagination up to 6 pages)
-            if (root is Document) {
+            val scripted = LegadoJavaScript.parse(contentRule) != null || LegadoJavaScript.parse(nextContentUrlRule) != null
+            if (root is Document && !scripted) {
                 root.select("script, style, ins, iframe, .mw-editsection, .navbox, .toc, .noprint, .mw-jump-link, .catlinks, .mw-indicators, #favoriteshow_3, .readsmall").remove()
             }
             if (sourceRule != null && contentRule.isNotBlank()) {
@@ -431,7 +467,7 @@ class NovelScraperEngine {
                 var pageCount = 0
                 while (pageCount < 6) {
                     pageCount++
-                    if (pageRoot is Document) {
+                    if (pageRoot is Document && !scripted) {
                         pageRoot.select("script, style, ins, iframe, .mw-editsection, .navbox, .toc, .noprint, .mw-jump-link, .catlinks, .mw-indicators, #favoriteshow_3, .readsmall").remove()
                     }
                     val part = cleanNovelProse(LegadoRuleEngine.evalString(pageRoot, contentRule, pageUrl))
@@ -441,7 +477,9 @@ class NovelScraperEngine {
                     if (nextRaw.isBlank()) break
                     val nextUrl = LegadoRuleEngine.resolveUrl(pageUrl, nextRaw)
                     if (!nextUrl.startsWith("http") || !visited.add(nextUrl)) break
-                    val nextFetched = runCatching { fetchRawText(LegadoRequestSpec(nextUrl, headers = customHeaders)) }.getOrNull() ?: break
+                    val nextFetched = runCatching {
+                        fetchRawText(LegadoRequestSpec(nextUrl, headers = customHeaders), sourceRule.baseUrl)
+                    }.getOrNull() ?: break
                     pageUrl = nextFetched.second
                     pageRoot = parseJsonOrHtml(nextFetched.first, pageUrl)
                 }
@@ -551,7 +589,8 @@ class NovelScraperEngine {
                         val imgs = media?.imageUrls.orEmpty()
                         imgs.forEachIndexed { imgIdx, imgUrl ->
                             coroutineContext.ensureActive()
-                            val bytes = downloadImageBytes(imgUrl, media?.referer ?: chap.url, customHeaders)
+                            val bytes = downloadImageBytes(imgUrl, media?.referer ?: chap.url, customHeaders,
+                                sourceOrigin = sourceRule?.baseUrl)
                             if (bytes != null && bytes.size > 128) {
                                 val ext = guessImageExt(imgUrl)
                                 val entryName = "ch%04d_p%04d.%s".format(chIdx + 1, imgIdx + 1, ext)
@@ -578,16 +617,45 @@ class NovelScraperEngine {
         }
     }
 
-    private fun downloadImageBytes(url: String, referer: String, extraHeaders: Map<String, String>): ByteArray? {
+    internal fun downloadCachedPage(url: String, referer: String, source: BookSourceEntity?): ByteArray? {
+        val headers = source?.headersJson?.let(LegadoRuleEngine::parseHeadersJson).orEmpty()
+        return downloadImageBytes(url, referer, headers, maxBytes = 20L * 1024 * 1024, sourceOrigin = source?.baseUrl)
+    }
+
+    internal suspend fun inspectSourcePage(url: String): Result<List<SourcePageElement>> = withContext(Dispatchers.IO) {
+        runCatching {
+            fetchDocument(url).select("a[href], article, h1, h2, img[src], p, li")
+                .take(120).map { element ->
+                    SourcePageElement(
+                        element.cssSelector(),
+                        element.tagName(),
+                        element.text().ifBlank { element.attr("alt").ifBlank { element.attr("src") } }.take(140)
+                    )
+                }
+        }
+    }
+
+    private fun downloadImageBytes(
+        url: String,
+        referer: String,
+        extraHeaders: Map<String, String>,
+        maxBytes: Long = Long.MAX_VALUE,
+        sourceOrigin: String? = null
+    ): ByteArray? {
         return runCatching {
             val builder = Request.Builder()
                 .url(url)
+                .tag(HttpUrl::class.java, sourceOrigin?.toHttpUrlOrNull())
                 .header("User-Agent", userAgent)
                 .header("Referer", referer)
             extraHeaders.forEach { (k, v) -> builder.header(k, v) }
             client.newCall(builder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
-                resp.body?.bytes()
+                val body = resp.body ?: return@use null
+                if (body.contentLength() > maxBytes) return@use null
+                if (maxBytes == Long.MAX_VALUE) return@use body.bytes()
+                val source = body.source()
+                if (source.request(maxBytes + 1)) null else source.readByteArray()
             }
         }.getOrNull()
     }
@@ -682,8 +750,9 @@ class NovelScraperEngine {
         return Jsoup.parse(raw, baseUrl)
     }
 
-    private fun fetchRawText(spec: LegadoRequestSpec): Pair<String, String> {
+    private fun fetchRawText(spec: LegadoRequestSpec, sourceOrigin: String? = null): Pair<String, String> {
         val builder = Request.Builder()
+            .tag(HttpUrl::class.java, sourceOrigin?.toHttpUrlOrNull())
             .url(spec.url)
             .header("User-Agent", userAgent)
             .header("Accept", "text/html,application/xhtml+xml,application/json,*/*;q=0.8")
@@ -913,8 +982,8 @@ class NovelScraperEngine {
         return out.lines().map { it.trim() }.filter { it.isNotEmpty() }.joinToString("\n\n")
     }
 
-    private fun fetchDocument(url: String, headers: Map<String, String> = emptyMap()): Document {
-        val (text, finalUrl) = fetchRawText(LegadoRequestSpec(url, headers = headers))
+    private fun fetchDocument(url: String, headers: Map<String, String> = emptyMap(), sourceOrigin: String? = null): Document {
+        val (text, finalUrl) = fetchRawText(LegadoRequestSpec(url, headers = headers), sourceOrigin)
         return Jsoup.parse(text, finalUrl)
     }
 
@@ -960,6 +1029,15 @@ class NovelScraperEngine {
         private val parserJson = Json { ignoreUnknownKeys = true; isLenient = true }
         private val langPriority = mapOf("zh" to 0, "zh-hk" to 1, "en" to 2, "ja" to 3)
         private val langLabel = mapOf("zh" to "简中", "zh-hk" to "繁中", "en" to "EN", "ja" to "日文")
+
+        @Volatile private var sharedInstance: NovelScraperEngine? = null
+
+        internal fun shared(context: Context): NovelScraperEngine = sharedInstance ?: synchronized(this) {
+            sharedInstance ?: run {
+                val app = context.applicationContext
+                NovelScraperEngine(DiscoveryCookies.persistent(app), DiscoveryWebLogin(app)).also { sharedInstance = it }
+            }
+        }
 
         internal fun parseMangaDexSearchJson(raw: String, sourceRule: BookSourceEntity?): List<ScrapedSearchResult> {
             val root = runCatching { parserJson.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return emptyList()

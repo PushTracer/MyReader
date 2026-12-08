@@ -54,6 +54,11 @@
         </activity>
 
         <service
+            android:name=".feature.reader.scraper.LegadoScriptService"
+            android:exported="false"
+            android:isolatedProcess="true" />
+
+        <service
             android:name=".core.tasks.TaskForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />

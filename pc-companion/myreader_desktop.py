@@ -4,19 +4,25 @@ import argparse
 import ctypes
 import json
 import os
+import queue
+import secrets
+import time
 import shutil
 import stat
 import sys
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, suppress
 from http.client import HTTPConnection
 from pathlib import Path
 
 import pc_regex_worker
+from pc_desktop_native import DesktopInstance, ingest_paths
+from pc_engines import _legado_rule, _rule_document, atomic_json
 from myreader_pc_server import (
-    DEFAULT_HTTP_PORT, STATIC_DIR, configured_storage_dirs, launch_desktop_window, start_embedded_server,
+    DEFAULT_HTTP_PORT, EXT_TO_MEDIA_TYPE, STATIC_DIR, configured_storage_dirs, detect_local_ipv4s,
+    launch_desktop_window, start_embedded_server, _windows_powershell,
 )
 
 
@@ -70,6 +76,14 @@ def run_smoke_test(storage_dirs=None):
     """Check the bundled UI and API with a fresh loopback server."""
     import qrcode.image.svg  # noqa: F401
     import zeroconf  # noqa: F401
+    if sys.platform == "win32":
+        import pystray  # noqa: F401
+        import send2trash  # noqa: F401
+
+    page = _rule_document("<p>ready</p>")
+    rule = '@XPath://p/text()@js: result.toUpperCase()'
+    if _legado_rule(page, rule, time.monotonic() + 2) != ["READY"]:
+        raise RuntimeError("The bundled Legado rule engine did not initialize")
     with tempfile.TemporaryDirectory(prefix="myreader-smoke-") as temp_dir:
         server_handle = start_embedded_server(storage_dirs or [temp_dir], port=0, enable_beacon=False,
                                               config_file=Path(temp_dir) / "config.json")
@@ -99,12 +113,184 @@ def run_smoke_test(storage_dirs=None):
     return 0
 
 
-def _run_native_window(url, webview_data_dir):
-    import webview
+class DesktopBridge:
+    def __init__(self, index, activations):
+        self._index = index
+        self._activations = activations
+        self._drops = {}
+        self._lock = threading.Lock()
+        self._imports = threading.Lock()
+        self._closing = threading.Event()
+        self._window = None
 
+    def _drop(self, paths):
+        if paths:
+            token = secrets.token_urlsafe(18)
+            with self._lock:
+                current = time.monotonic()
+                self._drops = {key: entry for key, entry in self._drops.items() if current < entry[0]}
+                if len(self._drops) >= 8:
+                    return
+                self._drops[token] = (current + 120, paths)
+            try:
+                self._window.evaluate_js(
+                    "window.myreaderNativeDrop?.(" + json.dumps({"token": token, "names": [Path(path).name for path in paths]}) + ")"
+                )
+            except Exception:
+                with self._lock:
+                    self._drops.pop(token, None)
+
+    def import_drop(self, token, mode):
+        with self._lock:
+            expires, paths = self._drops.pop(token, (0, ()))
+        if time.monotonic() >= expires:
+            return {"errors": ["The drop expired. Drop the files again."], "items": []}
+        return self._ingest(paths, mode)
+
+    def choose_paths(self, folder=False):
+        from webview import FileDialog
+
+        if self._index is None:
+            return {"errors": ["Native import is unavailable while attached to another server."], "items": []}
+        paths = self._window.create_file_dialog(FileDialog.FOLDER if folder else FileDialog.OPEN,
+                                                allow_multiple=not folder)
+        return self._ingest(paths or (), "add")
+
+    def toggle_fullscreen(self):
+        self._window.toggle_fullscreen()
+
+    def _ingest(self, paths, mode):
+        if not paths:
+            return {"items": [], "errors": []}
+        if self._index is None:
+            return {"items": [], "errors": ["Native import is unavailable while attached to another server."]}
+        with self._imports:
+            if self._closing.is_set():
+                return {"items": [], "errors": []}
+            try:
+                return ingest_paths(self._index, paths, mode, EXT_TO_MEDIA_TYPE)
+            except (ValueError, OSError, RuntimeError) as exc:
+                return {"items": [], "errors": [str(exc)]}
+
+    def _stop_imports(self):
+        self._closing.set()
+        with self._imports:
+            pass
+
+    def _deliver_activations(self):
+        if self._window.events.loaded.wait(20):
+            while not self._window.events.closed.is_set():
+                try:
+                    paths = self._activations.get(timeout=0.3)
+                except queue.Empty:
+                    continue
+                try:
+                    if str(self._window.native.WindowState) == "Minimized":
+                        self._window.restore()
+                    self._window.show()
+                    result = self._ingest(paths, "add")
+                    self._window.evaluate_js("window.myreaderNativeOpen?.(" + json.dumps(result) + ")")
+                except Exception:
+                    if self._window.events.closed.is_set():
+                        return
+
+
+def _window_options(bounds_file):
+    try:
+        bounds = json.loads(bounds_file.read_text(encoding="utf-8"))
+        if not isinstance(bounds, dict):
+            return {}
+        width, height = bounds["width"], bounds["height"]
+        if type(width) is not int or type(height) is not int or not (960 <= width <= 32768 and 620 <= height <= 32768):
+            return {}
+        x, y = bounds.get("x"), bounds.get("y")
+        position = {}
+        if type(x) is int and type(y) is int and abs(x) <= 65535 and abs(y) <= 65535:
+            from ctypes.wintypes import RECT
+
+            region = RECT(x, y, x + min(width, 250), y + 60)
+            if ctypes.windll.user32.MonitorFromRect(ctypes.byref(region), 0):
+                position = {"x": x, "y": y}
+        return {"width": width, "height": height, "maximized": bounds.get("maximized") is True, **position}
+    except (OSError, ValueError, KeyError, AttributeError):
+        return {}
+
+
+def _run_native_window(server, webview_data_dir, activations):
+    import webview
+    from PIL import Image
+    from pystray import Icon, Menu, MenuItem
+
+    url = server.url
     webview.settings["ALLOW_DOWNLOADS"] = True
-    window = webview.create_window(TITLE, url=url, width=1380, height=880, min_size=(960, 620),
-                                   text_select=True, zoomable=True)
+    bounds_file = webview_data_dir.parent / "desktop-window.json"
+    options = {"width": 1380, "height": 880, **_window_options(bounds_file)}
+    bridge = DesktopBridge(server.index, activations)
+    window = webview.create_window(TITLE, url=url, min_size=(960, 620), js_api=bridge,
+                                   text_select=True, zoomable=True, **options)
+    bridge._window = window
+    tray_ready = threading.Event()
+    exiting = threading.Event()
+
+    def save_bounds():
+        native = window.native
+        window_state = str(native.WindowState)
+        if window_state == "Minimized" or native.FormBorderStyle.ToString() == "None":
+            return
+        rect = native.RestoreBounds if window_state == "Maximized" else native.Bounds
+        with suppress(OSError):
+            atomic_json(bounds_file, {"x": rect.X, "y": rect.Y, "width": rect.Width,
+                                      "height": rect.Height, "maximized": window_state == "Maximized"})
+
+    def close_window():
+        if startup_complete.is_set() and not failure:
+            save_bounds()
+        if not exiting.is_set() and not failure and tray_ready.is_set():
+            window.hide()
+            return False
+        return True
+
+    def show_window(*_):
+        if str(window.native.WindowState) == "Minimized":
+            window.restore()
+        window.show()
+
+    def copy_lan(*_):
+        ips = detect_local_ipv4s()
+        if not ips:
+            _show_message("No LAN address is available.")
+            return
+        address = f"http://{ips[0]}:{server.port}"
+        try:
+            _windows_powershell(f"Set-Clipboard -Value '{address}'", timeout=5, sta=True).check_returncode()
+        except Exception:
+            _show_message(f"Could not copy the address: {address}")
+
+    def sharing_paused(_):
+        return server.index is not None and server.index.sharing_paused.is_set()
+
+    def toggle_sharing(tray, _):
+        server.set_sharing_paused(not sharing_paused(None))
+        tray.update_menu()
+
+    def exit_tray(*_):
+        exiting.set()
+        window.destroy()
+
+    def tray_setup(icon):
+        icon.visible = True
+        tray_ready.set()
+
+    icon_path = STATIC_DIR.parent / "assets" / "myreader.ico"
+    with Image.open(icon_path) as bitmap:
+        tray_image = bitmap.copy()
+    tray = Icon("MyReaderDesktop", tray_image, TITLE, Menu(
+        MenuItem("Open MyReader", show_window, default=True),
+        MenuItem("Copy LAN address", copy_lan),
+        MenuItem("Pause LAN sharing", toggle_sharing, checked=sharing_paused, enabled=lambda _: server.index is not None),
+        MenuItem("Exit", exit_tray),
+    ))
+    window.events.closing += close_window
     startup_complete = threading.Event()
     failure = []
 
@@ -120,22 +306,51 @@ def _run_native_window(url, webview_data_dir):
 
     def watch_initialization():
         if webview.renderer == "edgechromium":
+            native_webview = window.native.webview
+
+            def guard_navigation(_, event):
+                if event.Uri != url and not event.Uri.startswith(url + "/"):
+                    event.Cancel = True
+
+            def receive_native_drop(_, event):
+                if (event.Source != url and not event.Source.startswith(url + "/")) or (
+                        event.get_WebMessageAsJson() != '"FilesDropped"'):
+                    return
+                objects = event.get_AdditionalObjects()
+                if objects is None:
+                    return
+                paths = [file.Path for file in list(objects)[:64]
+                         if "CoreWebView2File" in str(type(file))]
+                if paths:
+                    threading.Thread(target=bridge._drop, args=(paths,), daemon=True,
+                                     name="MyReader native drop").start()
+
             def initialized(sender, args):
                 if not args.IsSuccess:
                     failure.append(f"Edge WebView2 initialization failed: {args.InitializationException}")
                     startup_complete.set()
+                    return
 
-            window.native.webview.CoreWebView2InitializationCompleted += initialized
+            native_webview.WebMessageReceived += receive_native_drop
+            native_webview.NavigationStarting += guard_navigation
+            native_webview.CoreWebView2InitializationCompleted += initialized
 
     window.events.before_show += watch_initialization
     window.events.loaded += startup_complete.set
     window.events.closed += startup_complete.set
     monitor = threading.Thread(target=monitor_initialization, daemon=True, name="MyReader WebView2 startup")
-    icon = STATIC_DIR.parent / "assets" / "myreader.ico"
+    def on_start():
+        monitor.start()
+        tray.run_detached(setup=tray_setup)
+        bridge._deliver_activations()
+
     try:
-        webview.start(monitor.start, gui="edgechromium", private_mode=False, storage_path=str(webview_data_dir),
-                      icon=str(icon) if icon.is_file() else None)
+        webview.start(on_start, gui="edgechromium", private_mode=False, storage_path=str(webview_data_dir),
+                      icon=str(icon_path))
     finally:
+        exiting.set()
+        tray.stop()
+        bridge._stop_imports()
         startup_complete.set()
         if monitor.ident is not None:
             monitor.join()
@@ -150,7 +365,7 @@ def _show_message(message, flags=0):
         _write_cli(message, error=True)
 
 
-def resolve_webview_data_dir(primary_dir):
+def resolve_webview_data_dir(primary_dir, *, migrate=True):
     """Resolve the user cache and publish a complete copy of the legacy profile if needed."""
     if sys.platform == "win32":
         local_app_data = os.environ.get("LOCALAPPDATA")
@@ -158,6 +373,9 @@ def resolve_webview_data_dir(primary_dir):
         destination = cache_root / "MyReader" / "WebView2"
     else:
         destination = Path.home() / ".cache" / "myreader" / "webview"
+
+    if not migrate:
+        return destination
 
     legacy = Path(primary_dir) / ".myreader_webview"
 
@@ -182,29 +400,57 @@ def resolve_webview_data_dir(primary_dir):
     return destination
 
 
-def run_desktop(storage_dirs, port, device_name, enable_beacon):
+def run_desktop(storage_dirs, port, device_name, enable_beacon, paths=()):
     enable_high_dpi()
     storage_dirs = configured_storage_dirs(storage_dirs)
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="MyReader startup") as startup:
-        server_handle = startup.submit(start_embedded_server, storage_dirs, port, device_name, enable_beacon).result()
-    try:
-        primary_dir = server_handle.index.primary_dir if server_handle.index else Path(storage_dirs[0]).resolve()
-        webview_data_dir = resolve_webview_data_dir(primary_dir)
-        try:
-            _run_native_window(server_handle.url, webview_data_dir)
-        except Exception as exc:
-            def keep_server_for_browser():
-                _show_message("MyReader is open in your browser. Select OK when you are finished to stop MyReader.")
+    profile = resolve_webview_data_dir(storage_dirs[0], migrate=False)
+    instance = DesktopInstance(profile.parent) if sys.platform == "win32" else None
+    activations = queue.Queue(maxsize=32)
+    paths = [os.path.abspath(path) for path in paths]
+    activations.put_nowait(paths)
 
-            owns_server = server_handle.index is not None
-            if not launch_desktop_window(
-                server_handle.url,
-                browser_profile=webview_data_dir / "fallback-browser" if owns_server else None,
-                on_default_browser=keep_server_for_browser if owns_server else None,
-            ):
-                raise RuntimeError(f"Could not open the MyReader window or browser.\n\n{exc}") from exc
+    def activate(incoming):
+        try:
+            activations.put_nowait(incoming)
+        except queue.Full as exc:
+            raise ValueError("The desktop activation queue is full") from exc
+
+    try:
+        if instance is not None:
+            if not instance.claim():
+                instance.forward(paths)
+                return 0
+            instance.listen(activate)
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="MyReader startup") as startup:
+            server = startup.submit(start_embedded_server, storage_dirs, port, device_name, enable_beacon).result()
+        try:
+            primary = server.index.primary_dir if server.index else Path(storage_dirs[0]).resolve()
+            webview_data_dir = resolve_webview_data_dir(primary)
+            try:
+                _run_native_window(server, webview_data_dir, activations)
+            except Exception as exc:
+                def keep_server_for_browser():
+                    _show_message("MyReader is open in your browser. Select OK when you are finished to stop MyReader.")
+
+                owns_server = server.index is not None
+                if owns_server:
+                    while not activations.empty():
+                        pending = activations.get_nowait()
+                        if pending:
+                            result = ingest_paths(server.index, pending, "add", EXT_TO_MEDIA_TYPE)
+                            if result["errors"]:
+                                _show_message("\n".join(result["errors"]))
+                if not launch_desktop_window(
+                    server.url,
+                    browser_profile=webview_data_dir / "fallback-browser" if owns_server else None,
+                    on_default_browser=keep_server_for_browser if owns_server else None,
+                ):
+                    raise RuntimeError(f"Could not open the MyReader window or browser.\n\n{exc}") from exc
+        finally:
+            server.stop()
     finally:
-        server_handle.stop()
+        if instance is not None:
+            instance.close()
     return 0
 
 
@@ -222,11 +468,12 @@ def main():
     parser.add_argument("--name", help="Device name shown to other MyReader devices")
     parser.add_argument("--no-beacon", action="store_true", help="Disable UDP discovery broadcasts")
     parser.add_argument("--smoke-test", action="store_true", help="Verify the embedded server and exit")
+    parser.add_argument("paths", nargs="*", help="Local files or folders to open")
     args = parser.parse_args()
     try:
         if args.smoke_test:
             return run_smoke_test(args.dir)
-        return run_desktop(args.dir, args.port, args.name, not args.no_beacon)
+        return run_desktop(args.dir, args.port, args.name, not args.no_beacon, args.paths)
     except Exception as exc:
         if args.smoke_test:
             _write_cli(f"MyReader smoke test failed: {exc}", error=True)

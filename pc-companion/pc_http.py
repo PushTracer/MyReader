@@ -11,7 +11,7 @@ from contextlib import suppress
 from http.server import HTTPServer
 
 
-_EVENT_TOPICS = ("library", "progress", "tasks", "peers", "handoff")
+_EVENT_TOPICS = ("library", "progress", "tasks", "peers", "handoff", "subscriptions")
 _DISCONNECT_ERRORS = {
     errno.EPIPE, errno.ECONNRESET, errno.ECONNABORTED, errno.ETIMEDOUT, errno.ESHUTDOWN, errno.ENOTCONN,
 }

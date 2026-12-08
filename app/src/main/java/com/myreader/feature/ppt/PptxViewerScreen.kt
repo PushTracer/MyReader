@@ -70,6 +70,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
@@ -78,14 +79,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -97,6 +94,15 @@ import com.myreader.core.skin.LocalSkinConfig
 import com.myreader.core.skin.argb
 import com.myreader.core.storage.LibraryItemEntity
 import com.myreader.core.storage.ReaderDocument
+import com.myreader.feature.tablet.ReaderCommand
+import com.myreader.feature.tablet.ReaderNotesDialog
+import com.myreader.feature.tablet.ReaderNotesMenu
+import com.myreader.feature.tablet.ReaderSearchDialog
+import com.myreader.feature.tablet.readerInk
+import com.myreader.feature.tablet.readerKeys
+import com.myreader.feature.tablet.readerWheelZoom
+import com.myreader.feature.tablet.rejectReaderPalm
+import com.myreader.feature.tablet.rememberTabletNotes
 import com.myreader.core.storage.MyReaderDatabase
 import java.io.File
 import kotlin.math.roundToInt
@@ -114,6 +120,7 @@ fun PptxViewerScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val speakerNotesHeight = (LocalConfiguration.current.screenHeightDp * 0.22f).coerceIn(42f, 120f).dp
     val activity = context as? Activity
     val skin = LocalSkinConfig.current
 
@@ -125,8 +132,12 @@ fun PptxViewerScreen(
     var currentSlideIndex by remember(item.id) { mutableIntStateOf(item.lastPosition.toInt().coerceAtLeast(0)) }
     var showHud by remember { mutableStateOf(true) }
     var showOverviewSheet by remember { mutableStateOf(false) }
-    var showTabletOutline by remember(isExpandedScreen) { mutableStateOf(isExpandedScreen) }
+    var showTabletOutline by remember { mutableStateOf(true) }
     var showNotes by remember { mutableStateOf(false) }
+    var showReadingNotes by remember { mutableStateOf(false) }
+    var showSearch by remember { mutableStateOf(false) }
+    var inkEnabled by remember { mutableStateOf(false) }
+    val notes = rememberTabletNotes(item.id)
     var isLandscape by remember { mutableStateOf(false) }
     val focusRequester = remember { FocusRequester() }
 
@@ -192,20 +203,47 @@ fun PptxViewerScreen(
         }
     }
 
+    fun zoom(factor: Float): Boolean {
+        if (currentSlide == null) return false
+        scale = (scale * factor).coerceIn(1f, 3.5f)
+        if (scale == 1f) panOffset = Offset.Zero
+        return true
+    }
+
+    fun addBookmark() {
+        if (currentSlide != null) notes.addBookmark(currentSlideIndex.toLong(), "第 ${currentSlideIndex + 1} 页")
+    }
+
     SkinBackgroundScaffold(skin = skin, isReadingSurface = true) {
         Row(
             modifier = Modifier
                 .fillMaxSize()
                 .focusRequester(focusRequester)
-                .focusable()
-                .onPreviewKeyEvent { evt ->
-                    if (evt.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                    when (evt.key) {
-                        Key.DirectionRight, Key.DirectionDown, Key.Spacebar, Key.PageDown -> { nextSlide(); true }
-                        Key.DirectionLeft, Key.DirectionUp, Key.PageUp -> { prevSlide(); true }
-                        else -> false
+                .readerKeys { command ->
+                    when (command) {
+                        ReaderCommand.NEXT, ReaderCommand.RIGHT -> {
+                            if (slides.size < 2) return@readerKeys false
+                            nextSlide()
+                        }
+                        ReaderCommand.PREVIOUS, ReaderCommand.LEFT -> {
+                            if (slides.size < 2) return@readerKeys false
+                            prevSlide()
+                        }
+                        ReaderCommand.SEARCH -> if (slides.isNotEmpty()) showSearch = true else return@readerKeys false
+                        ReaderCommand.ZOOM_IN -> return@readerKeys zoom(1.2f)
+                        ReaderCommand.ZOOM_OUT -> return@readerKeys zoom(1f / 1.2f)
+                        ReaderCommand.BOOKMARK -> addBookmark()
+                        ReaderCommand.TOOLBAR -> showHud = !showHud
+                        ReaderCommand.ESCAPE -> when {
+                            inkEnabled -> inkEnabled = false
+                            showNotes -> showNotes = false
+                            isExpandedScreen && showTabletOutline -> showTabletOutline = false
+                            else -> onBack()
+                        }
                     }
+                    true
                 }
+                .focusable()
         ) {
             if (isExpandedScreen && showTabletOutline && slides.isNotEmpty()) {
                 Surface(
@@ -216,7 +254,8 @@ fun PptxViewerScreen(
                         .fillMaxHeight()
                 ) {
                     LazyColumn(
-                        contentPadding = PaddingValues(top = 78.dp, bottom = 24.dp, start = 12.dp, end = 12.dp),
+                        modifier = Modifier.statusBarsPadding(),
+                        contentPadding = PaddingValues(top = 12.dp, bottom = 24.dp, start = 12.dp, end = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         items(slides, key = { it.index }) { sl ->
@@ -254,227 +293,262 @@ fun PptxViewerScreen(
                 }
             }
 
-            Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
-            when {
-                loading -> {
-                    Column(
-                        modifier = Modifier.align(Alignment.Center),
-                        horizontalAlignment = Alignment.CenterHorizontally
+            Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showHud,
+                    enter = fadeIn() + slideInVertically { -it },
+                    exit = fadeOut() + slideOutVertically { -it }
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        CircularProgressIndicator()
-                        Spacer(Modifier.height(10.dp))
-                        Text("正在解析 PPTX 幻灯片…")
-                    }
-                }
-
-                errorMsg != null || currentSlide == null -> {
-                    Column(
-                        modifier = Modifier.align(Alignment.Center).padding(24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text("无法打开演示文稿：${errorMsg ?: "空幻灯片"}", color = MaterialTheme.colorScheme.error)
-                    }
-                }
-
-                else -> {
-                    val aspect = presentation?.aspectRatio ?: (16f / 9f)
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(currentSlideIndex, slides.size) {
-                                detectTapGestures(
-                                    onDoubleTap = {
-                                        if (scale > 1.1f) {
-                                            scale = 1f
-                                            panOffset = Offset.Zero
-                                        } else {
-                                            scale = 2.0f
-                                        }
-                                    },
-                                    onTap = { tap ->
-                                        val fx = tap.x / size.width.coerceAtLeast(1)
-                                        when {
-                                            fx > 0.68f -> nextSlide()
-                                            fx < 0.32f -> prevSlide()
-                                            else -> showHud = !showHud
-                                        }
-                                    }
+                        Row(
+                            modifier = Modifier
+                                .statusBarsPadding()
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(onClick = onBack) {
+                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回")
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(item.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    text = "幻灯片 ${currentSlideIndex + 1} / ${slides.size.coerceAtLeast(1)} · 左右滑动或点按翻页",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                            .zoomPanAndHorizontalSwipe(
-                                currentSlideIndex, slides.size,
-                                swipeEnabled = { slides.size > 1 },
-                                getScale = { scale },
-                                onTransform = { zoomChange, panChange ->
-                                    val nextScale = (scale * zoomChange).coerceIn(1f, 3.5f)
-                                    scale = nextScale
-                                    panOffset = if (nextScale > 1.02f) panOffset + panChange else Offset.Zero
-                                },
-                                onSwipeDrag = { dx ->
-                                    scope.launch { swipeAnimX.snapTo(dx * 0.72f) }
-                                },
-                                onSwipeCancel = {
-                                    scope.launch { swipeAnimX.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow)) }
-                                },
-                                onSwipeAction = { direction ->
-                                    val canMove = if (direction > 0) currentSlideIndex + 1 < slides.size else currentSlideIndex > 0
-                                    if (canMove) {
-                                        scope.launch {
-                                            swipeAnimX.animateTo(-direction * 220f, tween(95))
-                                            if (direction > 0) nextSlide() else prevSlide()
-                                            swipeAnimX.snapTo(direction * 140f)
-                                            swipeAnimX.animateTo(0f, spring(stiffness = Spring.StiffnessMedium))
-                                        }
-                                    } else {
-                                        if (direction > 0) nextSlide() else prevSlide()
-                                        scope.launch { swipeAnimX.animateTo(0f, spring(stiffness = Spring.StiffnessMedium)) }
-                                    }
+                            IconButton(onClick = {
+                                if (isExpandedScreen) showTabletOutline = !showTabletOutline
+                                else showOverviewSheet = true
+                            }) {
+                                Icon(
+                                    Icons.Rounded.GridView,
+                                    "幻灯片大纲",
+                                    tint = if (isExpandedScreen && showTabletOutline) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            IconButton(onClick = { showNotes = !showNotes }) {
+                                Icon(
+                                    Icons.AutoMirrored.Rounded.Notes,
+                                    "演讲者备注",
+                                    tint = if (showNotes) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            if (currentSlide != null) {
+                                ReaderNotesMenu(
+                                    inkEnabled, { inkEnabled = !inkEnabled }, ::addBookmark,
+                                    { showReadingNotes = true }, sessionOnly = notes.isSessionOnly
+                                )
+                            }
+                            IconButton(onClick = {
+                                isLandscape = !isLandscape
+                                activity?.requestedOrientation = if (isLandscape) {
+                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                } else {
+                                    ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                                 }
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = if (isLandscape) 20.dp else 12.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            SlideCanvasCard(
-                                slide = currentSlide,
-                                aspectRatio = aspect,
-                                engine = engine,
+                            }) {
+                                Icon(Icons.Rounded.ScreenRotation, "横屏演示")
+                            }
+                        }
+                    }
+                }
+                Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
+                    when {
+                        loading -> {
+                            Column(
+                                modifier = Modifier.align(Alignment.Center),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                CircularProgressIndicator()
+                                Spacer(Modifier.height(10.dp))
+                                Text("正在解析 PPTX 幻灯片…")
+                            }
+                        }
+
+                        errorMsg != null || currentSlide == null -> {
+                            Column(
+                                modifier = Modifier.align(Alignment.Center).padding(24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text("无法打开演示文稿：${errorMsg ?: "空幻灯片"}", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+
+                        else -> {
+                            val aspect = presentation?.aspectRatio ?: (16f / 9f)
+                            Box(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .aspectRatio(aspect)
-                                    .graphicsLayer {
-                                        scaleX = scale
-                                        scaleY = scale
-                                        translationX = panOffset.x + swipeAnimX.value
-                                        translationY = panOffset.y
+                                    .fillMaxSize()
+                                    .readerWheelZoom(zoom = ::zoom)
+                                    .rejectReaderPalm(inkEnabled)
+                                    .pointerInput(inkEnabled, currentSlideIndex, slides.size) {
+                                        if (inkEnabled) return@pointerInput
+                                        detectTapGestures(
+                                            onDoubleTap = {
+                                                if (scale > 1.1f) {
+                                                    scale = 1f
+                                                    panOffset = Offset.Zero
+                                                } else {
+                                                    scale = 2.0f
+                                                }
+                                            },
+                                            onTap = { tap ->
+                                                val fx = tap.x / size.width.coerceAtLeast(1)
+                                                when {
+                                                    fx > 0.68f -> nextSlide()
+                                                    fx < 0.32f -> prevSlide()
+                                                    else -> showHud = !showHud
+                                                }
+                                            }
+                                        )
                                     }
-                            )
-
-                            if (showNotes && currentSlide.speakerNotes.isNotBlank()) {
-                                Spacer(Modifier.height(12.dp))
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-                                    border = BorderStroke(0.7.dp, MaterialTheme.colorScheme.outline),
+                                    .then(
+                                        if (inkEnabled) Modifier else
+                                        Modifier.zoomPanAndHorizontalSwipe(
+                                            currentSlideIndex, slides.size,
+                                            swipeEnabled = { slides.size > 1 },
+                                            getScale = { scale },
+                                            onTransform = { zoomChange, panChange ->
+                                                val nextScale = (scale * zoomChange).coerceIn(1f, 3.5f)
+                                                scale = nextScale
+                                                panOffset = if (nextScale > 1.02f) panOffset + panChange else Offset.Zero
+                                            },
+                                            onSwipeDrag = { dx ->
+                                                scope.launch { swipeAnimX.snapTo(dx * 0.72f) }
+                                            },
+                                            onSwipeCancel = {
+                                                scope.launch { swipeAnimX.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow)) }
+                                            },
+                                            onSwipeAction = { direction ->
+                                                val canMove = if (direction > 0) currentSlideIndex + 1 < slides.size else currentSlideIndex > 0
+                                                if (canMove) {
+                                                    scope.launch {
+                                                        swipeAnimX.animateTo(-direction * 220f, tween(95))
+                                                        if (direction > 0) nextSlide() else prevSlide()
+                                                        swipeAnimX.snapTo(direction * 140f)
+                                                        swipeAnimX.animateTo(0f, spring(stiffness = Spring.StiffnessMedium))
+                                                    }
+                                                } else {
+                                                    if (direction > 0) nextSlide() else prevSlide()
+                                                    scope.launch { swipeAnimX.animateTo(0f, spring(stiffness = Spring.StiffnessMedium)) }
+                                                }
+                                            }
+                                        )
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(120.dp)
+                                        .fillMaxSize()
+                                        .padding(horizontal = if (isLandscape) 20.dp else 12.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
-                                    Column(
-                                        modifier = Modifier
-                                            .verticalScroll(rememberScrollState())
-                                            .padding(12.dp)
+                                    Box(
+                                        Modifier.weight(1f).fillMaxWidth().clipToBounds(),
+                                        contentAlignment = Alignment.Center
                                     ) {
-                                        Text("演讲者备注", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                                        Spacer(Modifier.height(4.dp))
-                                        Text(currentSlide.speakerNotes, style = MaterialTheme.typography.bodyMedium)
+                                        SlideCanvasCard(
+                                            slide = currentSlide,
+                                            aspectRatio = aspect,
+                                            engine = engine,
+                                            modifier = Modifier
+                                                .aspectRatio(aspect)
+                                                .graphicsLayer {
+                                                    scaleX = scale
+                                                    scaleY = scale
+                                                    translationX = panOffset.x + swipeAnimX.value
+                                                    translationY = panOffset.y
+                                                }
+                                                .readerInk(notes, currentSlideIndex.toLong(), inkEnabled)
+                                        )
+                                    }
+
+                                    if (showNotes && currentSlide.speakerNotes.isNotBlank()) {
+                                        Surface(
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                                            border = BorderStroke(0.7.dp, MaterialTheme.colorScheme.outline),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(speakerNotesHeight)
+                                        ) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .verticalScroll(rememberScrollState())
+                                                    .padding(12.dp)
+                                            ) {
+                                                Text("演讲者备注", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                                                Spacer(Modifier.height(4.dp))
+                                                Text(currentSlide.speakerNotes, style = MaterialTheme.typography.bodyMedium)
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
-
-            // Floating Glass Top Bar
-            androidx.compose.animation.AnimatedVisibility(
-                visible = showHud,
-                enter = fadeIn() + slideInVertically { -it },
-                exit = fadeOut() + slideOutVertically { -it },
-                modifier = Modifier.align(Alignment.TopCenter)
-            ) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-                    border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outline),
-                    modifier = Modifier.fillMaxWidth()
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showHud && slides.size > 1,
+                    enter = fadeIn() + slideInVertically { it },
+                    exit = fadeOut() + slideOutVertically { it }
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .statusBarsPadding()
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                        shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+                        border = BorderStroke(0.7.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回")
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(item.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(
-                                text = "幻灯片 ${currentSlideIndex + 1} / ${slides.size.coerceAtLeast(1)} · 左右滑动或点按翻页",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                        Row(
+                            modifier = Modifier
+                                .navigationBarsPadding()
+                                .padding(horizontal = 10.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text("${currentSlideIndex + 1}", style = MaterialTheme.typography.labelLarge)
+                            Slider(
+                                value = currentSlideIndex.toFloat(),
+                                onValueChange = { currentSlideIndex = it.toInt().coerceIn(0, slides.lastIndex) },
+                                valueRange = 0f..slides.lastIndex.toFloat(),
+                                modifier = Modifier.weight(1f)
                             )
-                        }
-                        IconButton(onClick = {
-                            if (isExpandedScreen) showTabletOutline = !showTabletOutline
-                            else showOverviewSheet = true
-                        }) {
-                            Icon(
-                                Icons.Rounded.GridView,
-                                "幻灯片大纲",
-                                tint = if (isExpandedScreen && showTabletOutline) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        IconButton(onClick = { showNotes = !showNotes }) {
-                            Icon(
-                                Icons.AutoMirrored.Rounded.Notes,
-                                "演讲者备注",
-                                tint = if (showNotes) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        IconButton(onClick = {
-                            isLandscape = !isLandscape
-                            activity?.requestedOrientation = if (isLandscape) {
-                                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                            } else {
-                                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                            }
-                        }) {
-                            Icon(Icons.Rounded.ScreenRotation, "横屏演示")
+                            Text("${slides.size}", style = MaterialTheme.typography.labelLarge)
                         }
                     }
                 }
             }
-
-            // Bottom Scrubber Deck
-            androidx.compose.animation.AnimatedVisibility(
-                visible = showHud && slides.size > 1,
-                enter = fadeIn() + slideInVertically { it },
-                exit = fadeOut() + slideOutVertically { it },
-                modifier = Modifier.align(Alignment.BottomCenter)
-            ) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-                    shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
-                    border = BorderStroke(0.7.dp, MaterialTheme.colorScheme.outline),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .navigationBarsPadding()
-                            .padding(horizontal = 18.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text("${currentSlideIndex + 1}", style = MaterialTheme.typography.labelLarge)
-                        Slider(
-                            value = currentSlideIndex.toFloat(),
-                            onValueChange = { currentSlideIndex = it.toInt().coerceIn(0, slides.lastIndex) },
-                            valueRange = 0f..slides.lastIndex.toFloat(),
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text("${slides.size}", style = MaterialTheme.typography.labelLarge)
-                    }
-                }
-            }
-        }
         }
     }
 
+    if (showReadingNotes) {
+        ReaderNotesDialog(notes, { showReadingNotes = false }, { "第 ${it + 1} 页" }) { position ->
+            if (position in 0L until slides.size.toLong()) currentSlideIndex = position.toInt()
+        }
+    }
+    if (showSearch) {
+        val searchableSlides = remember(slides) {
+            slides.mapIndexed { index, slide ->
+                index to buildString {
+                    append("第 ${index + 1} 页 · ").append(slide.title)
+                    for (element in slide.elements) {
+                        when (element) {
+                            is SlideElement.TextBox -> element.paragraphs.forEach { append('\n').append(it.text) }
+                            is SlideElement.Table -> element.rows.forEach { append('\n').append(it.joinToString(" ")) }
+                            is SlideElement.Picture -> Unit
+                        }
+                    }
+                    append('\n').append(slide.speakerNotes)
+                }
+            }
+        }
+        ReaderSearchDialog(searchableSlides, { showSearch = false }, { currentSlideIndex = it })
+    }
     if (showOverviewSheet) {
         ModalBottomSheet(onDismissRequest = { showOverviewSheet = false }) {
             Column(modifier = Modifier.padding(horizontal = 18.dp)) {

@@ -32,6 +32,7 @@ import warnings
 import xml.etree.ElementTree as ET
 import zlib
 from collections import OrderedDict, defaultdict
+from pc_legado_runtime import run_script
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta
@@ -2205,7 +2206,12 @@ class _TaskReporter:
 class PcBackgroundTaskManager:
     def __init__(self, receipt_file=None, *, on_change=None):
         self._lock = threading.RLock()
-        self._pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="MyReader")
+        self._pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="MyReader work")
+        self._pools = {
+            "network": ThreadPoolExecutor(max_workers=2, thread_name_prefix="MyReader network"),
+            "subscriptions": ThreadPoolExecutor(max_workers=1, thread_name_prefix="MyReader subscriptions"),
+            "storage": ThreadPoolExecutor(max_workers=1, thread_name_prefix="MyReader storage"),
+        }
         self._tasks = {}
         self._events = {}
         self._receipt_file = receipt_file
@@ -2228,7 +2234,7 @@ class PcBackgroundTaskManager:
         if self._on_change is not None:
             self._on_change()
 
-    def enqueue(self, kind, title, subtitle, runner, *, on_done=None, persist_start=True):
+    def enqueue(self, kind, title, subtitle, runner, *, on_done=None, persist_start=True, lane=None):
         task_id = uuid.uuid4().hex
         event = threading.Event()
         with self._lock:
@@ -2241,7 +2247,7 @@ class PcBackgroundTaskManager:
             try:
                 if persist_start:
                     self._save()
-                self._pool.submit(self._run, task_id, event, runner, on_done)
+                self._pools.get(lane, self._pool).submit(self._run, task_id, event, runner, on_done)
             except Exception:
                 self._tasks.pop(task_id)
                 self._events.pop(task_id)
@@ -2267,9 +2273,12 @@ class PcBackgroundTaskManager:
         except Exception as exc:
             message = str(exc) or type(exc).__name__
             fields = {"status": "FAILED", "detail": message, "resultMessage": message}
-        finally:
-            if on_done:
+        if on_done:
+            try:
                 on_done()
+            except Exception as exc:
+                message = str(exc) or type(exc).__name__
+                fields = {"status": "FAILED", "detail": message, "resultMessage": message}
         try:
             with self._lock:
                 self._tasks[task_id].update(fields, finishedAt=int(time.time() * 1000))
@@ -2311,6 +2320,8 @@ class PcBackgroundTaskManager:
             for event in self._events.values():
                 event.set()
         self._pool.shutdown(wait=True)
+        for pool in self._pools.values():
+            pool.shutdown(wait=True)
 
 
 def _walk_files(roots, include_vault=False):
@@ -2835,7 +2846,7 @@ def _web_headers(headers):
             and all(32 <= ord(char) <= 255 and ord(char) != 127 for char in value)}
 
 
-def _public_fetch(url, deadline, limit, *, method="GET", body=None, headers=None, reporter=None, connect_timeout=None):
+def _public_fetch(url, deadline, limit, *, method="GET", body=None, headers=None, reporter=None, connect_timeout=None, cookies=None):
     """Resolve and validate each hop, then connect to the checked socket address."""
     global _TLS_CONTEXT
     headers = {"user-agent": _WEB_USER_AGENT, "accept-encoding": "identity", **_web_headers(headers)}
@@ -2883,9 +2894,14 @@ def _public_fetch(url, deadline, limit, *, method="GET", body=None, headers=None
                 raise _WebConnectTimeout(str(exc)) from exc
             sock = connection.sock
             sock.settimeout(_remaining_web_time(deadline))
-            connection.request(method, target, body=body, headers=headers)
+            hop_headers = headers
+            if cookies is not None and (cookie := cookies.header(url, origin)):
+                hop_headers = {**headers, "cookie": cookie}
+            connection.request(method, target, body=body, headers=hop_headers)
             sock.settimeout(_remaining_web_time(deadline))
             with connection.getresponse() as response:
+                if cookies is not None:
+                    cookies.receive(url, origin, response, response.headers)
                 location = response.headers.get("Location")
                 if response.status in _HTTP_REDIRECTS and location:
                     next_url = urljoin(url, location)
@@ -2980,7 +2996,7 @@ def fetch_legado_json(url, timeout=12):
     return payload
 
 
-def fetch_online_image(url, referer="", *, user_agent=None, timeout=12, reporter=None):
+def fetch_online_image(url, referer="", *, user_agent=None, timeout=12, reporter=None, cookies=None):
     if referer:
         _http_url(referer)
     host = _http_url(url)[1][1]
@@ -2988,7 +3004,8 @@ def fetch_online_image(url, referer="", *, user_agent=None, timeout=12, reporter
         user_agent = _MANGADEX_USER_AGENT
     headers = {"accept": "image/*", "referer": referer, "user-agent": user_agent}
     _, payload, response_headers = _retry_public_get(
-        url, time.monotonic() + timeout, LEGADO_DOWNLOAD_LIMIT, headers=headers, reporter=reporter)
+        url, time.monotonic() + timeout, LEGADO_DOWNLOAD_LIMIT, headers=headers, reporter=reporter,
+        **({"cookies": cookies} if cookies is not None else {}))
     mime = _image_type(payload)
     if not mime or mime not in _IMAGE_TYPES.values():
         raise ValueError("The remote resource is not a supported raster image")
@@ -3072,15 +3089,36 @@ def _normalize_legado_sources(entries):
     return list(sources.values())
 
 
+_SCRIPT_START = re.compile(r"@js\s*:|<js\s*>", re.I)
+_SCRIPT_END = re.compile(r"</js\s*>", re.I)
+
+
+def _script_parts(rule):
+    match = _SCRIPT_START.search(rule)
+    if not match:
+        return rule.strip(), None
+    if match[0].startswith("<"):
+        end = _SCRIPT_END.search(rule, match.end())
+        if not end or rule[end.end():].strip():
+            raise ValueError("Expected one trailing Legado JS block")
+        return rule[:match.start()].strip(), rule[match.end():end.start()]
+    return rule[:match.start()].strip(), rule[match.end():]
+
+
 def _without_scripts(value):
     value = re.sub(r"<js\s*>.*?(?:</js\s*>|\Z)", "", value, flags=re.I | re.S)
     return re.split(r"@js\s*:", value, maxsplit=1, flags=re.I)[0].strip()
 
 
-def _legado_headers(value):
+def _legado_headers(value, *, deadline=None, base=""):
     if isinstance(value, str):
+        value, script = _script_parts(value)
+        if script is not None and deadline is not None:
+            value = run_script(script, value, deadline=deadline, baseUrl=base)
+        if not isinstance(value, str):
+            return _web_headers(value)
         try:
-            value = json.loads(_without_scripts(value))
+            value = json.loads(value)
         except ValueError:
             return {}
     return _web_headers(value)
@@ -3094,8 +3132,13 @@ def _split_legado_url(raw):
     return re.split(r',\s*(?=\{\s*["}])', raw, maxsplit=1)
 
 
-def _legado_request(template, base, query=None, page=1):
-    raw = _without_scripts(template)
+def _legado_request(template, base, query=None, page=1, *, deadline=None):
+    raw, script = _script_parts(template)
+    if script is not None:
+        raw = run_script(script, raw, deadline=deadline or time.monotonic() + 0.2,
+                         baseUrl=base, key=query or "", page=page)
+        if not isinstance(raw, str):
+            raise ValueError("Legado URL script must return a string")
     if _LEGADO_JS.search(raw) or not raw:
         raise ValueError("This URL rule requires JavaScript")
     parts = _split_legado_url(raw)
@@ -3117,7 +3160,7 @@ def _legado_request(template, base, query=None, page=1):
     def render(value, word):
         return _LEGADO_SEARCH_TOKEN.sub(lambda match: str(page) if match[1] == "page" else word, value)
 
-    headers = _legado_headers(options.get("headers"))
+    headers = _legado_headers(options.get("headers"), deadline=deadline, base=base)
     body = None
     if method == "POST":
         raw_body = options.get("body", "")
@@ -3364,11 +3407,64 @@ def _rule_document(page):
 
 
 def _literal_rule(value):
-    if value.startswith(("https://", "http://")) or (
-        value.startswith("/") and (not value.startswith("//") or "." in urlsplit(value).netloc)
+    if value.startswith(("https://", "http://")) or re.match(r"//[\w-]+(?:\.[\w-]+)+(?:[/:?#]|$)", value) or (
+        value.startswith("/") and not value.startswith("//")
     ):
         return [value]
     return []
+
+
+def _xpath_rule(context, expression, *, nodes, default):
+    from lxml import etree
+
+    if len(expression) > 2048:
+        raise ValueError("Legado XPath exceeds 2048 characters")
+    root = context
+    while root.parent is not None:
+        root = root.parent
+    if not hasattr(root, "_xpath_elements"):
+        document = etree.Element("document")
+        elements, lookup = {root: document}, {document: root}
+        stack = [root]
+        while stack:
+            parent = stack.pop()
+            target = elements[parent]
+            child = None
+            for value in parent.parts:
+                if isinstance(value, _RuleNode):
+                    try:
+                        child = etree.SubElement(target, value.tag, {
+                            key: val or "" for key, val in value.attrs.items()
+                            if re.fullmatch(r"[a-z_][\w.-]*", key, re.I)
+                        })
+                    except ValueError:
+                        child = None
+                        continue
+                    elements[value] = child
+                    lookup[child] = value
+                    stack.append(value)
+                elif child is None:
+                    target.text = (target.text or "") + html.unescape(value)
+                else:
+                    child.tail = (child.tail or "") + html.unescape(value)
+        root._xpath_elements = elements, lookup
+    elements, lookup = root._xpath_elements
+    # The synthetic document element wraps fragments that have no outer HTML tag.
+    if expression.startswith("/") and not expression.startswith("//"):
+        expression = "/document" + expression
+    try:
+        result = etree.XPath(expression, regexp=False, smart_strings=False)(elements.get(context, elements[root]))
+    except etree.XPathError as exc:
+        raise ValueError("Invalid Legado XPath") from exc
+    values = result if isinstance(result, list) else [result]
+    if nodes:
+        return [lookup[value] for value in values if isinstance(value, etree._Element) and value in lookup]
+    return [
+        (_select_rule(lookup[value], default, default=default) or [""])[0]
+        if isinstance(value, etree._Element) and value in lookup
+        else str(value).lower() if isinstance(value, bool) else value
+        for value in values if not isinstance(value, etree._Element) or value in lookup
+    ]
 
 
 def _select_rule(context, value, *, nodes=False, default="text"):
@@ -3377,6 +3473,9 @@ def _select_rule(context, value, *, nodes=False, default="text"):
         return [context] if nodes else []
     if not isinstance(context, _RuleNode):
         return _json_path(context, value)
+    xpath = re.match(r"^@xpath:\s*", value, re.I)
+    if xpath or (value.startswith(("//", ".//", "./")) and not _literal_rule(value)):
+        return _xpath_rule(context, value[xpath.end():] if xpath else value, nodes=nodes, default=default)
     if not nodes and (literal := _literal_rule(value)):
         return literal
     value = re.sub(r"^@(?:css|html):\s*", "", value, flags=re.I)
@@ -3447,8 +3546,24 @@ def _rule_replace(text, pattern, replacement, deadline, first=False):
     return "".join(output)
 
 
+def _script_input(context):
+    if isinstance(context, _RuleNode):
+        return context.markup(outer=bool(context.tag))
+    return context
+
+
 def _legado_rule(context, rule, deadline, *, nodes=False, default="text"):
-    parts = _without_scripts(rule).split("##", 3)
+    selector, script = _script_parts(rule)
+    if script is not None:
+        values = _legado_rule(context, selector, deadline, nodes=False, default=default) if selector else []
+        result = (values[0] if len(values) == 1 else values) if selector else _script_input(context)
+        output = run_script(script, result, deadline=deadline)
+        items = output if isinstance(output, list) else [output]
+        if nodes:
+            return [(_rule_document(value) if isinstance(value, str) else value)
+                    for value in items if isinstance(value, (str, dict, list))]
+        return [text for value in items if (text := _rule_string(value))]
+    parts = selector.split("##", 3)
     rule, pattern, replacement, first = (parts + ["", "", ""])[:4]
     if not rule and not nodes:
         return []
@@ -3937,19 +4052,25 @@ class PcWebNovelScraper:
         if not isinstance(template, str):
             raise ValueError("An HTTP URL is required")
         base = source["baseUrl"]
-        url, method, body, request_headers, charset = _legado_request(template, base, query)
-        headers = _legado_headers(source.get("header"))
+        url, method, body, request_headers, charset = _legado_request(template, base, query, deadline=deadline)
+        headers = _legado_headers(source.get("header"), deadline=deadline, base=base)
         origins = {_http_url(base)[1]}
-        if source.get("searchUrl"):
+        search_template = source.get("searchUrl", "")
+        if template == search_template and not _SCRIPT_START.search(search_template):
+            origins.add(_http_url(url)[1])
+        elif search_template and not _SCRIPT_START.search(search_template):
             try:
-                search_url = _legado_request(source["searchUrl"], base, "")[0]
+                search_url = _legado_request(search_template, base, "")[0]
                 origins.add(_http_url(search_url)[1])
             except ValueError:
                 pass
         if _http_url(url)[1] not in origins:
             headers = {key: value for key, value in headers.items() if key == "user-agent"}
+            request_headers = {key: value for key, value in request_headers.items()
+                               if key not in {"cookie", "authorization", "proxy-authorization"}}
         final, data, response_headers = _public_fetch(
-            url, deadline, _WEB_PAGE_LIMIT, method=method, body=body, headers={**headers, **request_headers})
+            url, deadline, _WEB_PAGE_LIMIT, method=method, body=body, headers={**headers, **request_headers},
+            **({"cookies": source["_cookies"]} if "_cookies" in source else {}))
         return final, _rule_document(_decode_web_page(data, response_headers, charset))
 
     @staticmethod
@@ -3988,12 +4109,13 @@ class PcWebNovelScraper:
         template = source.get("searchUrl")
         if not template:
             return []
-        static_catalog = not any(match[1] != "page" for match in _LEGADO_SEARCH_TOKEN.finditer(template))
+        static_catalog = not _SCRIPT_START.search(template) and not any(
+            match[1] != "page" for match in _LEGADO_SEARCH_TOKEN.finditer(template))
         keyword = query.casefold()
         base, doc = cls._fetch_legado(template, source, deadline, query)
         rules = source["ruleSearch"]
         list_rule = rules.get("bookList", "")
-        nodes = _legado_rule(doc, list_rule, deadline, nodes=True) if _without_scripts(list_rule) else []
+        nodes = _legado_rule(doc, list_rule, deadline, nodes=True) if list_rule.strip() else []
         heuristic = not nodes
         if heuristic:
             if isinstance(doc, _RuleNode):
@@ -4230,7 +4352,7 @@ class PcWebNovelScraper:
         jjwxc = source["id"] == "builtin_novel_jjwxc"
         list_rule = rules.get("chapterList", "").strip()
         list_rule = list_rule.removeprefix("-").removeprefix("+")
-        nodes = _legado_rule(doc, list_rule, deadline, nodes=True) if _without_scripts(list_rule) else []
+        nodes = _legado_rule(doc, list_rule, deadline, nodes=True) if list_rule.strip() else []
         if not nodes and not jjwxc:
             if isinstance(doc, _RuleNode):
                 nodes = _select_nodes([doc], "#list a,#chapters a,.chapters a,.chapter-list a,.catalog a,dl dd a", False)
@@ -4324,7 +4446,7 @@ class PcWebNovelScraper:
                           and not node.attrs[attr].startswith("data:")), "") for node in nodes]
 
         if isinstance(doc, _RuleNode):
-            alternatives = _without_scripts(rule).split("||")
+            alternatives = rule.split("||") if not _SCRIPT_START.search(rule) else []
             attrs = ("src", "data-src", "data-original")
             chains = [part.rsplit("@", 1) for part in alternatives]
             if len(chains) > 1 and all(len(chain) == 2 and chain[0] == chains[0][0] and chain[1] in attrs for chain in chains):
@@ -4354,7 +4476,7 @@ class PcWebNovelScraper:
         return list(dict.fromkeys(url for value in links if (url := cls._rule_url(base, value))))[:2000]
 
 
-def download_comic_to_cbz(source, chapters, output, reporter):
+def download_comic_to_cbz(source, chapters, output, reporter, *, progress_range=(0, 1)):
     """Write a staged CBZ in the supplied catalog order and return its page count."""
     extensions = {mime: extension for extension, mime in reversed(_IMAGE_TYPES.items())}
     user_agent = online_image_user_agent(source)
@@ -4369,9 +4491,12 @@ def download_comic_to_cbz(source, chapters, output, reporter):
             if page_count + len(images) > 20_000:
                 raise ValueError("Comic archive exceeds 20,000 pages")
             for page_index, url in enumerate(images, 1):
-                reporter.update((chapter_index - 1 + (page_index - 1) / len(images)) / len(chapters),
+                completed = (chapter_index - 1 + (page_index - 1) / len(images)) / len(chapters)
+                start, end = progress_range
+                reporter.update(start + (end - start) * completed,
                                 f"{chapter['title']} · {page_index}/{len(images)}")
-                data, mime = fetch_online_image(url, result["referer"], user_agent=user_agent, reporter=reporter)
+                data, mime = fetch_online_image(url, result["referer"], user_agent=user_agent, reporter=reporter,
+                                                **({"cookies": source["_cookies"]} if "_cookies" in source else {}))
                 archive.writestr(f"{chapter_index:04d}/{page_index:04d}{extensions[mime]}", data)
                 page_count += 1
     return page_count
@@ -4528,6 +4653,7 @@ class PcReverseBridge:
             headers = {name.lower(): value for name, value in raw_headers.items()
                        if name.lower() in self.REQUEST_HEADERS and isinstance(value, str)
                        and not re.search(r"[^\x20-\x7e\x80-\xff]", value)}
+            headers["X-MyReader-Bridge"] = "1"
             if self.inbound_token:
                 headers.pop("x-myreader-token", None)
                 headers["authorization"] = f"Bearer {self.inbound_token}"

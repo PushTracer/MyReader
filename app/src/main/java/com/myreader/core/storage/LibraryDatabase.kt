@@ -222,6 +222,15 @@ interface BookmarkDao {
     @Query("SELECT * FROM bookmarks ORDER BY createdAt DESC")
     suspend fun getAllSnapshot(): List<BookmarkEntity>
 
+    @Query("""
+        SELECT b.* FROM bookmarks b
+        WHERE NOT EXISTS (
+            SELECT 1 FROM library_items item WHERE item.id = b.itemId AND item.isPrivate = 1
+        ) AND b.excerpt NOT GLOB 'myreader:ink:1:gcm:*'
+        ORDER BY b.createdAt DESC
+    """)
+    suspend fun getNotebookSnapshot(): List<BookmarkEntity>
+
     @Query("SELECT * FROM bookmarks WHERE itemId = :itemId ORDER BY createdAt DESC")
     suspend fun getForItemSnapshot(itemId: String): List<BookmarkEntity>
 
@@ -254,6 +263,9 @@ interface BookSourceDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(sources: List<BookSourceEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun seedMissing(sources: List<BookSourceEntity>)
 
     @Query("UPDATE book_sources SET enabled = :enabled WHERE id = :id")
     suspend fun setEnabled(id: String, enabled: Boolean)

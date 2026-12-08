@@ -379,12 +379,71 @@
      READER LAUNCHER CONTEXT
      ======================================================================= */
   const progressWrites = new Map();
+  const documentTabs = new Map();
+  let activeDocument = null;
+  let documentRequest = 0;
 
-  function readerContext(item, onClose, remotePeer = null) {
+  function renderDocumentTabs() {
+    const strip = $('#document-tabs');
+    strip.classList.toggle('hidden', !documentTabs.size);
+    strip.classList.toggle('document-tabs-active', activeDocument !== null);
+    strip.innerHTML = `
+      <button type="button" class="btn sm" data-reader-action="library">${icon('chevron-left', 15)} 书库</button>
+      ${[...documentTabs.values()].map((tab, i) => `<span class="document-tab">
+        <button type="button" class="btn sm" data-reader-index="${i}" aria-pressed="${tab === activeDocument}"
+          title="${esc(tab.item.title)}">${esc(tab.item.title)}</button>
+        <button type="button" class="btn sm icon-btn" data-reader-close="${i}" aria-label="关闭 ${esc(tab.item.title)}">
+          ${icon('x', 13)}</button>
+      </span>`).join('')}
+      <button type="button" class="btn sm icon-btn" data-reader-action="open" aria-label="打开文件" title="打开文件 (Ctrl+O)">
+        ${icon('plus', 16)}</button>`;
+  }
+
+  function switchDocument(tab) {
+    if (tab && tab === activeDocument) return;
+    const request = ++documentRequest;
+    if (activeDocument) {
+      activeDocument.keep = true;
+      activeDocument.close();
+    }
+    if (!tab) return;
+    Promise.resolve(tab.saved).then(() => {
+      if (request === documentRequest && documentTabs.has(tab.key) &&
+          $('#reader-overlay').classList.contains('hidden') && !$('#online-reader').open) {
+        launchItem(tab.item, null, null, tab.peer, tab);
+      }
+    });
+  }
+
+  function closeDocument(tab) {
+    if (tab === activeDocument) {
+      const others = [...documentTabs.values()].filter(other => other !== tab);
+      tab.close();
+      if (others.length) switchDocument(others.at(-1));
+    } else {
+      documentTabs.delete(tab.key);
+      renderDocumentTabs();
+    }
+  }
+
+  function openItem(item, overrideUrl = null, onCloseExtra = null, remotePeer = null) {
+    if (item.vaulted || overrideUrl || onCloseExtra || !window.pywebview?.api) {
+      return launchItem(item, overrideUrl, onCloseExtra, remotePeer);
+    }
+    const key = JSON.stringify([remotePeer ? peerKey(remotePeer) : 'local', item.id]);
+    if (!documentTabs.has(key)) {
+      if (documentTabs.size >= 12) { toast('最多同时打开 12 个文档'); return; }
+      documentTabs.set(key, { key, item, peer: remotePeer });
+      renderDocumentTabs();
+    }
+    switchDocument(documentTabs.get(key));
+  }
+
+  function readerContext(item, onClose, remotePeer = null, overlay = $('#reader-overlay')) {
     let progressSaved = Promise.resolve(true);
     let progressQueuedNotice = false;
     return {
-      overlay: $('#reader-overlay'),
+      overlay,
       get remotePeer() { return currentPeer(remotePeer); },
       vaultPreviewSessionId: item.vaultPreviewSessionId || null,
       api,
@@ -422,8 +481,8 @@
           if (result?.updated !== true && !result?.queued) return false;
           const { lastPosition, totalUnits, progress, lastOpenedAt } = body;
           const patch = { lastPosition, totalUnits, progress, lastOpenedAt };
+          if (item.id === itemId) Object.assign(item, patch);
           if (remotePeer) {
-            if (item.id === itemId) Object.assign(item, patch);
             if (state.activeRepoKey === peerKey(currentPeer(remotePeer))) {
               const selected = state.remoteCatalog.find(entry => entry.id === itemId);
               if (selected) Object.assign(selected, patch);
@@ -445,8 +504,19 @@
     };
   }
 
-  function openItem(item, overrideUrl = null, onCloseExtra = null, remotePeer = null) {
+  function launchItem(item, overrideUrl = null, onCloseExtra = null, remotePeer = null, tab = null) {
     remotePeer = currentPeer(remotePeer);
+    const shell = $('#reader-overlay');
+    const overlay = tab ? document.createElement('div') : shell;
+    if (tab) {
+      overlay.className = 'overlay document-reader';
+      shell.replaceChildren(overlay);
+      shell.classList.remove('hidden');
+      shell.classList.add('has-document-tabs');
+      tab.keep = false;
+      activeDocument = tab;
+      renderDocumentTabs();
+    }
     const type = normalizeMediaType(item.mediaType);
     const openedAt = Date.now();
     const opener = document.activeElement;
@@ -454,6 +524,16 @@
     const scrollTop = shelf.scrollTop;
     const background = document.querySelectorAll('#nav-rail, #topbar, #shelf-location, .tab-panel, #task-capsule');
     const ctx = readerContext(item, progressSaved => {
+      if (tab) {
+        overlay.remove();
+        shell.classList.add('hidden');
+        shell.classList.remove('has-document-tabs');
+        tab.saved = progressSaved;
+        if (!tab.keep) documentTabs.delete(tab.key);
+        tab.keep = false;
+        activeDocument = null;
+        renderDocumentTabs();
+      }
       background.forEach(el => { el.inert = false; });
       if (state.tab === 'bookshelf') {
         if (shelfRenderPending) {
@@ -492,7 +572,7 @@
         if (state.tab === 'bookshelf' && state.activeRepoKey === 'local' && !shelf.inert) updateShelfResume();
         return pollLibraryVersion();
       });
-    }, remotePeer);
+    }, remotePeer, overlay);
     const R = window.MyReaderReaders;
     if (type === 'PDF') R.openPdfReader(item, ctx, overrideUrl);
     else if (type === 'TEXT' || type === 'EPUB') R.openTextReader(item, ctx);
@@ -505,7 +585,12 @@
     else if (type === 'DOCX') R.openDocxReader(item, ctx);
     else if (type === 'VIDEO') R.openVideoPlayer(item, ctx, overrideUrl);
     else if (type === 'AUDIO') R.openAudioPlayer(item, ctx, overrideUrl);
-    else { toast(`暂不支持直接预览该类型：${type}`); return; }
+    else {
+      toast(`暂不支持直接预览该类型：${type}`);
+      if (tab) ctx.onClose();
+      return;
+    }
+    if (tab) tab.close = () => ctx.closeReader();
     background.forEach(el => { el.inert = true; });
     ctx.overlay.querySelector('button')?.focus({ preventScroll: true });
   }
@@ -962,6 +1047,80 @@
   /* =======================================================================
      UPLOAD / DRAG-DROP IMPORT (64KB STREAMING VIA /api/upload)
      ======================================================================= */
+  async function nativeImportResult(result, open = false) {
+    if (!result?.items?.length && !result?.errors?.length) return;
+    if (result.errors.length) toast(result.errors.slice(0, 3).join(' · '));
+    if (!result.items.length) return;
+    await refreshCatalog();
+    if (!open) {
+      toast(`已导入 ${result.items.length} 项`);
+      return;
+    }
+    const direct = result.items.filter(item => item.direct);
+    if (!direct.length && !activeDocument && $('#reader-overlay').classList.contains('hidden')) {
+      selectRepository('local');
+      switchTab('bookshelf');
+    }
+    for (const { id } of direct) {
+      // An imported item can sit outside the current shelf page or filter.
+      const item = state.catalog.find(entry => entry.id === id)
+        || await api(`/api/catalog?itemId=${encodeURIComponent(id)}`).then(items =>
+          Array.isArray(items) ? items.find(entry => entry.id === id) : null);
+      if (item) openItem(item);
+    }
+  }
+
+  window.myreaderNativeOpen = result => { nativeImportResult(result, true).catch(err => toast(err.message)); };
+  window.myreaderNativeDrop = ({ token, names }) => {
+    openModal('导入文件或文件夹', `<p>${esc(names.slice(0, 4).join('、'))}${names.length > 4 ? ` 等 ${names.length} 项` : ''}</p>
+      <p>添加会建立硬链接，保留原位置。移动会更改文件位置。两种方式都需要来源与书库位于同一卷。</p>
+      <div class="item-menu-actions">
+        <button type="button" class="btn primary" data-native-mode="add">${icon('plus', 16)} 添加</button>
+        <button type="button" class="btn" data-native-mode="move">${icon('folder', 16)} 移动到书库</button>
+      </div>`, card => {
+      card.querySelectorAll('[data-native-mode]').forEach(button => {
+        button.onclick = async () => {
+          card.querySelectorAll('button').forEach(control => { control.disabled = true; });
+          try {
+            const result = await window.pywebview.api.import_drop(token, button.dataset.nativeMode);
+            if (card.isConnected) closeModal();
+            await nativeImportResult(result);
+          } catch (err) { toast(err.message); }
+        };
+      });
+    });
+  };
+
+  function chooseDesktopPaths(folder = false) {
+    if (!window.pywebview?.api) { $('#file-upload-input').click(); return; }
+    window.pywebview.api.choose_paths(folder).then(result => nativeImportResult(result, true)).catch(err => toast(err.message));
+  }
+
+  async function refreshWorkspace() {
+    const peer = getActivePeer();
+    if (state.tab === 'bookshelf' && peer) await loadActiveRemoteCatalog(peer);
+    else if (state.tab === 'novel') await Promise.all([loadNovelTab(), loadOnlineReads()]);
+    else if (state.tab === 'vault') await loadVaultTab();
+    else if (state.tab === 'tools') await loadToolsTab();
+    else {
+      await api('/api/library/rescan', { method: 'POST' });
+      await refreshCatalog();
+    }
+  }
+
+  function openDesktopSettings() {
+    openModal('设置', `<div class="modal-action-stack">
+      <button class="btn" data-desktop-setting="skin">${icon('palette')} 皮肤与阅读设置</button>
+      <button class="btn" data-desktop-setting="sync">${icon('sliders')} 局域网同步</button>
+      <button class="btn" data-desktop-setting="storage">${icon('folder')} 仓库位置</button>
+    </div>`, card => {
+      const actions = { skin: openSkinStudioModal, sync: openLanSyncSettings, storage: openStorageLocation };
+      card.querySelectorAll('[data-desktop-setting]').forEach(button => {
+        button.onclick = () => { closeModal(); actions[button.dataset.desktopSetting](); };
+      });
+    });
+  }
+
   async function uploadFiles(fileList, folderTag = '电脑导入') {
     const files = Array.from(fileList || []);
     if (!files.length) return;
@@ -1537,6 +1696,7 @@
         <button class="btn" id="copy-path-btn">${icon('copy', 16)} 复制文件路径</button>
         <button class="btn" id="push-phone-btn">${icon('smartphone', 16)} 推送到手机</button>
         ${normalizeMediaType(item.mediaType) === 'PDF' ? `<button class="btn" id="menu-compress-btn">${icon('compress', 16)} PDF 高画质压缩</button>` : ''}
+        ${navigator.platform.startsWith('Win') ? `<button class="btn" id="recycle-item-btn">${icon('trash', 16)} 移到回收站</button>` : ''}
         <button class="btn danger" id="delete-item-btn">${icon('trash', 16)} 永久删除</button>
       </div>`, m => {
       const action = (selector, handler, event = 'click') => {
@@ -1581,6 +1741,13 @@
       });
       m.querySelector('#menu-compress-btn')?.addEventListener('click', () => openPdfCompressModal(item));
       m.querySelector('#push-phone-btn').onclick = () => openPhonePush([item.id]);
+      if (m.querySelector('#recycle-item-btn')) action('#recycle-item-btn', async () => {
+        if (!confirm(`将「${item.title}」移到 Windows 回收站？`)) return;
+        await api(`/api/file/${id}?recycle=1`, { method: 'DELETE' });
+        if (m.isConnected) closeModal();
+        await refreshCatalog();
+        toast('已移到回收站');
+      });
       action('#delete-item-btn', async () => {
         if (!confirm(`确认从电脑磁盘删除「${item.title}」？此操作不可撤销。`)) return;
         await api(`/api/file/${id}`, { method: 'DELETE' });
@@ -1693,6 +1860,19 @@
     });
   }
 
+  async function runSubscription(button, book, action, lang) {
+    button.disabled = true;
+    try {
+      await novelPost(`subscriptions/${action}`, { key: readingKey(book), lang });
+      toast(action === 'cache' ? '章节缓存任务已加入队列' : '追更检查已加入队列');
+      await pollTasks();
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   function renderOnlineReads(reads, expanded) {
     return `<details class="online-reads" ${expanded ? 'open' : ''}>
       <summary><strong>追更书架 / 最近在看</strong><span class="muted">${reads.length} 本</span></summary>
@@ -1702,9 +1882,14 @@
           <div class="online-reads-copy">
             <strong title="${esc(book.title)}">${esc(book.title)}</strong>
             <small class="muted" title="${esc(book.lastChapterTitle)}">${esc(book.lastChapterTitle || '尚未开始阅读')}</small>
-            ${book.isFavorite ? `<span class="online-favorite-badge">${icon('star', 12)} 已追更</span>` : ''}
+            ${book.isFavorite ? `<span class="online-favorite-badge">${icon('star', 12)} 已追更${book.checkedAt && !book.checkError ? ` · ${book.uncachedChapters} 章未缓存` : ''}</span>` : ''}
+            ${book.isFavorite && book.checkError ? `<small class="muted" title="${esc(book.checkError)}">检查失败</small>` : ''}
           </div>
           <button class="btn sm" data-read-index="${index}" data-read-action="resume">${book.lastChapterUrl ? '继续阅读' : '查看目录'}</button>
+          ${book.isFavorite ? `<button class="btn icon-btn" data-read-index="${index}" data-read-action="check"
+            title="检查更新" aria-label="检查更新">${icon('refresh', 14)}</button>
+          <button class="btn icon-btn" data-read-index="${index}" data-read-action="cache"
+            title="缓存未下载章节" aria-label="缓存未下载章节">${icon('download', 14)}</button>` : ''}
           <button class="btn icon-btn online-remove-read" data-read-index="${index}" data-read-action="remove" aria-label="移除 ${esc(book.title)}">${icon('x', 14)}</button>
         </article>`).join('')}</div>` : '<p class="muted">追更作品和阅读过的章节会显示在这里。</p>'}
     </details>`;
@@ -1735,7 +1920,7 @@
     const { book, chapters, loading, error, info } = detail;
     const cover = info?.coverUrl ? { ...book, coverUrl: info.coverUrl, referer: info.referer } : book;
     const intro = info?.intro || book.intro;
-    const following = state.novel.reads.some(read => read.key === readingKey(book) && read.isFavorite);
+    const following = state.novel.reads.find(read => read.key === readingKey(book) && read.isFavorite);
     return `<button class="btn discovery-back" data-action="back">${icon('chevron-right', 16)} 返回结果</button>
       <div class="discovery-editorial">
         ${discoveryCover(cover)}
@@ -1745,7 +1930,8 @@
           ${book.author ? `<p class="discovery-author">${esc(book.author)}</p>` : ''}
           ${intro ? `<p class="discovery-intro">${esc(intro)}</p>` : ''}
           <div class="discovery-book-actions">
-            <button class="btn" data-action="favorite" aria-pressed="${following}">${icon('star', 16)} ${following ? '已追更' : '加入追更'}</button>
+            <button class="btn" data-action="favorite" aria-pressed="${!!following}">${icon('star', 16)} ${following ? '已追更' : '加入追更'}</button>
+            ${following ? `<button class="btn" data-action="cache-subscription">${icon('download', 16)} 缓存未下载章节</button>` : ''}
             <button class="btn primary" data-action="save" ${chapters.length ? '' : 'disabled'}>
               ${icon('download', 16)} ${book.sourceType === 2 ? '打包 .cbz 到书库' : '缓存 TXT 到书库'}
             </button>
@@ -1879,7 +2065,9 @@
       if (!button) return;
       if (button.dataset.readAction) {
         const read = reads[Number(button.dataset.readIndex)];
-        if (button.dataset.readAction === 'resume') openDiscoveryBook(read, read);
+        const action = button.dataset.readAction;
+        if (action === 'resume') openDiscoveryBook(read, read);
+        else if (action === 'check' || action === 'cache') runSubscription(button, read, action);
         else {
           button.disabled = true;
           queueOnlineRead(async () => {
@@ -1915,9 +2103,10 @@
         if (action === 'import') openLegadoImporter();
         if (action === 'sources') openNovelSourcesModal();
         if (action === 'save') openDiscoverySave(ns.detail);
+        if (action === 'cache-subscription') runSubscription(button, ns.detail.book, 'cache', ns.detail.lang);
         if (action === 'favorite') {
           button.disabled = true;
-          saveOnlineRead(ns.detail, { isFavorite: button.getAttribute('aria-pressed') !== 'true' })
+          saveOnlineRead(ns.detail, { isFavorite: button.getAttribute('aria-pressed') !== 'true', lang: ns.detail.lang })
             .then(() => host.querySelector('[data-action="favorite"]')?.focus({ preventScroll: true }))
             .catch(err => { button.disabled = false; toast(err.message); });
         }
@@ -2158,7 +2347,7 @@
             <strong>${esc(source.name)}</strong>
             <div class="source-manager-meta">
               <span class="source-chip">${novelType(source.sourceType)}源</span>
-              <span class="source-chip ${source.usesJs ? 'scripted-source' : ''}">${source.usesJs ? '含 JS 脚本（启发式回退）' : '原生兼容'}</span>
+              <span class="source-chip ${source.usesJs ? 'scripted-source' : ''}">${source.usesJs ? '含 JS 脚本（受限执行）' : '原生兼容'}</span>
               ${healthBadge(source)}
               ${source.bookSourceGroup ? `<span class="muted">${esc(source.bookSourceGroup)}</span>` : ''}
             </div>
@@ -4048,9 +4237,18 @@
   function openWorkspaceMenu() {
     const peer = getActivePeer();
     openModal(peer ? peer.deviceName || peer.host : '本机书库操作', `<div class="modal-action-stack">
+      ${!peer && window.pywebview?.api ? `<button class="btn" id="workspace-open-folder">${icon('folder')} 添加文件夹</button>` : ''}
+      ${!peer ? `<button class="btn" id="workspace-subscriptions">${icon('star')} 追更书架</button>` : ''}
       <button class="btn" id="workspace-refresh">${icon('refresh')} ${peer ? '刷新目录' : '重新扫描文件'}</button>
       ${peer ? `<button class="btn danger" id="workspace-remove">${icon('x')} 移除仓库</button>` : ''}
     </div>`, m => {
+      m.querySelector('#workspace-open-folder')?.addEventListener('click', () => { closeModal(); chooseDesktopPaths(true); });
+      m.querySelector('#workspace-subscriptions')?.addEventListener('click', () => {
+        closeModal();
+        state.novel.readsExpanded.add(state.novel.type);
+        switchTab('novel');
+        $('#tab-novel .online-reads summary')?.focus({ preventScroll: true });
+      });
       m.querySelector('#workspace-refresh').onclick = async () => {
         closeModal();
         try {
@@ -4312,7 +4510,7 @@
   }
 
   function startDesktopEvents() {
-    const kinds = ['library', 'progress', 'tasks', 'peers', 'handoff'];
+    const kinds = ['library', 'progress', 'tasks', 'peers', 'handoff', 'subscriptions'];
     const pending = new Set();
     let stream;
     let retryTimer;
@@ -4330,6 +4528,7 @@
       const requests = [];
       if (changes.has('library') || changes.has('progress')) requests.push(pollLibraryVersion());
       if (changes.has('tasks')) requests.push(pollTasks());
+      if (changes.has('subscriptions') && state.tab === 'novel') requests.push(loadOnlineReads());
       if (changes.has('peers')) requests.push(refreshPeers().then(refreshHandoff));
       else if (changes.has('handoff')) requests.push(refreshHandoff());
       try {
@@ -4449,7 +4648,7 @@
     $('#search-shortcut').textContent = mac ? '⌘K' : 'Ctrl K';
     $('#btn-workspace-primary').onclick = () => {
       const peer = getActivePeer();
-      if (!peer) fileInput.click();
+      if (!peer) chooseDesktopPaths();
       else if (state.remoteError) loadActiveRemoteCatalog(peer);
       else syncPeer(peer);
     };
@@ -4518,8 +4717,44 @@
       e.preventDefault();
       dragDepth = 0;
       curtain.classList.add('hidden');
-      if (e.dataTransfer?.files?.length) uploadFiles(e.dataTransfer.files);
+      if (!e.dataTransfer?.files?.length) return;
+      if (!window.pywebview?.api) uploadFiles(e.dataTransfer.files);
+      else if (e.isTrusted && window.chrome?.webview?.postMessageWithAdditionalObjects) {
+        window.chrome.webview.postMessageWithAdditionalObjects('FilesDropped', [...e.dataTransfer.files].slice(0, 64));
+      }
     });
+
+    $('#document-tabs').onclick = e => {
+      const button = e.target.closest('button');
+      if (!button) return;
+      const tabs = [...documentTabs.values()];
+      if (button.dataset.readerAction === 'library') { switchDocument(null); switchTab('bookshelf'); }
+      else if (button.dataset.readerAction === 'open') chooseDesktopPaths();
+      else if (button.dataset.readerIndex !== undefined) switchDocument(tabs[Number(button.dataset.readerIndex)]);
+      else if (button.dataset.readerClose !== undefined) closeDocument(tabs[Number(button.dataset.readerClose)]);
+    };
+
+    window.addEventListener('keydown', e => {
+      const ctrl = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      const shortcuts = {
+        o: () => chooseDesktopPaths(e.shiftKey),
+        w: () => {
+          if (activeDocument) closeDocument(activeDocument);
+          else if ($('#online-reader').open) $('#online-reader').close();
+          else $('#reader-overlay').querySelector('[id$="-back"]')?.click();
+        },
+        r: () => refreshWorkspace().catch(err => toast(err.message)),
+        ',': openDesktopSettings
+      };
+      const action = e.key === 'F11' ? () => window.pywebview.api.toggle_fullscreen()
+        : ctrl ? shortcuts[key] : null;
+      if (window.pywebview?.api && typeof action === 'function') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (!e.repeat) action();
+      }
+    }, true);
 
     window.addEventListener('keydown', e => {
       const modal = $('#modal-overlay');

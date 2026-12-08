@@ -638,6 +638,7 @@ window.MyReaderReaders = (() => {
       ctx.onClose();
     }
 
+    ctx.closeReader = close;
     overlay.querySelector('#txt-back').onclick = close;
     overlay.querySelector('#txt-toc-toggle').onclick = () => { tocOpen = !tocOpen; tocEl.classList.toggle('collapsed', !tocOpen); renderView(); };
     overlay.querySelector('#txt-prev').onclick = prevPageOrChap;
@@ -1141,6 +1142,7 @@ window.MyReaderReaders = (() => {
       if (mode === 'continuous' && !initializing) viewer?.update();
       saveProgress();
     }, { signal: lifetime.signal });
+    ctx.closeReader = close;
     $('pdf-back').onclick = close;
     $('pdf-prev').onclick = () => stepPage(-1);
     $('pdf-next').onclick = () => stepPage(1);
@@ -1394,6 +1396,7 @@ window.MyReaderReaders = (() => {
       ctx.onClose();
     }
 
+    ctx.closeReader = close;
     overlay.querySelector('#img-back').onclick = close;
     overlay.querySelector('#img-prev').onclick = prevImg;
     overlay.querySelector('#img-next').onclick = nextImg;
@@ -1553,6 +1556,7 @@ window.MyReaderReaders = (() => {
       ctx.onClose();
     }
 
+    ctx.closeReader = close;
     overlay.querySelector('#ppt-back').onclick = close;
     overlay.querySelector('#ppt-prev').onclick = prevSl;
     overlay.querySelector('#ppt-next').onclick = nextSl;
@@ -1692,6 +1696,7 @@ window.MyReaderReaders = (() => {
       ctx.onClose();
     }
 
+    ctx.closeReader = close;
     overlay.querySelector('#doc-back').onclick = close;
     if (editBtn) editBtn.onclick = () => { editMode = !editMode; renderDoc(); };
     if (saveBtn) saveBtn.onclick = async () => {
@@ -2014,6 +2019,7 @@ window.MyReaderReaders = (() => {
       ctx.onClose();
     }
 
+    ctx.closeReader = close;
     overlay.querySelector('#vid-back').onclick = close;
   }
 
@@ -2270,6 +2276,7 @@ window.MyReaderReaders = (() => {
       ctx.onClose();
     }
 
+    ctx.closeReader = close;
     overlay.querySelector('#cm-back').onclick = close;
     overlay.querySelector('#cm-prev').onclick = () => step(-1);
     overlay.querySelector('#cm-next').onclick = () => step(1);
@@ -2433,6 +2440,7 @@ window.MyReaderReaders = (() => {
       overlay.innerHTML = '';
       ctx.onClose();
     }
+    ctx.closeReader = close;
     overlay.querySelector('#aud-back').onclick = close;
   }
 

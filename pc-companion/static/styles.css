@@ -917,14 +917,19 @@ button:disabled { opacity: .57; cursor: default; }
 .online-reads summary .muted { margin-left: 9px; font-size: .85em; }
 .online-reads > p { margin: 7px 0 0; font-size: .88em; }
 .online-reads-strip { display: flex; gap: 8px; margin-top: 8px; padding-bottom: 4px; overflow-x: auto; scrollbar-width: thin; }
-.online-reads-card { display: flex; align-items: center; gap: 8px; flex: 0 0 min(266px, 97%); min-width: 0; padding: 6px;
+.online-reads-card { display: flex; align-items: center; gap: 8px; flex: 0 0 min(314px, 97%); min-width: 0; padding: 6px;
   border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
 .online-reads-card .discovery-cover { width: 34px; }
 .online-reads-card .discovery-cover .icon { width: 17px; }
 .online-reads-copy { flex: 1; min-width: 0; font-size: .88em; }
 .online-reads-copy :is(strong, small) { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .online-favorite-badge { display: inline-flex; align-items: center; gap: 3px; color: var(--accent); font-size: .8em; }
-.online-reads-card .online-remove-read { flex: none; min-width: 25px; min-height: 28px; padding: 3px; }
+.online-reads-card [data-read-action]:not([data-read-action="resume"]) {
+  flex: none;
+  min-width: 25px;
+  min-height: 28px;
+  padding: 3px;
+}
 .scripted-source { color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, var(--surface)); }
 .source-enabled, .discovery-save-row { display: flex; align-items: center; gap: 6px; font-size: .9em; }
 .source-enabled { flex: none; min-height: 40px; }
@@ -1737,3 +1742,21 @@ button:disabled { opacity: .57; cursor: default; }
   .poster:hover, .poster:focus-within, .studio-tile:hover { transform: none; }
 }
 
+
+.document-tabs {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 44px;
+  overflow-x: auto;
+  padding: 4px 12px;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--border);
+}
+.document-tabs-active { position: fixed; z-index: 61; inset: 0 0 auto; }
+.document-tab { display: inline-flex; flex: none; }
+.document-tab [data-reader-index] { max-width: 230px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+.document-tab [aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+#reader-overlay.has-document-tabs { top: 44px; }
+.document-reader { position: absolute; }

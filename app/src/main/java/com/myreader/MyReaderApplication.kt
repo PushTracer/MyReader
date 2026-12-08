@@ -1,6 +1,7 @@
 package com.myreader
 
 import android.app.Application
+import android.os.Process
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -17,6 +18,18 @@ import com.myreader.core.tasks.BackgroundTaskManager
 import com.myreader.core.tasks.TaskForegroundService
 import com.myreader.core.tasks.TaskKind
 import com.myreader.feature.insights.ReadingStatsManager
+import com.myreader.feature.reader.scraper.LegadoJavaScript
+import com.myreader.feature.reader.scraper.NovelScraperEngine
+import com.myreader.feature.reader.scraper.OnlineChapterCache
+import com.myreader.feature.reader.scraper.OnlineReadingStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import com.myreader.feature.storage.StorageAnalyzer
 
 class AppContainer(application: Application) {
@@ -79,16 +92,22 @@ class AppContainer(application: Application) {
 class MyReaderApplication : Application() {
     lateinit var container: AppContainer
         private set
+    private val discoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var trackingJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
+        if (Process.myUid() != applicationInfo.uid) return
         CrashGuard.install(this)
+        LegadoJavaScript.initialize(this)
         container = AppContainer(this)
         container.privacyVaultManager.wipeEphemeralCache()
         container.lanSyncClient.wipePreviewCache()
         runCatching {
             ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
                 override fun onStop(owner: LifecycleOwner) {
+                    trackingJob?.cancel()
+                    trackingJob = null
                     container.privacyVaultManager.onAppBackgrounded()
                     container.lanSyncClient.stopAutomaticSync()
                 }
@@ -97,12 +116,35 @@ class MyReaderApplication : Application() {
                     container.privacyVaultManager.onAppForegrounded()
                     container.lanSyncClient.startAutomaticSync()
                     container.lanSyncClient.startDiscovery()
+                    trackingJob = discoveryScope.launch {
+                        while (isActive) {
+                            try {
+                                val prefs = getSharedPreferences("myreader_discovery_prefs", MODE_PRIVATE)
+                                val lang = runCatching { prefs.getString("mangadex_lang", "auto") }.getOrNull() ?: "auto"
+                                OnlineChapterCache.shared(this@MyReaderApplication).check(
+                                    OnlineReadingStore.shared(this@MyReaderApplication).records.value,
+                                    container.database.bookSourceDao().getEnabledSources().associateBy { it.id },
+                                    NovelScraperEngine.shared(this@MyReaderApplication),
+                                    lang
+                                )
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                // The next pass can retry temporarily unavailable sources.
+                            }
+                            delay(15 * 60 * 1_000L)
+                        }
+                    }
                 }
             })
         }
     }
 
     override fun onTerminate() {
+        if (!::container.isInitialized) {
+            super.onTerminate()
+            return
+        }
         container.backgroundTaskManager.shutdown()
         container.lanSyncServer.stop()
         container.lanSyncClient.stopDiscovery()

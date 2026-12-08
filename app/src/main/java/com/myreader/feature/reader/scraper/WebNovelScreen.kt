@@ -79,6 +79,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -103,7 +104,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.Coil
+import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.myreader.core.effects.SkinBackgroundScaffold
@@ -118,8 +119,13 @@ import com.myreader.core.tasks.TaskKind
 import com.myreader.core.ui.horizontalSwipeWithoutBlockingVerticalScroll
 import com.myreader.core.ui.zoomPanAndHorizontalSwipe
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.File
 import java.util.UUID
 
@@ -137,13 +143,16 @@ fun WebNovelScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val skin = LocalSkinConfig.current
-    val scraper = remember { NovelScraperEngine() }
+    val scraper = remember(context) { NovelScraperEngine.shared(context) }
+    val chapterCache = remember(context) { OnlineChapterCache.shared(context) }
+    val chapterUpdates by chapterCache.updates.collectAsState()
     val readingStore = remember(context) { OnlineReadingStore.shared(context) }
     val discoveryPrefs = remember(context) {
         context.applicationContext.getSharedPreferences("myreader_discovery_prefs", Context.MODE_PRIVATE)
     }
 
-    val savedSources by database.bookSourceDao().observeAll().collectAsState(initial = emptyList())
+    val savedSources by remember(database) { database.bookSourceDao().observeAll().catch { emit(emptyList()) } }
+        .collectAsState(initial = emptyList())
     val readingRecords by readingStore.records.collectAsState()
     var activeSourceType by remember { mutableIntStateOf(BookSourceEntity.SOURCE_TYPE_NOVEL) }
 
@@ -186,6 +195,9 @@ fun WebNovelScreen(
     var activeInitialPageOffset by remember { mutableIntStateOf(0) }
     var chapterMedia by remember { mutableStateOf<ScrapedChapterMedia?>(null) }
     var chapterLoading by remember { mutableStateOf(false) }
+    var chapterJob by remember { mutableStateOf<Job?>(null) }
+    var catalogJob by remember { mutableStateOf<Job?>(null) }
+    var checkingUpdates by remember { mutableStateOf(false) }
     var showReaderTocSheet by remember { mutableStateOf(false) }
     var showNovelTypoBar by remember { mutableStateOf(false) }
 
@@ -199,6 +211,7 @@ fun WebNovelScreen(
     var showSourcesSheet by remember { mutableStateOf(false) }
     var editingSource by remember { mutableStateOf<BookSourceEntity?>(null) }
     var showSourceEditorDialog by remember { mutableStateOf(false) }
+    var sourceLoginUrl by remember { mutableStateOf<HttpUrl?>(null) }
 
     // Auto-seed / upgrade curated Web Novel & Japanese Manga built-in sources (preserves user-imported Legado sources)
     LaunchedEffect(Unit) {
@@ -206,7 +219,7 @@ fun WebNovelScreen(
             val prefs = context.getSharedPreferences("myreader_discovery_prefs", android.content.Context.MODE_PRIVATE)
             val seeded = runCatching { prefs.getBoolean("builtin_sources_seeded_v2", false) }.getOrDefault(false)
             if (!seeded) {
-                database.bookSourceDao().upsertAll(BuiltinBookSources.all())
+                database.bookSourceDao().seedMissing(BuiltinBookSources.all())
                 prefs.edit().putBoolean("builtin_sources_seeded_v2", true).apply()
             }
         }
@@ -250,8 +263,10 @@ fun WebNovelScreen(
             totalChapters = catalog.size,
             offset = initialOffset.coerceAtLeast(0)
         )
-        scope.launch {
-            scraper.fetchChapterMedia(chap.url, book.sourceRule, mangaDexQuality = quality)
+        chapterJob?.cancel()
+        chapterJob = scope.launch {
+            val cached = chapterCache.cached(book, chap.url, quality)
+            (cached?.let { Result.success(it) } ?: scraper.fetchChapterMedia(chap.url, book.sourceRule, mangaDexQuality = quality))
                 .onSuccess { media -> chapterMedia = media }
                 .onFailure { Toast.makeText(context, "加载失败：${it.message}", Toast.LENGTH_SHORT).show() }
             chapterLoading = false
@@ -269,8 +284,14 @@ fun WebNovelScreen(
         catalog = emptyList()
         catalogLoading = true
         val chosenLang = overrideLang ?: mangaDexLang
-        scope.launch {
-            scraper.fetchCatalog(resolvedBook.bookUrl, resolvedBook.sourceRule, mangaDexLang = chosenLang)
+        catalogJob?.cancel()
+        catalogJob = scope.launch {
+            val fetched = scraper.fetchCatalog(resolvedBook.bookUrl, resolvedBook.sourceRule, mangaDexLang = chosenLang)
+            val fallback = if (fetched.isFailure) chapterCache.savedCatalog(
+                autoResumeRecord?.key ?: OnlineReadingStore.buildKey(resolvedBook.sourceId, resolvedBook.bookUrl),
+                chosenLang
+            ) else emptyList()
+            (if (fallback.isNotEmpty()) Result.success(fallback) else fetched)
                 .onSuccess { list ->
                     catalog = list
                     statusMsg = "已加载《${resolvedBook.title}》目录（${list.size} 话/章）"
@@ -286,6 +307,46 @@ fun WebNovelScreen(
                     Toast.makeText(context, "目录加载失败：${it.message}", Toast.LENGTH_SHORT).show()
                 }
             catalogLoading = false
+        }
+    }
+
+    fun toggleSubscription(book: ScrapedSearchResult) {
+        val chapters = catalog
+        val lang = mangaDexLang
+        scope.launch {
+            val record = withContext(Dispatchers.IO) { readingStore.toggleFavorite(book) }
+            if (record.isFavorite) runCatching { chapterCache.subscribe(record, chapters, lang) }
+            Toast.makeText(context, if (record.isFavorite) "已加入追更书架" else "已取消追更", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun checkSubscriptions() {
+        if (checkingUpdates) return
+        checkingUpdates = true
+        scope.launch {
+            try {
+                chapterCache.check(trackingRecordsOfType, savedSources.filter { it.enabled }.associateBy { it.id },
+                    scraper, mangaDexLang, force = true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Toast.makeText(context, "暂时无法检查更新", Toast.LENGTH_SHORT).show()
+            } finally {
+                checkingUpdates = false
+            }
+        }
+    }
+
+    fun cacheLatest(book: ScrapedSearchResult, chapters: List<ScrapedChapter>, record: OnlineReadingRecord) {
+        val lang = mangaDexLang
+        val quality = mangaDexQuality
+        taskManager.enqueue(title = "缓存更新：《${book.title}》", kind = TaskKind.IMPORT_LIBRARY) { reporter ->
+            val current = scraper.fetchCatalog(book.bookUrl, book.sourceRule, mangaDexLang = lang).getOrNull()
+                ?.takeIf { it.isNotEmpty() } ?: chapterCache.savedCatalog(record.key, lang).ifEmpty { chapters }
+            val done = chapterCache.cacheLatest(record, book, current, lang, quality, scraper) { completed, total, title ->
+                reporter.update(completed.toFloat() / total.coerceAtLeast(1), "$completed/$total · $title")
+            }
+            "已缓存 $done 话/章，可从追更书架离线打开"
         }
     }
 
@@ -398,7 +459,10 @@ fun WebNovelScreen(
         val isMangaDexBook = book.bookUrl.contains("api.mangadex.org", ignoreCase = true) ||
             currentChap?.url?.contains("api.mangadex.org", ignoreCase = true) == true
         if (book.isComic || chapterMedia?.isComic == true) {
+            val loader = remember(book.sourceRule) { scraper.comicImageLoader(context, book.sourceRule) }
+            DisposableEffect(loader) { onDispose { loader.shutdown() } }
             OnlineComicChapterViewer(
+                loader = loader,
                 bookTitle = book.title,
                 chapterTitle = currentChap?.title ?: "漫画阅读",
                 chapterIndex = activeChapterIdx,
@@ -708,6 +772,10 @@ fun WebNovelScreen(
                         if (trackingRecordsOfType.isNotEmpty()) {
                             OnlineTrackingStrip(
                                 records = trackingRecordsOfType,
+                                updates = chapterUpdates,
+                                lang = mangaDexLang,
+                                checking = checkingUpdates,
+                                onCheck = ::checkSubscriptions,
                                 onResume = { rec ->
                                     val src = savedSources.firstOrNull { it.id == rec.sourceId }
                                     openBookDetail(rec.toSearchResult(src), autoResumeRecord = rec)
@@ -789,9 +857,10 @@ fun WebNovelScreen(
                                     runCatching { discoveryPrefs.edit().putString("mangadex_lang", lang).apply() }
                                     openBookDetail(selected, overrideLang = lang)
                                 },
-                                onToggleFavorite = {
-                                    val rec = readingStore.toggleFavorite(selected)
-                                    Toast.makeText(context, if (rec.isFavorite) "已加入追更书架" else "已取消追更", Toast.LENGTH_SHORT).show()
+                                onToggleFavorite = { toggleSubscription(selected) },
+                                pendingUpdates = activeRecord?.let { chapterUpdates[OnlineChapterCache.updateKey(it.key, mangaDexLang)]?.pending } ?: 0,
+                                onCacheLatest = activeRecord?.takeIf { it.isFavorite }?.let { record ->
+                                    { cacheLatest(selected, catalog, record) }
                                 },
                                 onBack = {},
                                 onOpenChapter = { idx ->
@@ -824,9 +893,10 @@ fun WebNovelScreen(
                             runCatching { discoveryPrefs.edit().putString("mangadex_lang", lang).apply() }
                             openBookDetail(selected, overrideLang = lang)
                         },
-                        onToggleFavorite = {
-                            val rec = readingStore.toggleFavorite(selected)
-                            Toast.makeText(context, if (rec.isFavorite) "已加入追更书架" else "已取消追更", Toast.LENGTH_SHORT).show()
+                        onToggleFavorite = { toggleSubscription(selected) },
+                        pendingUpdates = activeRecord?.let { chapterUpdates[OnlineChapterCache.updateKey(it.key, mangaDexLang)]?.pending } ?: 0,
+                        onCacheLatest = activeRecord?.takeIf { it.isFavorite }?.let { record ->
+                            { cacheLatest(selected, catalog, record) }
                         },
                         onBack = { activeBook = null; catalog = emptyList() },
                         onOpenChapter = { idx ->
@@ -867,6 +937,10 @@ fun WebNovelScreen(
                         if (trackingRecordsOfType.isNotEmpty()) {
                             OnlineTrackingStrip(
                                 records = trackingRecordsOfType,
+                                updates = chapterUpdates,
+                                lang = mangaDexLang,
+                                checking = checkingUpdates,
+                                onCheck = ::checkSubscriptions,
                                 onResume = { rec ->
                                     val src = savedSources.firstOrNull { it.id == rec.sourceId }
                                     openBookDetail(rec.toSearchResult(src), autoResumeRecord = rec)
@@ -1248,9 +1322,31 @@ fun WebNovelScreen(
         var listSel by remember(target?.id) { mutableStateOf(target?.searchResultSelector.orEmpty()) }
         var titleSel by remember(target?.id) { mutableStateOf(target?.titleSelector.orEmpty()) }
         var linkSel by remember(target?.id) { mutableStateOf(target?.linkSelector.orEmpty()) }
-        var tocSel by remember(target?.id) { mutableStateOf(target?.tocSelector.orEmpty()) }
-        var contentSel by remember(target?.id) { mutableStateOf(target?.contentSelector.orEmpty()) }
+        val oldToc = LegadoRuleEngine.decodeTocRule4(target?.tocSelector.orEmpty())
+        val (oldContent, nextContentRule) = LegadoRuleEngine.decodeContentRule(target?.contentSelector.orEmpty())
+        var tocSel by remember(target?.id) { mutableStateOf(oldToc.listRule) }
+        var contentSel by remember(target?.id) { mutableStateOf(oldContent) }
         var srcType by remember(target?.id) { mutableIntStateOf(target?.sourceType ?: activeSourceType) }
+        var pickerField by remember { mutableStateOf<String?>(null) }
+        var showTest by remember { mutableStateOf(false) }
+        val customId = remember { "custom_${UUID.randomUUID().toString().take(8)}" }
+        val draft = (target ?: BookSourceEntity(
+            id = customId, name = "", baseUrl = "", searchUrlTemplate = "", searchResultSelector = "",
+            titleSelector = "", linkSelector = "", tocSelector = "", contentSelector = ""
+        )).copy(
+            name = name.trim(),
+            baseUrl = baseUrl.trim().trimEnd('/'),
+            searchUrlTemplate = searchUrl.trim(),
+            searchResultSelector = listSel.trim(),
+            titleSelector = titleSel.trim(),
+            linkSelector = linkSel.trim(),
+            tocSelector = LegadoRuleEngine.encodeTocRule(tocSel, oldToc.nameRule, oldToc.urlRule, oldToc.nextTocUrlRule),
+            contentSelector = LegadoRuleEngine.encodeContentRule(contentSel, nextContentRule),
+            sourceType = srcType,
+            updatedAt = System.currentTimeMillis(),
+            usesJs = target?.usesJs == true || listOf(searchUrl, listSel, titleSel, linkSel, tocSel, contentSel)
+                .any { LegadoJavaScript.parse(it) != null }
+        )
 
         AlertDialog(
             onDismissRequest = { showSourceEditorDialog = false },
@@ -1267,11 +1363,21 @@ fun WebNovelScreen(
                     OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("源名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = baseUrl, onValueChange = { baseUrl = it }, label = { Text("站点域名 (https://...)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = searchUrl, onValueChange = { searchUrl = it }, label = { Text("搜索地址模板（可选，用 {{key}} 占位）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = listSel, onValueChange = { listSel = it }, label = { Text("结果列表规则（CSS / JSONPath）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = listSel, onValueChange = { listSel = it }, label = { Text("结果列表规则（CSS / XPath / JSONPath）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = titleSel, onValueChange = { titleSel = it }, label = { Text("标题规则") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = linkSel, onValueChange = { linkSel = it }, label = { Text("详情链接规则") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = tocSel, onValueChange = { tocSel = it }, label = { Text("目录规则（留空自动启发式识别）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = contentSel, onValueChange = { contentSel = it }, label = { Text(if (srcType == BookSourceEntity.SOURCE_TYPE_COMIC) "漫画图片规则" else "正文规则") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    val pageUrl = baseUrl.trim().toHttpUrlOrNull()
+                    LazyRow {
+                        items(listOf("结果列表", "目录", "正文")) { field ->
+                            TextButton(enabled = pageUrl != null, onClick = { pickerField = field }) { Text("点选$field") }
+                        }
+                    }
+                    Row {
+                        TextButton(enabled = pageUrl != null, onClick = { showTest = true }) { Text("测试书源") }
+                        TextButton(enabled = pageUrl?.isHttps == true, onClick = { sourceLoginUrl = pageUrl }) { Text("登录或验证") }
+                    }
                 }
             },
             confirmButton = {
@@ -1279,21 +1385,7 @@ fun WebNovelScreen(
                     enabled = name.isNotBlank() && baseUrl.isNotBlank(),
                     onClick = {
                         scope.launch {
-                            database.bookSourceDao().upsert(
-                                BookSourceEntity(
-                                    id = target?.id ?: "custom_${UUID.randomUUID().toString().take(8)}",
-                                    name = name.trim(),
-                                    baseUrl = baseUrl.trim().trimEnd('/'),
-                                    searchUrlTemplate = searchUrl.trim(),
-                                    searchResultSelector = listSel.trim(),
-                                    titleSelector = titleSel.trim(),
-                                    linkSelector = linkSel.trim(),
-                                    tocSelector = tocSel.trim(),
-                                    contentSelector = contentSel.trim(),
-                                    sourceType = srcType,
-                                    enabled = target?.enabled ?: true
-                                )
-                            )
+                            database.bookSourceDao().upsert(draft)
                             showSourceEditorDialog = false
                         }
                     }
@@ -1301,7 +1393,19 @@ fun WebNovelScreen(
             },
             dismissButton = { TextButton(onClick = { showSourceEditorDialog = false }) { Text("取消") } }
         )
+        pickerField?.let { field ->
+            SourceElementPicker(scraper, baseUrl.trim(), onSelect = { element ->
+                when (field) {
+                    "结果列表" -> listSel = element.selector
+                    "目录" -> tocSel = element.selector
+                    else -> contentSel = element.selector
+                }
+                pickerField = null
+            }, onDismiss = { pickerField = null })
+        }
+        if (showTest) SourceSearchTest(draft, scraper) { showTest = false }
     }
+    sourceLoginUrl?.let { url -> SourceLoginDialog(url) { sourceLoginUrl = null } }
 }
 
 private fun convertGithubBlobToRaw(url: String): String {
@@ -1443,16 +1547,28 @@ private fun DiscoveryResultCard(
 @Composable
 private fun OnlineTrackingStrip(
     records: List<OnlineReadingRecord>,
+    updates: Map<String, ChapterUpdate>,
+    lang: String,
+    checking: Boolean,
+    onCheck: () -> Unit,
     onResume: (OnlineReadingRecord) -> Unit,
     onRemove: (OnlineReadingRecord) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(
-            text = "追更书架 / 最近在看 (${records.size})",
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.primary
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "追更书架 / 最近在看 (${records.size})",
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary
+            )
+            if (records.any { it.isFavorite }) {
+                TextButton(enabled = !checking, onClick = onCheck) {
+                    Text(if (checking) "检查中…" else "检查更新")
+                }
+            }
+        }
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(records.take(12), key = { it.key }) { rec ->
                 Surface(
@@ -1477,9 +1593,10 @@ private fun OnlineTrackingStrip(
                             modifier = Modifier.size(18.dp)
                         )
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            val pending = if (rec.isFavorite) updates[OnlineChapterCache.updateKey(rec.key, lang)]?.pending ?: 0 else 0
                             Text(rec.title, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(
-                                text = rec.lastChapterTitle.ifBlank { "点击继续查看目录" },
+                                text = if (pending > 0) "$pending 话/章待缓存" else rec.lastChapterTitle.ifBlank { "点击继续查看目录" },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -1507,6 +1624,8 @@ private fun DiscoveryDetailPane(
     mangaDexLang: String = "auto",
     onSelectMangaDexLang: (String) -> Unit = {},
     onToggleFavorite: () -> Unit = {},
+    pendingUpdates: Int = 0,
+    onCacheLatest: (() -> Unit)? = null,
     onBack: () -> Unit,
     onOpenChapter: (Int) -> Unit,
     onDownloadAll: () -> Unit
@@ -1610,6 +1729,14 @@ private fun DiscoveryDetailPane(
             }
         }
 
+        if (onCacheLatest != null) {
+            TextButton(onClick = onCacheLatest, enabled = catalog.isNotEmpty() && !loading) {
+                Icon(Icons.Rounded.CloudDownload, null, Modifier.size(16.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(if (pendingUpdates > 0) "缓存更新（$pendingUpdates）" else "缓存最新章节")
+            }
+        }
+
         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
 
         if (loading) {
@@ -1705,6 +1832,7 @@ private fun DiscoveryEmptyCard(
  */
 @Composable
 private fun OnlineComicChapterViewer(
+    loader: ImageLoader,
     bookTitle: String,
     chapterTitle: String,
     chapterIndex: Int,
@@ -1744,7 +1872,6 @@ private fun OnlineComicChapterViewer(
         val clamped = current.coerceIn(0, imageUrls.lastIndex)
         if (clamped != pageIdx && webtoonMode) pageIdx = clamped
         onPageChanged(clamped)
-        val loader = Coil.imageLoader(context)
         for (ahead in 1..2) {
             val nextUrl = imageUrls.getOrNull(clamped + ahead) ?: break
             loader.enqueue(
@@ -1779,6 +1906,7 @@ private fun OnlineComicChapterViewer(
                 ) {
                     itemsIndexed(imageUrls) { idx, url ->
                         AsyncImage(
+                            imageLoader = loader,
                             model = ImageRequest.Builder(context)
                                 .data(url)
                                 .addHeader("Referer", referer)
@@ -1854,6 +1982,7 @@ private fun OnlineComicChapterViewer(
                     contentAlignment = Alignment.Center
                 ) {
                     AsyncImage(
+                        imageLoader = loader,
                         model = ImageRequest.Builder(context)
                             .data(imageUrls[safeIdx])
                             .addHeader("Referer", referer)

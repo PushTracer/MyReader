@@ -1,5 +1,8 @@
 package com.myreader.feature.insights
 
+import com.myreader.feature.tablet.isInkNote
+import com.myreader.feature.tablet.readerNoteLabel
+
 import android.content.Context
 import com.myreader.core.storage.BookmarkEntity
 import com.myreader.core.storage.LibraryItemEntity
@@ -245,12 +248,14 @@ class ReadingStatsManager(context: Context) {
                 val type = book?.resolvedType()?.badge ?: "DOC"
                 sb.append("## 《").append(title).append("》 [").append(type).append("]\n\n")
                 for (bm in list.sortedBy { it.position }) {
-                    sb.append("- **").append(bm.label).append("**")
+                    sb.append("- **").append(bm.readerNoteLabel).append("**")
                     if (bm.createdAt > 0L) {
                         sb.append(" _(").append(df.format(Date(bm.createdAt))).append(")_")
                     }
                     sb.append('\n')
-                    if (bm.excerpt.isNotBlank()) {
+                    if (bm.isInkNote) {
+                        sb.append("  - 位置 ").append(bm.position + 1).append('\n')
+                    } else if (bm.excerpt.isNotBlank()) {
                         sb.append("  > ").append(bm.excerpt.replace('\n', ' ')).append('\n')
                     }
                     if (bm.note.isNotBlank()) {

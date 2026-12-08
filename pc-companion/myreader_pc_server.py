@@ -56,6 +56,7 @@ from pc_lan_sync import (
     METADATA_FIELDS, bookmark_key, content_fingerprint, match_items, merge_bookmarks, normalized_metadata,
     resume_download, same_bookmarks, valid_fingerprint,
 )
+from pc_legado_runtime import ScopedCookies
 from pc_library_state import combined_stats, exchange_state
 from pc_remote_library import CACHE_LIMIT, RemoteLibraries
 from pc_watcher import WindowsDirectoryWatcher
@@ -206,6 +207,9 @@ class PcLibraryIndex:
         self._lock = threading.RLock()
         self.events = EventHub()
         self._peer_events_thread = None
+        self.sharing_paused = threading.Event()
+        self._subscription_thread = None
+        self._subscription_jobs = set()
         self._library_version = 1
         self._progress_version = 1
         self._progress_changes = deque(maxlen=self.PROGRESS_HISTORY_LIMIT)
@@ -706,6 +710,7 @@ class PcLibraryIndex:
             if page < 1 or limit < 1:
                 raise ValueError("page and limit must be positive integers")
             limit = min(500, limit)
+        item_id = first("itemId")
         text = first("q").strip().casefold()
         kind = first("type").strip().upper()
         kind = {"TXT": "TEXT", "DOCX": "WORD", "PPTX": "PPT", "CBZ": "COMIC"}.get(kind, kind)
@@ -713,7 +718,8 @@ class PcLibraryIndex:
         sort = first("sort").strip().lower()
         with self._lock:
             items = [item for item in self._items_by_id.values()
-                     if (kind in ("", "ALL") or item["mediaType"] == kind
+                     if (not item_id or item_id == item["id"])
+                     and (kind in ("", "ALL") or item["mediaType"] == kind
                          or kind == "NOVEL" and item["mediaType"] in ("TEXT", "EPUB"))
                      and (not folder or item["folderTag"].casefold() == folder
                           or item["folderTag"].casefold().startswith(folder + "/"))
@@ -761,11 +767,23 @@ class PcLibraryIndex:
             except OSError:
                 return None
 
-    def delete_file(self, item_id: str) -> bool:
+    def delete_file(self, item_id: str, *, recycle=False) -> bool:
         with self._lock:
             path = self._indexed_path(item_id)
             if path is None:
                 return False
+            if recycle:
+                if sys.platform != "win32":
+                    raise ValueError("Windows Recycle Bin is unavailable")
+                from send2trash import send2trash
+
+                _COMIC_ZIP_POOL.invalidate(path)
+                send2trash(str(path))
+                with self._store.transaction():
+                    self._store.clear_item_data(item_id)
+                self._items_by_id.pop(item_id)
+                self._bump_library_version()
+                return True
             with staged_path(path.parent) as backup:
                 _COMIC_ZIP_POOL.invalidate(path)
                 path.replace(backup)
@@ -1012,6 +1030,7 @@ class PcLibraryIndex:
         bookmarks: list[dict],
         change_summary: str = "",
         extra=None,
+        on_register=None,
     ) -> dict:
         with self._lock:
             if EXT_TO_MEDIA_TYPE.get(saved_path.suffix.lower()) == "COMIC" and not ComicArchiveParser.is_valid(saved_path):
@@ -1030,6 +1049,8 @@ class PcLibraryIndex:
                     self._store.replace_bookmarks(item_id, bookmarks)
                 root = next(root for root in self.scan_dirs if root in saved_path.parents)
                 item = self._record_item(saved_path, root, saved_path.stat())
+                if on_register:
+                    on_register(item_id)
             self._path_ids[normalized] = item_id
             self._reserved_ids.add(item_id)
             self._items_by_id[item_id] = item
@@ -1080,7 +1101,7 @@ class PcLibraryIndex:
             try:
                 task_id = self.tasks.enqueue("STORAGE_RELOCATE", "修改仓库位置", str(target),
                                              lambda reporter: self.relocate_storage(target, migrate, reporter),
-                                             on_done=self._finish_relocation, persist_start=False)
+                                             on_done=self._finish_relocation, persist_start=False, lane="storage")
             except Exception:
                 self._relocating = False
                 raise
@@ -1201,6 +1222,8 @@ class PcLibraryIndex:
                         store.update_item(item["id"], {"folderTag": item["folderTag"]})
             elif created:
                 store.set_settings(original.settings())
+                store.set_settings(original.settings(scope="legado_cookies"), scope="legado_cookies")
+                store.set_settings(original.settings(scope="subscriptions"), scope="subscriptions")
                 store.set_settings({"deviceId": self.device_id}, scope="library")
                 store.replace_sources(original.sources())
                 for key, item in original.records("online_reads").items():
@@ -1471,6 +1494,8 @@ class PcLibraryIndex:
         self._stop_watcher()
         if self._peer_events_thread is not None:
             self._peer_events_thread.join()
+        if self._subscription_thread is not None:
+            self._subscription_thread.join()
         self.vault.close()
         if self._scan_thread is not None:
             self._scan_thread.join()
@@ -1752,7 +1777,8 @@ class PcLibraryIndex:
 
     def online_reads(self):
         with self._lock:
-            items = [item for item in self._store.records("online_reads").values() if isinstance(item, dict)]
+            items = [self._subscription_summary(item) for item in self._store.records("online_reads").values()
+                     if isinstance(item, dict) and "key" in item]
             return sorted(items, key=lambda item: (item.get("isFavorite") is True,
                           item.get("updatedAt", 0) if type(item.get("updatedAt")) is int else 0), reverse=True)
 
@@ -1794,7 +1820,13 @@ class PcLibraryIndex:
                 raise ValueError("Invalid lastOffset")
             item.update(sourceType=kind, isFavorite=favorite, lastOffset=offset, updatedAt=now_ms())
             self._store.put_record("online_reads", key, item)
-            return item
+            language = body.get("lang")
+            if favorite and key not in self._subscription_jobs and language in ("auto", "zh", "zh-hk", "en", "ja"):
+                checked = self._subscription_state(key)
+                if language != checked.get("lang", "auto"):
+                    self._store.set_settings({key: {**checked, "lang": language, "checkedAt": 0}},
+                                             scope="subscriptions")
+            return self._subscription_summary(item)
 
     def remove_online_read(self, key):
         if not key:
@@ -1813,6 +1845,135 @@ class PcLibraryIndex:
             if source is None:
                 raise ApiError(404, "Book source not found")
             return {"sourceType": source_type(source), "usesJs": False, **source}
+
+    def _source_runtime(self, source):
+        if source.get("format") != "legado":
+            return source
+        scope = "legado_cookies"
+        return dict(source, _cookies=ScopedCookies(
+            lambda key: self._store.setting(key, [], scope=scope),
+            lambda key, value: self._store.set_settings({key: value}, scope=scope),
+            self._lock, source["id"],
+        ))
+
+    def _subscription_state(self, key):
+        return self._store.setting(key, {}, scope="subscriptions")
+
+    def _subscription_summary(self, item):
+        checked = self._subscription_state(item["key"])
+        if not checked:
+            return item
+        return {**item, "checkedAt": checked.get("checkedAt", 0),
+                "availableChapters": checked.get("available", 0),
+                "uncachedChapters": checked.get("uncached", 0),
+                "checkError": checked.get("error", "")}
+
+    def start_subscriptions(self):
+        if self._subscription_thread is not None:
+            return
+
+        def check_favorites():
+            while not self._scan_stop.wait(30):
+                for item in self.online_reads():
+                    if self._scan_stop.is_set():
+                        return
+                    if item.get("isFavorite") and now_ms() - item.get("checkedAt", 0) >= 6 * 60 * 60 * 1000:
+                        with suppress(ApiError, ValueError, OSError):
+                            self.enqueue_subscription(item["key"], cache=False)
+
+        self._subscription_thread = threading.Thread(target=check_favorites, daemon=True,
+                                                     name="MyReader subscriptions")
+        self._subscription_thread.start()
+
+    def enqueue_subscription(self, key, *, cache, lang=None):
+        if not isinstance(key, str) or len(key) > 8400:
+            raise ValueError("A reading-list key is required")
+        with self._lock:
+            item = self._store.get_record("online_reads", key)
+            if not item or not item.get("isFavorite"):
+                raise ApiError(404, "Subscribe to the book first")
+            if key in self._subscription_jobs:
+                raise ApiError(409, "A subscription task is already running")
+            if len(self._subscription_jobs) >= 12:
+                raise ApiError(409, "Subscription task queue is full")
+            if lang is not None and lang not in ("auto", "zh", "zh-hk", "en", "ja"):
+                raise ValueError("Unsupported chapter language")
+            if lang is not None:
+                previous = self._subscription_state(key)
+                self._store.set_settings({key: {**previous, "lang": lang}}, scope="subscriptions")
+            self._subscription_jobs.add(key)
+
+            def finished():
+                with self._lock:
+                    self._subscription_jobs.discard(key)
+                self.events.publish("subscriptions")
+
+            try:
+                return self.tasks.enqueue("SUBSCRIPTION_CACHE" if cache else "SUBSCRIPTION_CHECK",
+                                          item["title"], "", lambda reporter: self._run_subscription(item, cache, reporter),
+                                          on_done=finished, lane="subscriptions")
+            except Exception:
+                finished()
+                raise
+
+    def _run_subscription(self, item, cache, reporter):
+        key = item["key"]
+        last_id = None
+        with self.storage_write():
+            with self._lock:
+                previous = self._subscription_state(key)
+                cached = {url: entry for url, entry in previous.get("cached", {}).items()
+                          if entry in self._items_by_id}
+            checked = {**previous, "cached": cached, "checkedAt": now_ms(), "error": ""}
+
+            def save():
+                with self._lock:
+                    self._store.set_settings({key: checked}, scope="subscriptions")
+
+            try:
+                source = self._source_runtime(self.novel_source(item["sourceId"]))
+                if not source.get("enabled", True):
+                    raise ValueError("The subscribed source is disabled")
+                lang = checked.get("lang", "auto")
+                details = PcWebNovelScraper.fetch_book_details(item["bookUrl"], source, lang)
+                chapters = list({chapter["url"]: chapter for chapter in details["chapters"]}.values())
+                missing = [chapter for chapter in chapters if chapter["url"] not in cached]
+                checked.update(available=len(chapters), uncached=len(missing))
+                save()
+                if not cache:
+                    return {"resultMessage": f"{len(missing)} uncached / {len(chapters)} chapters"}
+                comic = source_type(source) == 2
+                for number, chapter in enumerate(missing, 1):
+                    reporter.check_cancelled()
+                    reporter.update((number - 1) / len(missing), chapter["title"])
+                    title = f'{item["title"][:100]} - {chapter["title"][:110]}'
+                    next_state = {**checked, "cached": dict(cached), "uncached": checked["uncached"] - 1}
+
+                    def remember(chapter_id):
+                        next_state["cached"][chapter["url"]] = chapter_id
+                        self._store.set_settings({key: next_state}, scope="subscriptions")
+
+                    with staged_path(self.primary_dir) as output:
+                        if comic:
+                            pages = download_comic_to_cbz(source, [chapter], output, reporter,
+                                                         progress_range=((number - 1) / len(missing), number / len(missing)))
+                        else:
+                            content = PcWebNovelScraper.chapter_payload(chapter["url"], source)["content"].strip()
+                            if not content:
+                                raise ValueError(f'Empty chapter: {chapter["title"]}')
+                            output.write_text(chapter["title"] + "\n\n" + content + "\n", encoding="utf-8")
+                            pages = 0
+                        reporter.check_cancelled()
+                        published = self.publish_generated(output, title, "COMIC" if comic else "TEXT",
+                                                           {"totalUnits": pages}, folder="Subscriptions",
+                                                           on_register=remember)
+                    last_id = published["id"]
+                    checked, cached = next_state, next_state["cached"]
+                return {"resultId": last_id, "resultMessage": f"Cached {len(missing)} chapters"}
+            except Exception as exc:
+                checked["error"] = str(exc)[:400]
+                save()
+                raise
 
     def restore_builtin_sources(self):
         with self._lock:
@@ -1967,7 +2128,8 @@ class PcLibraryIndex:
                     return item
         raise ApiError(404, "Remote library route not found")
 
-    def publish_generated(self, temp, title, media_type, peer=None, bookmarks=(), *, file_extension=None, folder=None):
+    def publish_generated(self, temp, title, media_type, peer=None, bookmarks=(), *, file_extension=None, folder=None,
+                          on_register=None):
         extension = MEDIA_TO_EXT.get(media_type)
         if extension is None:
             raise ValueError("Unsupported media type")
@@ -2003,6 +2165,8 @@ class PcLibraryIndex:
             dest = self._upload_destination(directory / safe_filename(base + extension), None)
             temp.replace(dest)
             try:
+                if on_register is not None:
+                    metadata["on_register"] = on_register
                 published = self.register_uploaded_file(dest, **metadata)
             except Exception:
                 dest.unlink(missing_ok=True)
@@ -2533,6 +2697,9 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
 
         def _dispatch_request(self, handler, **kwargs):
             try:
+                if index.sharing_paused.is_set() and (not self._is_loopback_browser()
+                                                     or self.headers.get("X-MyReader-Bridge") == "1"):
+                    raise ApiError(503, "LAN sharing is paused")
                 handler(**kwargs)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 self.close_connection = True
@@ -2707,7 +2874,8 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
             match parts:
                 case ("file", item_id):
                     try:
-                        if not index.delete_file(item_id):
+                        recycle = urllib.parse.parse_qs(parsed.query).get("recycle") == ["1"]
+                        if not (index.delete_file(item_id, recycle=True) if recycle else index.delete_file(item_id)):
                             raise ApiError(404, "File not found")
                     except OSError as exc:
                         raise ApiError(409, "File could not be deleted") from exc
@@ -2822,9 +2990,10 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                 case ("novel", "reading-list"):
                     result = {"items": index.online_reads()}
                 case ("novel", "image-proxy"):
-                    source = index.novel_source(query["sourceId"]) if query.get("sourceId") else {}
+                    source = index._source_runtime(index.novel_source(query["sourceId"])) if query.get("sourceId") else {}
                     data, mime = fetch_online_image(query.get("url"), query.get("referer", ""),
-                                                    user_agent=online_image_user_agent(source))
+                                                    user_agent=online_image_user_agent(source),
+                                                    **({"cookies": source["_cookies"]} if "_cookies" in source else {}))
                     self._send_content_headers(200, mime, len(data), cache="private, max-age=300")
                     if not head_only:
                         self.wfile.write(data)
@@ -3438,9 +3607,13 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                     kind = self._novel_source_type(body)
                     sources = [index.novel_source(body["sourceId"])] if body.get("sourceId") else index.novel_sources()
                     sources = [source for source in sources if kind is None or source_type(source) == kind]
-                    return {"results": PcWebNovelScraper.search(body.get("query", body.get("q")), sources)}
+                    return {"results": PcWebNovelScraper.search(body.get("query", body.get("q")),
+                                                               [index._source_runtime(source) for source in sources])}
                 case ["reading-list"]:
                     return index.save_online_read(body)
+                case ["subscriptions", action] if action in ("check", "cache"):
+                    return {"taskId": index.enqueue_subscription(body.get("key"), cache=action == "cache",
+                                                                 lang=body.get("lang"))}
                 case ["health-check"]:
                     ids, keyword = body.get("sourceIds"), body.get("keyword", "剑来")
                     if (not isinstance(ids, list) or not 1 <= len(ids) <= 24
@@ -3448,10 +3621,10 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                         raise ValueError("Provide between 1 and 24 source IDs")
                     if not isinstance(keyword, str) or not keyword.strip() or len(keyword) > 200:
                         raise ValueError("A diagnostic keyword is required")
-                    sources = [index.novel_source(key) for key in dict.fromkeys(ids)]
+                    sources = [index._source_runtime(index.novel_source(key)) for key in dict.fromkeys(ids)]
                     return {"results": PcWebNovelScraper.health_check(keyword.strip(), sources)}
                 case ["chapters"] | ["chapter-content"]:
-                    source = index.novel_source(body.get("sourceId"))
+                    source = index._source_runtime(index.novel_source(body.get("sourceId")))
                     if action == ["chapters"]:
                         lang = body.get("lang", "auto")
                         if lang not in ("auto", "zh", "zh-hk", "en", "ja"):
@@ -3480,7 +3653,7 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
             return kind
 
         def _save_comic(self, body):
-            source = index.novel_source(body.get("sourceId"))
+            source = index._source_runtime(index.novel_source(body.get("sourceId")))
             if source_type(source) != 2:
                 raise ValueError("A comic source is required")
             title = body.get("title")
@@ -3503,7 +3676,7 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                     item = index.publish_generated(output, title, "COMIC", {"totalUnits": pages}, folder="漫画订阅")
                 return {"resultId": item["id"], "resultMessage": f"已打包 {pages} 页漫画"}
 
-            return {"taskId": index.tasks.enqueue("COMIC_DOWNLOAD", "打包漫画", title, run)}
+            return {"taskId": index.tasks.enqueue("COMIC_DOWNLOAD", "打包漫画", title, run, lane="network")}
 
         def _save_book(self, body):
             title = body.get("title")
@@ -3651,7 +3824,7 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                     def run(reporter):
                         return index.lan.pull_item(host, peer_port, item_id, index, reporter)
 
-                    return {"taskId": index.tasks.enqueue("LAN_DOWNLOAD", "Download from peer", host, run)}
+                    return {"taskId": index.tasks.enqueue("LAN_DOWNLOAD", "Download from peer", host, run, lane="network")}
                 case ["sync-progress"]:
                     result = index.lan.sync_progress(host, peer_port, index)
                     return dict(result, updated=result["updatedCount"])
@@ -4053,6 +4226,9 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
 def start_udp_beacon(index: PcLibraryIndex, port: int, stop_event: threading.Event):
     def loop():
         while not stop_event.is_set():
+            if index.sharing_paused.is_set():
+                stop_event.wait(2.2)
+                continue
             payload = json.dumps({
                 "app": "MyReaderLAN", "deviceName": index.device_name, "deviceId": index.device_id,
                 "port": port, "itemCount": index.library_version()["itemCount"], "isPcHost": True,
@@ -4074,12 +4250,27 @@ def start_udp_beacon(index: PcLibraryIndex, port: int, stop_event: threading.Eve
 
 
 class EmbeddedServerHandle:
-    def __init__(self, port, index=None, cleanup=None):
+    def __init__(self, port, index=None, cleanup=None, *, enable_beacon=False):
         self.port = port
         self.url = f"http://127.0.0.1:{port}"
         self.index = index  # An attached server owns its own index and lifecycle.
         self._cleanup = cleanup
         self._lock = threading.Lock()
+        self._enable_beacon = enable_beacon
+
+    def set_sharing_paused(self, paused):
+        with self._lock:
+            if self.index is None or self._cleanup is None:
+                return
+            if paused and not self.index.sharing_paused.is_set():
+                self.index.sharing_paused.set()
+                if self.index._dnssd is not None:
+                    self.index._dnssd.close()
+                    self.index._dnssd = None
+            elif not paused and self.index.sharing_paused.is_set():
+                self.index.sharing_paused.clear()
+                if self._enable_beacon:
+                    self.index.start_dns_sd(self.port)
 
     def stop(self):
         with self._lock:
@@ -4146,7 +4337,8 @@ def start_embedded_server(storage_dirs=None, port=DEFAULT_HTTP_PORT, device_name
         index.start_index_refresh()
         index.start_peer_handshakes(bound_port)
         index.start_lan_sync()
-        return EmbeddedServerHandle(bound_port, index, cleanup.pop_all())
+        index.start_subscriptions()
+        return EmbeddedServerHandle(bound_port, index, cleanup.pop_all(), enable_beacon=enable_beacon)
 
 
 def reveal_file(path):
@@ -4241,6 +4433,7 @@ def main():
         index.start_index_refresh()
         index.start_peer_handshakes(bound_port)
         index.start_lan_sync()
+        index.start_subscriptions()
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nStopping MyReader PC Companion Server...")

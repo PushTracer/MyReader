@@ -12,6 +12,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -58,6 +60,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
@@ -65,23 +68,29 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.exifinterface.media.ExifInterface
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
 import coil.request.ImageRequest
 import com.myreader.core.storage.LibraryItemEntity
 import com.myreader.core.storage.ReaderDocument
 import com.myreader.core.storage.LocalLibraryManager
+import com.myreader.feature.tablet.ReaderCommand
+import com.myreader.feature.tablet.ReaderNotesDialog
+import com.myreader.feature.tablet.ReaderNotesMenu
+import com.myreader.feature.tablet.ReaderSearchDialog
+import com.myreader.feature.tablet.readerInk
+import com.myreader.feature.tablet.readerKeys
+import com.myreader.feature.tablet.readerWheelZoom
+import com.myreader.feature.tablet.rejectReaderPalm
+import com.myreader.feature.tablet.rememberTabletNotes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -108,6 +117,7 @@ fun ImageViewerScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val compactHeight = LocalConfiguration.current.screenHeightDp < 420
 
     // If private or live LAN preview, show single target cleanly; if local public, allow full album browsing
     val album = remember(initialItem.id, galleryItems, remoteImageUrl) {
@@ -134,6 +144,11 @@ fun ImageViewerScreen(
     var darkCanvas by remember { mutableStateOf(true) }
     var showHud by remember { mutableStateOf(true) }
     var showExifSheet by remember { mutableStateOf(false) }
+    var showSearch by remember { mutableStateOf(false) }
+    var showNotes by remember { mutableStateOf(false) }
+    var inkEnabled by remember { mutableStateOf(false) }
+    var imageAspect by remember(activeItem.id, activeFile, remoteImageUrl) { mutableStateOf<Float?>(null) }
+    val notes = rememberTabletNotes(activeItem.id)
     var exifSummary by remember { mutableStateOf<ImageExifSummary?>(null) }
 
     LaunchedEffect(activeFile.absolutePath, remoteImageUrl, document) {
@@ -172,6 +187,14 @@ fun ImageViewerScreen(
         }
     }
 
+    fun zoom(factor: Float): Boolean {
+        scale = (scale * factor).coerceIn(1f, 6f)
+        if (scale == 1f) panOffset = Offset.Zero
+        return true
+    }
+
+    fun addBookmark() = notes.addBookmark(0, "图片书签")
+
     val canvasBg = if (darkCanvas) Color(0xFF07080B) else MaterialTheme.colorScheme.background
     val focusRequester = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
@@ -181,107 +204,39 @@ fun ImageViewerScreen(
         runCatching { focusRequester.requestFocus() }
     }
 
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxSize()
             .background(canvasBg)
             .focusRequester(focusRequester)
-            .focusable()
-            .onPreviewKeyEvent { evt ->
-                if (evt.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                when (evt.key) {
-                    Key.DirectionRight, Key.Spacebar -> { nextImage(); true }
-                    Key.DirectionLeft -> { prevImage(); true }
-                    else -> false
+            .readerKeys { command ->
+                when (command) {
+                    ReaderCommand.NEXT, ReaderCommand.RIGHT -> {
+                        if (album.size <= 1) return@readerKeys false
+                        nextImage()
+                    }
+                    ReaderCommand.PREVIOUS, ReaderCommand.LEFT -> {
+                        if (album.size <= 1) return@readerKeys false
+                        prevImage()
+                    }
+                    ReaderCommand.SEARCH -> {
+                        if (album.size <= 1) return@readerKeys false
+                        showSearch = true
+                    }
+                    ReaderCommand.ZOOM_IN -> zoom(1.2f)
+                    ReaderCommand.ZOOM_OUT -> zoom(1f / 1.2f)
+                    ReaderCommand.BOOKMARK -> addBookmark()
+                    ReaderCommand.TOOLBAR -> showHud = !showHud
+                    ReaderCommand.ESCAPE -> if (inkEnabled) inkEnabled = false else onBack()
                 }
+                true
             }
+            .focusable()
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .pointerInput(currentIndex, album.size) {
-                    detectTapGestures(
-                        onDoubleTap = {
-                            if (scale > 1.15f) {
-                                scale = 1f
-                                panOffset = Offset.Zero
-                            } else {
-                                scale = 2.5f
-                            }
-                        },
-                        onTap = { tap ->
-                            val fx = tap.x / size.width.coerceAtLeast(1)
-                            when {
-                                album.size > 1 && fx > 0.68f -> nextImage()
-                                album.size > 1 && fx < 0.32f -> prevImage()
-                                else -> showHud = !showHud
-                            }
-                        }
-                    )
-                }
-                .zoomPanAndHorizontalSwipe(
-                    currentIndex, album.size,
-                    swipeEnabled = { album.size > 1 },
-                    getScale = { scale },
-                    onTransform = { zoomChange, panChange ->
-                        val nextScale = (scale * zoomChange).coerceIn(1f, 6f)
-                        scale = nextScale
-                        panOffset = if (nextScale > 1.02f) panOffset + panChange else Offset.Zero
-                    },
-                    onSwipeDrag = { dx ->
-                        scope.launch { swipeAnimX.snapTo(dx * 0.78f) }
-                    },
-                    onSwipeCancel = {
-                        scope.launch { swipeAnimX.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow)) }
-                    },
-                    onSwipeAction = { direction ->
-                        val canMove = if (direction > 0) currentIndex + 1 < album.size else currentIndex > 0
-                        if (canMove) {
-                            scope.launch {
-                                swipeAnimX.animateTo(-direction * 260f, tween(90))
-                                if (direction > 0) nextImage() else prevImage()
-                                swipeAnimX.snapTo(direction * 160f)
-                                swipeAnimX.animateTo(0f, spring(stiffness = Spring.StiffnessMedium))
-                            }
-                        } else {
-                            if (direction > 0) nextImage() else prevImage()
-                            scope.launch { swipeAnimX.animateTo(0f, spring(stiffness = Spring.StiffnessMedium)) }
-                        }
-                    }
-                ),
-            contentAlignment = Alignment.Center
-        ) {
-            AsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(remoteImageUrl?.takeIf { it.isNotBlank() } ?: document?.uri ?: activeFile)
-                    .apply {
-                        if (!remoteImageUrl.isNullOrBlank()) {
-                            remoteImageHeaders.forEach { (k, v) -> addHeader(k, v) }
-                        }
-                    }
-                    .crossfade(false)
-                    .build(),
-                contentDescription = activeItem.title,
-                onSuccess = { onImageRead?.invoke() },
-                contentScale = if (fillCrop) ContentScale.Crop else ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                        translationX = panOffset.x + swipeAnimX.value
-                        translationY = panOffset.y
-                        rotationZ = rotationDeg
-                    }
-            )
-        }
-
-        // Top Floating Glass Bar
         AnimatedVisibility(
             visible = showHud,
             enter = fadeIn() + slideInVertically { -it },
-            exit = fadeOut() + slideOutVertically { -it },
-            modifier = Modifier.align(Alignment.TopCenter)
+            exit = fadeOut() + slideOutVertically { -it }
         ) {
             Surface(
                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f),
@@ -314,16 +269,119 @@ fun ImageViewerScreen(
                     IconButton(onClick = { showExifSheet = true }) {
                         Icon(Icons.Rounded.Info, "图片信息")
                     }
+                    ReaderNotesMenu(
+                        inkEnabled, { inkEnabled = !inkEnabled }, ::addBookmark,
+                        { showNotes = true }, sessionOnly = notes.isSessionOnly
+                    )
                 }
             }
         }
-
-        // Bottom Floating Controls + Thumbnail Filmstrip
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .clipToBounds()
+                .readerWheelZoom(zoom = ::zoom)
+                .rejectReaderPalm(inkEnabled)
+                .pointerInput(inkEnabled, currentIndex, album.size) {
+                    if (inkEnabled) return@pointerInput
+                    detectTapGestures(
+                        onDoubleTap = {
+                            if (scale > 1.15f) {
+                                scale = 1f
+                                panOffset = Offset.Zero
+                            } else {
+                                scale = 2.5f
+                            }
+                        },
+                        onTap = { tap ->
+                            val fx = tap.x / size.width.coerceAtLeast(1)
+                            when {
+                                album.size > 1 && fx > 0.68f -> nextImage()
+                                album.size > 1 && fx < 0.32f -> prevImage()
+                                else -> showHud = !showHud
+                            }
+                        }
+                    )
+                }
+                .then(
+                    if (inkEnabled) Modifier else
+                    Modifier.zoomPanAndHorizontalSwipe(
+                        currentIndex, album.size,
+                        swipeEnabled = { album.size > 1 },
+                        getScale = { scale },
+                        onTransform = { zoomChange, panChange ->
+                            val nextScale = (scale * zoomChange).coerceIn(1f, 6f)
+                            scale = nextScale
+                            panOffset = if (nextScale > 1.02f) panOffset + panChange else Offset.Zero
+                        },
+                        onSwipeDrag = { dx ->
+                            scope.launch { swipeAnimX.snapTo(dx * 0.78f) }
+                        },
+                        onSwipeCancel = {
+                            scope.launch { swipeAnimX.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow)) }
+                        },
+                        onSwipeAction = { direction ->
+                            val canMove = if (direction > 0) currentIndex + 1 < album.size else currentIndex > 0
+                            if (canMove) {
+                                scope.launch {
+                                    swipeAnimX.animateTo(-direction * 260f, tween(90))
+                                    if (direction > 0) nextImage() else prevImage()
+                                    swipeAnimX.snapTo(direction * 160f)
+                                    swipeAnimX.animateTo(0f, spring(stiffness = Spring.StiffnessMedium))
+                                }
+                            } else {
+                                if (direction > 0) nextImage() else prevImage()
+                                scope.launch { swipeAnimX.animateTo(0f, spring(stiffness = Spring.StiffnessMedium)) }
+                            }
+                        }
+                    )
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(remoteImageUrl?.takeIf { it.isNotBlank() } ?: document?.uri ?: activeFile)
+                    .apply {
+                        if (!remoteImageUrl.isNullOrBlank()) {
+                            remoteImageHeaders.forEach { (k, v) -> addHeader(k, v) }
+                        }
+                        if (activeItem.isPrivate || !remoteImageUrl.isNullOrBlank()) {
+                            diskCachePolicy(CachePolicy.DISABLED)
+                            memoryCachePolicy(CachePolicy.DISABLED)
+                        }
+                    }
+                    .crossfade(false)
+                    .build(),
+                contentDescription = activeItem.title,
+                onSuccess = { state ->
+                    val drawable = state.result.drawable
+                    if (drawable.intrinsicWidth > 0 && drawable.intrinsicHeight > 0) {
+                        imageAspect = drawable.intrinsicWidth.toFloat() / drawable.intrinsicHeight
+                    }
+                    onImageRead?.invoke()
+                },
+                contentScale = if (fillCrop) ContentScale.Crop else ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = panOffset.x + swipeAnimX.value
+                        translationY = panOffset.y
+                        rotationZ = rotationDeg
+                    }
+                    .then(
+                        imageAspect?.let { aspect ->
+                            Modifier.readerInk(notes, 0, inkEnabled, aspect, crop = fillCrop)
+                        } ?: Modifier
+                    )
+            )
+        }
         AnimatedVisibility(
             visible = showHud,
             enter = fadeIn() + slideInVertically { it },
-            exit = fadeOut() + slideOutVertically { it },
-            modifier = Modifier.align(Alignment.BottomCenter)
+            exit = fadeOut() + slideOutVertically { it }
         ) {
             Surface(
                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
@@ -334,10 +392,10 @@ fun ImageViewerScreen(
                 Column(
                     modifier = Modifier
                         .navigationBarsPadding()
-                        .padding(vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                        .padding(vertical = if (compactHeight) 4.dp else 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    if (album.size > 1) {
+                    if (album.size > 1 && !compactHeight) {
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 16.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -365,8 +423,9 @@ fun ImageViewerScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 24.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
                     ) {
                         ImageToolButton(
                             icon = Icons.AutoMirrored.Rounded.RotateRight,
@@ -398,6 +457,16 @@ fun ImageViewerScreen(
         }
     }
 
+    if (showNotes) {
+        ReaderNotesDialog(notes, { showNotes = false }, { activeItem.title }, {})
+    }
+    if (showSearch) {
+        ReaderSearchDialog(
+            remember(album) { album.mapIndexed { index, entry -> index to entry.title } },
+            { showSearch = false },
+            { currentIndex = it }
+        )
+    }
     if (showExifSheet && exifSummary != null) {
         val info = exifSummary!!
         ModalBottomSheet(onDismissRequest = { showExifSheet = false }) {

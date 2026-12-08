@@ -8,6 +8,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,7 +25,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -59,6 +62,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -68,6 +72,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
@@ -87,6 +93,16 @@ import com.myreader.core.storage.LibraryItemEntity
 import com.myreader.core.storage.LocalLibraryManager
 import com.myreader.core.storage.MediaType
 import com.myreader.core.storage.ReaderDocument
+import com.myreader.feature.tablet.ReaderCommand
+import com.myreader.feature.tablet.ReaderNotesDialog
+import com.myreader.feature.tablet.ReaderNotesMenu
+import com.myreader.feature.tablet.ReaderSearchDialog
+import com.myreader.feature.tablet.readerInk
+import com.myreader.feature.tablet.readerKeys
+import com.myreader.feature.tablet.readerWheelZoom
+import com.myreader.feature.tablet.rejectReaderPalm
+import com.myreader.feature.tablet.rememberTabletNotes
+import com.myreader.feature.tablet.tabletNoteIdentity
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.UUID
@@ -113,6 +129,17 @@ fun WordEditorScreen(
     var isEditing by remember { mutableStateOf(false) }
     var selectedBlockIndex by remember { mutableIntStateOf(0) }
     var hasUnsavedChanges by remember { mutableStateOf(false) }
+    var showHud by remember { mutableStateOf(true) }
+    var showNotes by remember { mutableStateOf(false) }
+    var showSearch by remember { mutableStateOf(false) }
+    var inkEnabled by remember { mutableStateOf(false) }
+    var readingScale by remember { mutableFloatStateOf(1f) }
+    val notes = rememberTabletNotes(item.id)
+    val focusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(isEditing, showNotes, showSearch) {
+        if (!isEditing && !showNotes && !showSearch) focusRequester.requestFocus()
+    }
 
     val undoStack = remember { mutableStateListOf<List<DocxBlock>>() }
     val redoStack = remember { mutableStateListOf<List<DocxBlock>>() }
@@ -147,9 +174,47 @@ fun WordEditorScreen(
 
     val activeParagraph = blocks.getOrNull(selectedBlockIndex) as? DocxBlock.Paragraph
 
+    fun addBookmark() {
+        val position = listState.firstVisibleItemIndex
+        if (position in blocks.indices) notes.addBookmark(position.toLong(), "第 ${position + 1} 个内容块")
+    }
+
+    fun zoom(factor: Float): Boolean {
+        if (isEditing || blocks.isEmpty()) return false
+        readingScale = (readingScale * factor).coerceIn(0.8f, 2.2f)
+        return true
+    }
+
+    fun turnPage(direction: Int) {
+        val layout = listState.layoutInfo
+        val distance = (layout.viewportEndOffset - layout.viewportStartOffset) * 0.9f
+        scope.launch { listState.scrollBy(distance * direction) }
+    }
+
     SkinBackgroundScaffold(skin = skin, isReadingSurface = true) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            TopAppBar(
+        Column(
+            modifier = Modifier.fillMaxSize().focusRequester(focusRequester)
+                .readerKeys { command ->
+                    if (isEditing) {
+                        if (command != ReaderCommand.ESCAPE || hasUnsavedChanges) return@readerKeys false
+                        isEditing = false
+                        return@readerKeys true
+                    }
+                    when (command) {
+                        ReaderCommand.NEXT, ReaderCommand.RIGHT -> turnPage(1)
+                        ReaderCommand.PREVIOUS, ReaderCommand.LEFT -> turnPage(-1)
+                        ReaderCommand.SEARCH -> if (blocks.isNotEmpty()) showSearch = true else return@readerKeys false
+                        ReaderCommand.ZOOM_IN -> return@readerKeys zoom(1.2f)
+                        ReaderCommand.ZOOM_OUT -> return@readerKeys zoom(1f / 1.2f)
+                        ReaderCommand.BOOKMARK -> addBookmark()
+                        ReaderCommand.TOOLBAR -> showHud = !showHud
+                        ReaderCommand.ESCAPE -> if (inkEnabled) inkEnabled = false else onBack()
+                    }
+                    true
+                }
+                .focusable()
+        ) {
+            if (showHud || isEditing || loading || errorMsg != null) TopAppBar(
                 title = {
                     Column {
                         Text(
@@ -224,7 +289,16 @@ fun WordEditorScreen(
                             }
                         }) { Icon(Icons.Rounded.SaveAs, "另存为") }
                     }
-                    if (!readOnly) IconButton(onClick = { isEditing = !isEditing }) {
+                    if (!isEditing && !loading && errorMsg == null) {
+                        ReaderNotesMenu(
+                            inkEnabled, { inkEnabled = !inkEnabled }, ::addBookmark,
+                            { showNotes = true }, sessionOnly = notes.isSessionOnly
+                        )
+                    }
+                    if (!readOnly) IconButton(onClick = {
+                        isEditing = !isEditing
+                        if (isEditing) inkEnabled = false
+                    }) {
                         Icon(
                             if (isEditing) Icons.Rounded.Visibility else Icons.Rounded.Edit,
                             if (isEditing) "切换阅读模式" else "进入编辑模式"
@@ -266,6 +340,8 @@ fun WordEditorScreen(
                 ) {
                     LazyColumn(
                         state = listState,
+                        modifier = Modifier.readerWheelZoom(ctrlRequired = true, zoom = ::zoom)
+                            .rejectReaderPalm(inkEnabled && !isEditing),
                         contentPadding = PaddingValues(
                             horizontal = if (isExpandedScreen) 36.dp else 20.dp,
                             vertical = if (isExpandedScreen) 24.dp else 14.dp
@@ -274,14 +350,23 @@ fun WordEditorScreen(
                     ) {
                 itemsIndexed(blocks, key = { _, b -> b.id }) { idx, block ->
                     val isSelected = isEditing && idx == selectedBlockIndex
+                    val anchor = remember(block) {
+                        when (block) {
+                            is DocxBlock.Paragraph -> tabletNoteIdentity("paragraph", block.text)
+                            is DocxBlock.Image -> tabletNoteIdentity("image", block.mediaName, block.description)
+                            is DocxBlock.Table -> tabletNoteIdentity("table", *block.rows.map { it.joinToString("\u001f") }.toTypedArray())
+                        }
+                    }
+                    val blockInk = if (isEditing) Modifier else Modifier.readerInk(notes, idx.toLong(), inkEnabled, anchor = anchor)
                     when (block) {
                         is DocxBlock.Paragraph -> {
-                            val fontSize = when (block.headingLevel) {
+                            val baseFontSize = when (block.headingLevel) {
                                 1 -> 24.sp
                                 2 -> 20.sp
                                 3 -> 17.5.sp
                                 else -> 16.sp
                             }
+                            val fontSize = if (isEditing) baseFontSize else (baseFontSize.value * readingScale).sp
                             val textAlign = when (block.alignment) {
                                 DocxAlignment.CENTER -> TextAlign.Center
                                 DocxAlignment.RIGHT -> TextAlign.End
@@ -303,6 +388,7 @@ fun WordEditorScreen(
                                 border = if (isSelected) BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)) else null,
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .then(blockInk)
                                     .clickable(enabled = isEditing) { selectedBlockIndex = idx }
                             ) {
                                 Row(
@@ -361,7 +447,7 @@ fun WordEditorScreen(
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
                                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f),
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier.fillMaxWidth().then(blockInk)
                             ) {
                                 val bmp = imgBmp
                                 if (bmp != null) {
@@ -390,7 +476,7 @@ fun WordEditorScreen(
                                 shape = RoundedCornerShape(10.dp),
                                 color = MaterialTheme.colorScheme.surface,
                                 border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline),
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier.fillMaxWidth().then(blockInk)
                             ) {
                                 Column {
                                     block.rows.forEachIndexed { rIdx, row ->
@@ -431,6 +517,7 @@ fun WordEditorScreen(
                                                         Text(
                                                             text = cellText,
                                                             style = MaterialTheme.typography.bodyMedium,
+                                                            fontSize = (14f * readingScale).sp,
                                                             fontWeight = if (rIdx == 0) FontWeight.SemiBold else FontWeight.Normal
                                                         )
                                                     }
@@ -463,6 +550,7 @@ fun WordEditorScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -479,7 +567,6 @@ fun WordEditorScreen(
                                     label = { Text(lbl) }
                                 )
                             }
-                            Spacer(Modifier.weight(1f))
                             IconButton(onClick = {
                                 val insertAt = (selectedBlockIndex + 1).coerceIn(0, blocks.size)
                                 val next = blocks.toMutableList().apply {
@@ -502,8 +589,8 @@ fun WordEditorScreen(
                         }
 
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceEvenly
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             FormatIconToggle(
                                 icon = Icons.Rounded.FormatBold,
@@ -580,6 +667,27 @@ fun WordEditorScreen(
                 }
             }
         }
+    }
+
+    if (showNotes) {
+        ReaderNotesDialog(notes, { showNotes = false }, { "第 ${it + 1} 个内容块" }) { position ->
+            if (position in 0L until blocks.size.toLong()) scope.launch { listState.scrollToItem(position.toInt()) }
+        }
+    }
+    if (showSearch) {
+        val searchableBlocks = remember(blocks) {
+            blocks.mapIndexed { index, block ->
+                val text = when (block) {
+                    is DocxBlock.Paragraph -> block.text
+                    is DocxBlock.Image -> block.description
+                    is DocxBlock.Table -> block.rows.joinToString("\n") { it.joinToString(" ") }
+                }
+                index to text
+            }
+        }
+        ReaderSearchDialog(searchableBlocks, { showSearch = false }, { index ->
+            scope.launch { listState.scrollToItem(index) }
+        })
     }
 }
 

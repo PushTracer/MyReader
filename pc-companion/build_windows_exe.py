@@ -91,6 +91,7 @@ def build_executable(icon):
             "--add-data", f"{STATIC_DIR}{os.pathsep}static",
             "--add-data", f"{icon}{os.pathsep}assets",
             "--collect-all", "webview",
+            "--hidden-import", "pystray._win32",
             "--collect-all", "pythonnet",
             "--collect-all", "clr_loader",
             "--collect-submodules", "zeroconf",

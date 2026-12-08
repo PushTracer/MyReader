@@ -6,16 +6,18 @@ MyReader PC Companion runs the desktop library and readers on Windows, macOS, an
 
 ### Windows
 
-Double-click **`pc-companion/dist/MyReaderDesktop.exe`** to open MyReader in a native Edge WebView2 window. The executable bundles Python and the desktop interface. It uses the Microsoft Edge WebView2 Runtime installed in Windows and opens a browser window if WebView2 is unavailable. Closing the native window shuts down the embedded server it started.
+Double-click **`pc-companion/dist/MyReaderDesktop.exe`** to open MyReader in a native Edge WebView2 window. The executable bundles Python and the desktop interface. It uses the Microsoft Edge WebView2 Runtime installed in Windows and opens a browser window if WebView2 is unavailable. Closing the native window keeps MyReader in the Windows notification area. Use the tray menu to reopen it, copy the LAN address, pause sharing, or exit. A second launch activates the running desktop and forwards any file or folder arguments.
 
-The default library is **`%USERPROFILE%\MyReaderStorage`**. MyReader keeps the WebView2 profile in **`.myreader_webview`** inside the primary library folder. The default loopback port is **18923**. MyReader opens a running MyReader server on that port when available, or picks a free port if another application occupies it. Site data such as local storage is scoped to the loopback port.
+The default library is **`%USERPROFILE%\MyReaderStorage`**. MyReader keeps the WebView2 profile in **`%LOCALAPPDATA%\MyReader\WebView2`**. The default loopback port is **18923**. MyReader opens a running MyReader server on that port when available, or picks a free port if another application occupies it. Site data such as local storage is scoped to the loopback port.
+
+Drag files or folders into the native window to add hard links or move them into the library on the same volume. Ctrl+O opens files, Ctrl+Shift+O picks a folder, Ctrl+W closes the active document, Ctrl+R refreshes the workspace, Ctrl+, opens settings, and F11 toggles fullscreen. The file menu also offers the Windows Recycle Bin.
 
 ### Rebuild the Windows executable
 
 From the repository root on Windows, use Python 3.10 or later.
 
 ~~~powershell
-python -m pip install PyInstaller "pywebview>=6.2,<7" Pillow
+python -m pip install -r pc-companion/requirements.txt PyInstaller "pywebview>=6.2,<7" Pillow
 python pc-companion/build_windows_exe.py
 ~~~
 
@@ -87,9 +89,11 @@ The `liufuyou/read` repository currently publishes two **novel-only** collection
 - [YCK novel sources](https://raw.githubusercontent.com/liufuyou/read/main/sources/yck-novel.json)
 - [Yiove novel sources](https://raw.githubusercontent.com/liufuyou/read/main/sources/yiove-novel.json)
 
-Use **书源仓库** to search by name or group, filter by type, enable, disable, or delete sources and clear a whole type. In Discovery, choose a search source to narrow large collections, and use the source chips to filter multi-source results. The **原生兼容** badge indicates that the importer detected no JavaScript. Sources marked **含 JS 脚本（启发式回退）** can use static rules or recognizable page content where available. Script-only flows, JavaScript-driven sign-in, and rules outside the supported syntax may return no results.
+Use **书源仓库** to search by name or group, filter by type, enable, disable, or delete sources and clear a whole type. In Discovery, choose a search source to narrow large collections, and use the source chips to filter multi-source results. The **原生兼容** badge indicates that the importer detected no JavaScript. Sources marked **含 JS 脚本（受限执行）** can use small `@js:` or `<js>…</js>` transforms. The JavaScript context receives structured rule data. It has no browser, HTTP, filesystem, or Java APIs. Script-driven sign-in and bundled `jsLib` code are unsupported. The HTTP client persists received cookies per source and exact origin.
 
-The standard-library evaluator handles **{{key}}**, **{key}**, **{query}**, and **{{page}}** (the first search page), HTTP POST request options with charset and headers, common JSONPath, chained Legado HTML selectors, basic CSS, fallback **||**, combination **&&**, and **##regex##replacement**. A **self** chapter list opens the work as one chapter. Custom regex sources use **{query}** and named **url**, **title**, and **content** groups.
+The rule evaluator handles XPath (including `@XPath:`), **{{key}}**, **{key}**, **{query}**, and **{{page}}** (the first search page), HTTP POST request options with charset and headers, common JSONPath, chained Legado HTML selectors, basic CSS, fallback **||**, combination **&&**, and **##regex##replacement**. A **self** chapter list opens the work as one chapter. Custom regex sources use **{query}** and named **url**, **title**, and **content** groups.
+
+Choose **加入追更** to add a title to **追更书架**. MyReader checks the catalog about every six hours while the PC service runs. Use **检查更新** to check immediately or **缓存未下载章节** to cache missing chapters. Text chapters become individual TXT files and comic chapters become individual CBZ files in the library’s **Subscriptions** folder. A failed or cancelled task keeps completed chapters available for the next attempt.
 
 Choose chapters under **缓存 TXT 到书库** or **打包 .cbz 到书库**. Comic packaging runs in the background and registers the completed archive in the library under **漫画订阅/**. Images retain chapter and page order. Online sources, image proxy requests, and network imports validate resolved addresses on every redirect. Public domain names can resolve to Clash/Mihomo TUN Fake-IP addresses in `198.18.0.0/15`. Direct URLs using those addresses and private, loopback, or link-local destinations remain blocked. The image proxy sends the source referrer and limits each raster image to 15 MiB.
 

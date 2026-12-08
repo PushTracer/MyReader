@@ -1,5 +1,8 @@
 package com.myreader.feature.insights
 
+import com.myreader.feature.tablet.isInkNote
+import com.myreader.feature.tablet.readerNoteLabel
+
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -84,7 +87,7 @@ fun ReadingInsightsScreen(
     var noteQuery by remember { mutableStateOf("") }
 
     suspend fun reloadBookmarks() {
-        allBookmarks = withContext(Dispatchers.IO) { database.bookmarkDao().getAllSnapshot() }
+        allBookmarks = withContext(Dispatchers.IO) { database.bookmarkDao().getNotebookSnapshot() }
     }
 
     LaunchedEffect(Unit) {
@@ -96,8 +99,8 @@ fun ReadingInsightsScreen(
         val q = noteQuery.trim().lowercase()
         if (q.isEmpty()) allBookmarks
         else allBookmarks.filter { bm ->
-            bm.label.lowercase().contains(q) ||
-                bm.excerpt.lowercase().contains(q) ||
+            bm.readerNoteLabel.lowercase().contains(q) ||
+                (!bm.isInkNote && bm.excerpt.lowercase().contains(q)) ||
                 bm.note.lowercase().contains(q) ||
                 (itemTitleById[bm.itemId] ?: "").lowercase().contains(q)
         }
@@ -296,8 +299,10 @@ fun ReadingInsightsScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Text(bm.label, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                            if (bm.excerpt.isNotBlank()) {
+                            Text(bm.readerNoteLabel, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            if (bm.isInkNote) {
+                                Text("位置 ${bm.position + 1}", style = MaterialTheme.typography.bodySmall)
+                            } else if (bm.excerpt.isNotBlank()) {
                                 Text(
                                     text = bm.excerpt,
                                     style = MaterialTheme.typography.bodySmall,

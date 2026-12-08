@@ -10,9 +10,11 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import org.jsoup.helper.W3CDom
 import org.jsoup.nodes.Element
-import org.jsoup.select.Elements
+import org.w3c.dom.Node
+import javax.xml.XMLConstants
+import javax.xml.xpath.XPathFactory
 import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -178,8 +180,10 @@ object LegadoRuleEngine {
         page: Int = 1,
         baseHeaders: Map<String, String> = emptyMap()
     ): LegadoRequestSpec? {
-        val trimmed = rawSearchUrl.trim()
-        if (trimmed.isEmpty() || trimmed.startsWith("@js:", true) || trimmed.startsWith("<js>", true)) return null
+        val rule = LegadoJavaScript.parse(rawSearchUrl)
+        val trimmed = (if (rule == null) rawSearchUrl else
+            LegadoJavaScript.evaluate(rule, rule.selector, baseUrl, keyword, page).firstOrNull().orEmpty()).trim()
+        if (trimmed.isEmpty()) return null
 
         var urlPart = trimmed
         var optObj: JsonObject? = null
@@ -202,6 +206,8 @@ object LegadoRuleEngine {
             .replace("{page}", page.toString())
 
         val resolvedUrl = resolveUrl(baseUrl, substitute(urlPart))
+        val uri = runCatching { URI(resolvedUrl) }.getOrNull()
+        if (uri?.scheme?.lowercase() !in setOf("https", "http") || uri?.host == null || uri.userInfo != null) return null
         val method = optObj?.str("method")?.uppercase()?.ifBlank { "GET" } ?: "GET"
         val body = optObj?.str("body")?.takeIf { it.isNotBlank() }?.let { substitute(it) }
         val mergedHeaders = linkedMapOf<String, String>().apply {
@@ -222,8 +228,19 @@ object LegadoRuleEngine {
     /**
      * Evaluates a Legado list rule (`ruleSearch.bookList` or `ruleToc.chapterList`) against a Jsoup `Element` or `JsonElement`.
      */
-    fun evalList(root: Any, rawRule: String): List<Any> {
-        val clean = stripJsTail(rawRule).trim()
+    fun evalList(root: Any, rawRule: String, baseUrl: String = (root as? Element)?.baseUri().orEmpty()): List<Any> {
+        val script = LegadoJavaScript.parse(rawRule)
+        if (script != null) {
+            val values = LegadoJavaScript.evaluate(script, scriptInput(root, script.selector, baseUrl), baseUrl)
+            return values.flatMap { value ->
+                when (val parsed = runCatching { json.parseToJsonElement(value) }.getOrNull()) {
+                    is JsonArray -> parsed.toList()
+                    null -> listOf(JsonPrimitive(value))
+                    else -> listOf(parsed)
+                }
+            }
+        }
+        val clean = rawRule.trim()
         if (clean.isEmpty()) return emptyList()
 
         for (branch in splitOrBranches(clean)) {
@@ -233,6 +250,7 @@ object LegadoRuleEngine {
                 root is JsonElement && (b.startsWith("$") || b.startsWith("@json:", true)) -> {
                     evalJsonPathList(root, b.removePrefix("@json:").removePrefix("@JSON:").trim())
                 }
+                root is Element && xpathExpression(b) != null -> xpathElements(root, b)
                 root is Element -> {
                     selectElementsByLegadoChain(root, b)
                 }
@@ -247,7 +265,12 @@ object LegadoRuleEngine {
      * Evaluates a Legado scalar string rule (`name`, `author`, `bookUrl`, `coverUrl`, `content`, etc.).
      */
     fun evalString(node: Any, rawRule: String, baseUrl: String = ""): String {
-        val clean = stripJsTail(rawRule).trim()
+        val script = LegadoJavaScript.parse(rawRule)
+        if (script != null) {
+            return LegadoJavaScript.evaluate(script, scriptInput(node, script.selector, baseUrl), baseUrl)
+                .joinToString("\n").trim()
+        }
+        val clean = rawRule.trim()
         if (clean.isEmpty()) return ""
 
         for (branch in splitOrBranches(clean)) {
@@ -255,6 +278,7 @@ object LegadoRuleEngine {
             if (expr.isEmpty()) continue
             var value = when {
                 node is JsonElement -> evalJsonPathString(node, expr.removePrefix("@json:").removePrefix("@JSON:").trim())
+                node is Element && xpathExpression(expr) != null -> xpathString(node, expr)
                 node is Element -> evalElementString(node, expr, baseUrl)
                 else -> ""
             }
@@ -273,9 +297,17 @@ object LegadoRuleEngine {
      */
     fun extractComicImages(root: Any, contentRule: String, baseUrl: String): List<String> {
         val urls = linkedSetOf<String>()
+        if (LegadoJavaScript.parse(contentRule) != null || xpathExpression(contentRule) != null) {
+            val script = LegadoJavaScript.parse(contentRule)
+            val values = if (script != null) {
+                LegadoJavaScript.evaluate(script, scriptInput(root, script.selector, baseUrl), baseUrl)
+            } else evalString(root, contentRule, baseUrl).lines()
+            values.map(String::trim).filter(::looksLikeImageUrl).mapTo(urls) { resolveUrl(baseUrl, it) }
+            if (urls.isNotEmpty() || script != null) return urls.toList()
+        }
 
         if (root is JsonElement) {
-            val rule = stripJsTail(contentRule).trim()
+            val rule = contentRule.trim()
             if (rule.isNotEmpty()) {
                 val list = evalList(root, rule)
                 list.forEach { el ->
@@ -297,7 +329,7 @@ object LegadoRuleEngine {
         }
 
         if (root is Element) {
-            val rule = stripJsTail(contentRule).trim()
+            val rule = contentRule.trim()
             if (rule.isNotEmpty()) {
                 val selectorOnly = rule.substringBefore("##")
                     .replace(Regex("@(src|data-src|data-original|data-url|html|outerhtml)$", RegexOption.IGNORE_CASE), "")
@@ -409,6 +441,40 @@ object LegadoRuleEngine {
             else -> targets.joinToString("\n") { it.text().trim() }.trim()
         }
     }
+
+    private fun scriptInput(root: Any, selector: String, baseUrl: String): String = when {
+        selector.isNotBlank() -> evalString(root, selector, baseUrl)
+        root is Element -> root.outerHtml()
+        else -> root.toString()
+    }
+
+    private fun xpathExpression(rule: String): String? = when {
+        rule.startsWith("@xpath:", ignoreCase = true) -> rule.substring(7).trim()
+        rule.startsWith("/") || rule.startsWith("./") -> rule
+        else -> null
+    }
+
+    private fun xpathElements(root: Element, rule: String): List<Element> = runCatching {
+        root.selectXpath(xpathExpression(rule).orEmpty()).toList()
+    }.getOrDefault(emptyList())
+
+    private fun xpathString(root: Element, rule: String): String = runCatching {
+        val bridge = W3CDom().namespaceAware(false)
+        val document = bridge.fromJsoup(root)
+        val context = bridge.contextNode(document)
+        val xpath = XPathFactory.newInstance().apply {
+            setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+        }.newXPath()
+        val expression = xpathExpression(rule).orEmpty()
+        val nodes = runCatching { xpath.evaluate(expression, context, javax.xml.xpath.XPathConstants.NODESET) as org.w3c.dom.NodeList }
+            .getOrNull()
+        if (nodes == null) xpath.evaluate(expression, context)
+        else (0 until nodes.length).joinToString("\n") { idx ->
+            val match = nodes.item(idx)
+            if (match.nodeType == Node.ELEMENT_NODE) match.textContent.orEmpty().trim()
+            else match.nodeValue.orEmpty().trim()
+        }
+    }.getOrDefault("")
 
     private fun selectElementsByLegadoChain(root: Element, rule: String): List<Element> {
         val clean = rule.removePrefix("@css:").removePrefix("@CSS:").trim()
@@ -586,13 +652,6 @@ object LegadoRuleEngine {
         } else {
             Triple(expr, rest.substring(0, second), rest.substring(second + 2))
         }
-    }
-
-    private fun stripJsTail(rule: String): String {
-        val jsIdx = rule.indexOf("@js:", ignoreCase = true)
-        val tagIdx = rule.indexOf("<js>", ignoreCase = true)
-        val cut = listOf(jsIdx, tagIdx).filter { it >= 0 }.minOrNull() ?: return rule
-        return rule.substring(0, cut)
     }
 
     private fun escapeCssId(id: String): String = id.replace(Regex("""([^\w\-])"""), "\\\\$1")
