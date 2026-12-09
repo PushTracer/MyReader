@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -95,6 +96,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
@@ -194,6 +196,37 @@ class BookshelfViewState(context: Context) {
         )
         remoteCatalogCache[baseUrl] = updated
     }
+}
+
+internal data class FolderCategoryEntry(
+    val name: String,
+    val count: Int
+)
+
+internal fun buildLocalFolderCategories(
+    savedFolders: List<String>,
+    items: List<LibraryItemEntity>
+): List<FolderCategoryEntry> {
+    val countsByFolder = items.groupingBy { it.folderTag.trim() }.eachCount()
+    return (savedFolders + items.map { it.folderTag })
+        .asSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+        .map { folder -> FolderCategoryEntry(name = folder, count = countsByFolder[folder] ?: 0) }
+        .toList()
+}
+
+internal fun buildRemoteFolderCategories(
+    remoteCatalog: List<LanCatalogItem>
+): List<FolderCategoryEntry> {
+    val countsByFolder = remoteCatalog
+        .groupingBy { it.folderTag.ifBlank { "默认书架" }.trim() }
+        .eachCount()
+    return countsByFolder.entries
+        .filter { it.key.isNotEmpty() }
+        .sortedBy { it.key }
+        .map { (folder, count) -> FolderCategoryEntry(name = folder, count = count) }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -342,12 +375,18 @@ fun BookshelfScreen(
         }
     }
 
-    val allFolders = remember(savedFolders, allItems) {
-        (savedFolders + allItems.map { it.folderTag }).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    val localFolderCategories = remember(savedFolders, allItems) {
+        buildLocalFolderCategories(savedFolders, allItems)
+    }
+    val allFolders = remember(localFolderCategories) {
+        localFolderCategories.map { it.name }
     }
 
-    val remoteFolders = remember(remoteCatalog) {
-        remoteCatalog.map { it.folderTag.ifBlank { "默认书架" }.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
+    val remoteFolderCategories = remember(remoteCatalog) {
+        buildRemoteFolderCategories(remoteCatalog)
+    }
+    val remoteFolders = remember(remoteFolderCategories) {
+        remoteFolderCategories.map { it.name }
     }
 
     var ftsMatchedIds by remember { mutableStateOf<Set<String>?>(null) }
@@ -1110,11 +1149,16 @@ fun BookshelfScreen(
             val savedSet = savedRepos.map { it.baseUrl.trimEnd('/').lowercase() }.toSet()
             discoveredPeers.filter { lanClient.normalizeBaseUrl("${it.host}:${it.port}").lowercase() !in savedSet }
         }
-        ModalBottomSheet(onDismissRequest = { if (!connecting) showRepoSheet = false }) {
+        val repoSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { if (!connecting) showRepoSheet = false },
+            sheetState = repoSheetState
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -1315,7 +1359,11 @@ fun BookshelfScreen(
     // === Modal Sheet 2: Folder Picker & Manager (Supports BOTH Local & Remote PC!) ===
     if (showFolderSheet) {
         val isRemote = activeRepo != null
-        ModalBottomSheet(onDismissRequest = { showFolderSheet = false }) {
+        val folderSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showFolderSheet = false },
+            sheetState = folderSheetState
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1341,54 +1389,64 @@ fun BookshelfScreen(
                         }
                     }
                 }
-                if (isRemote) {
-                    RepoSheetRow(
-                        icon = Icons.Rounded.FolderOpen,
-                        title = "全部远程文件夹",
-                        subtitle = "共 ${remoteCatalog.size} 项内容",
-                        selected = selectedRemoteFolder == null,
-                        onClick = { state.selectedRemoteFolder = null; showFolderSheet = false }
-                    )
-                    remoteFolders.forEach { folder ->
-                        val count = remoteCatalog.count { it.folderTag.ifBlank { "默认书架" } == folder }
-                        RepoSheetRow(
-                            icon = Icons.Rounded.Folder,
-                            title = folder,
-                            subtitle = "$count 项内容",
-                            selected = selectedRemoteFolder == folder,
-                            onClick = { state.selectedRemoteFolder = folder; showFolderSheet = false }
-                        )
-                    }
-                } else {
-                    RepoSheetRow(
-                        icon = Icons.Rounded.FolderOpen,
-                        title = "全部文件夹",
-                        subtitle = "共 ${allItems.size} 部作品",
-                        selected = selectedFolder == null,
-                        onClick = { state.selectedFolder = null; showFolderSheet = false }
-                    )
-                    allFolders.forEach { folder ->
-                        val count = allItems.count { it.folderTag == folder }
-                        RepoSheetRow(
-                            icon = Icons.Rounded.Folder,
-                            title = folder,
-                            subtitle = "$count 部作品",
-                            selected = selectedFolder == folder,
-                            trailingAction = if (folder != "默认书架") ({
-                                IconButton(onClick = {
-                                    scope.launch {
-                                        libraryManager.deleteFolder(folder)
-                                        if (selectedFolder == folder) state.selectedFolder = null
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 14.dp)
+                ) {
+                    if (isRemote) {
+                        item(key = "__all_remote_folders__") {
+                            RepoSheetRow(
+                                icon = Icons.Rounded.FolderOpen,
+                                title = "全部远程文件夹",
+                                subtitle = "共 ${remoteCatalog.size} 项内容",
+                                selected = selectedRemoteFolder == null,
+                                onClick = { state.selectedRemoteFolder = null; showFolderSheet = false }
+                            )
+                        }
+                        items(remoteFolderCategories, key = { "remote_${it.name}" }) { entry ->
+                            RepoSheetRow(
+                                icon = Icons.Rounded.Folder,
+                                title = entry.name,
+                                subtitle = "${entry.count} 项内容",
+                                selected = selectedRemoteFolder == entry.name,
+                                onClick = { state.selectedRemoteFolder = entry.name; showFolderSheet = false }
+                            )
+                        }
+                    } else {
+                        item(key = "__all_local_folders__") {
+                            RepoSheetRow(
+                                icon = Icons.Rounded.FolderOpen,
+                                title = "全部文件夹",
+                                subtitle = "共 ${allItems.size} 部作品",
+                                selected = selectedFolder == null,
+                                onClick = { state.selectedFolder = null; showFolderSheet = false }
+                            )
+                        }
+                        items(localFolderCategories, key = { "local_${it.name}" }) { entry ->
+                            val folder = entry.name
+                            RepoSheetRow(
+                                icon = Icons.Rounded.Folder,
+                                title = folder,
+                                subtitle = "${entry.count} 部作品",
+                                selected = selectedFolder == folder,
+                                trailingAction = if (folder != "默认书架") ({
+                                    IconButton(onClick = {
+                                        scope.launch {
+                                            libraryManager.deleteFolder(folder)
+                                            if (selectedFolder == folder) state.selectedFolder = null
+                                        }
+                                    }) {
+                                        Icon(Icons.Rounded.DeleteOutline, "删除文件夹", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
                                     }
-                                }) {
-                                    Icon(Icons.Rounded.DeleteOutline, "删除文件夹", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
-                                }
-                            }) else null,
-                            onClick = { state.selectedFolder = folder; showFolderSheet = false }
-                        )
+                                }) else null,
+                                onClick = { state.selectedFolder = folder; showFolderSheet = false }
+                            )
+                        }
                     }
                 }
-                Spacer(Modifier.height(14.dp))
             }
         }
     }
@@ -1400,8 +1458,13 @@ fun BookshelfScreen(
             onDismissRequest = { showBatchMoveDialog = false },
             title = { Text("批量移动 ${targets.size} 项到文件夹") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    allFolders.forEach { folder ->
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(allFolders, key = { it }) { folder ->
                         Surface(
                             onClick = {
                                 scope.launch {
@@ -1526,7 +1589,7 @@ fun BookshelfScreen(
             title = { Text("移动到文件夹") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    LazyColumn(modifier = Modifier.height(180.dp)) {
+                    LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp)) {
                         items(allFolders, key = { it }) { folder ->
                             Row(
                                 modifier = Modifier
