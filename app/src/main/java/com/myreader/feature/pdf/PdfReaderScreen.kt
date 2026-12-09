@@ -39,6 +39,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import com.myreader.feature.knowledge.AssistantAction
+import com.myreader.feature.knowledge.ReadingAssistantDialog
+import com.myreader.feature.knowledge.recapIndices
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -187,6 +190,7 @@ fun PdfReaderScreen(
 
     var outlines by remember(item.id, resolvedFile.absolutePath) { mutableStateOf<List<PdfOutlineNode>>(emptyList()) }
     var pageTexts by remember(item.id, resolvedFile.absolutePath) { mutableStateOf<List<String>>(emptyList()) }
+    var showAssistant by remember(item.id) { mutableStateOf(false) }
     var structureFile by remember(item.id, resolvedFile.absolutePath) { mutableStateOf<File?>(null) }
     var isIndexingStructure by remember(item.id, resolvedFile.absolutePath) { mutableStateOf(false) }
 
@@ -600,7 +604,8 @@ fun PdfReaderScreen(
                             }
                             ReaderNotesMenu(
                                 inkEnabled, { inkEnabled = !inkEnabled }, ::addBookmark,
-                                { openPanel(1) }, sessionOnly = notes.isSessionOnly
+                                { openPanel(1) }, sessionOnly = notes.isSessionOnly,
+                                onOpenAssistant = if (!item.isPrivate && !passwordProtected) ({ showAssistant = true }) else null
                             )
                         }
                     }
@@ -967,6 +972,25 @@ fun PdfReaderScreen(
                         .fillMaxWidth()
                         .height(420.dp)
                 )
+            }
+        }
+
+        if (showAssistant && !item.isPrivate && !passwordProtected) {
+            ReadingAssistantDialog(
+                "AI 伴读", AssistantAction.entries.filter { it != AssistantAction.NOTES }, { showAssistant = false }
+            ) { action, input ->
+                when (action) {
+                    AssistantAction.DEFINE, AssistantAction.TRANSLATE -> input
+                    AssistantAction.RECAP -> recapIndices(currentPage, pageTexts.size)
+                        .joinToString("\n\n") { pageTexts[it].take(1300) }
+                    AssistantAction.CHAPTER, AssistantAction.CHARACTERS -> pageTexts.getOrNull(currentPage).orEmpty()
+                    AssistantAction.BOOK -> {
+                        val indices = if (pageTexts.size <= 20) pageTexts.indices.toList()
+                        else List(20) { (pageTexts.lastIndex.toLong() * it / 19).toInt() }
+                        indices.joinToString("\n\n") { "第 ${it + 1} 页\n" + pageTexts[it].take(1150) }
+                    }
+                    AssistantAction.NOTES -> ""
+                }
             }
         }
 

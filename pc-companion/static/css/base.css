@@ -1,0 +1,141 @@
+
+:root, [data-skin="paper_light"] {
+  color-scheme: light;
+  --bg: #f6f6fb;
+  --bg-elev: #fbfaffdc;
+  --surface: #fffeff;
+  --surface-2: #ebeaf4;
+  --mica: #e6e7f3;
+  --mist: #ddd8f1;
+  --text: #201f34;
+  --muted: #625f76;
+  --border: #2823441c;
+  --accent: #5145a0;
+  --accent-contrast: #fff;
+  --danger: #a82c47;
+  --ok: #147751;
+  --shadow: 0 12px 32px #35296112;
+  --cover-shadow: 0 7px 13px #221c3c27, 0 1px 3px #2e244629;
+  --radius: 18px;
+  --font-scale: 1;
+}
+[data-skin="obsidian_dark"] {
+  color-scheme: dark;
+  --bg: #12151d;
+  --bg-elev: #191e2be8;
+  --surface: #1b202d;
+  --surface-2: #262e40;
+  --mica: #1b2337;
+  --mist: #283652;
+  --text: #edf1fc;
+  --muted: #a5aec5;
+  --border: #dee9ff22;
+  --accent: #a0b8ff;
+  --accent-contrast: #141a30;
+  --danger: #ff8d9c;
+  --ok: #64d6a3;
+  --shadow: 0 12px 32px #07091150;
+  --cover-shadow: 0 7px 17px #0007, 0 1px 4px #0005;
+}
+[data-skin="warm_xuan"] {
+  --bg: #f7f0e4;
+  --bg-elev: #fbf4e9ec;
+  --surface: #fdf8ef;
+  --surface-2: #efe2ce;
+  --mica: #ecdeca;
+  --mist: #ead5b7;
+  --text: #2d221a;
+  --muted: #6e5b49;
+  --border: #55351e22;
+  --accent: #914c2c;
+  --accent-contrast: #fffcf5;
+  --danger: #a63132;
+  --ok: #2d704b;
+  --shadow: 0 12px 32px #683b2016;
+}
+[data-skin="moss_forest"] {
+  --bg: #edf3ed;
+  --bg-elev: #f3f8f0e8;
+  --surface: #f7fcf6;
+  --surface-2: #dee9df;
+  --mica: #dbe8dd;
+  --mist: #cfe6da;
+  --text: #1a2b24;
+  --muted: #4b6659;
+  --border: #23473824;
+  --accent: #236650;
+  --accent-contrast: #fff;
+  --danger: #a02c40;
+  --ok: #17764f;
+  --shadow: 0 12px 32px #2b4f3919;
+}
+[data-skin="nebula_violet"] {
+  color-scheme: dark;
+  --bg: #161225;
+  --bg-elev: #211a33e8;
+  --surface: #231c36;
+  --surface-2: #33274e;
+  --mica: #2a2040;
+  --mist: #3b2555;
+  --text: #f5edff;
+  --muted: #bdb0d5;
+  --border: #decaff27;
+  --accent: #c7a0ff;
+  --accent-contrast: #221433;
+  --danger: #ff94ad;
+  --ok: #74ddb2;
+  --shadow: 0 12px 32px #0c071a66;
+  --cover-shadow: 0 7px 17px #0008, 0 1px 4px #0005;
+}
+[data-skin="vintage_parchment"] {
+  --bg: #f0e7d6;
+  --bg-elev: #f6ecdbed;
+  --surface: #faf1e0;
+  --surface-2: #e6d8bc;
+  --mica: #e6d9bf;
+  --mist: #e1cda9;
+  --text: #302218;
+  --muted: #6e5a42;
+  --border: #563c1d2b;
+  --accent: #77461e;
+  --accent-contrast: #fffaf0;
+  --danger: #a53035;
+  --ok: #357049;
+  --shadow: 0 12px 32px #5c3d1c19;
+}
+
+:root {
+  --accent-soft: color-mix(in srgb, var(--accent) 13%, transparent);
+  --accent-outline: color-mix(in srgb, var(--accent) 38%, transparent);
+  --ui-font: "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --display-font: "Segoe UI Variable Display", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --data-font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font: calc(14px * var(--font-scale))/1.45 var(--ui-font);
+}
+body {
+  background:
+    radial-gradient(ellipse at 18% 0%, color-mix(in srgb, var(--mist) 65%, transparent), transparent 58%),
+    radial-gradient(ellipse at 100% 90%, color-mix(in srgb, var(--mica) 70%, transparent), transparent 62%), var(--bg);
+}
+h1, h2, h3 { font-family: var(--display-font); line-height: 1.25; }
+button, input, select, textarea { font: inherit; }
+button { color: inherit; cursor: pointer; }
+button:disabled { opacity: .57; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+::selection { color: var(--accent-contrast); background: var(--accent); }
+.icon { display: inline-block; flex: none; vertical-align: middle; pointer-events: none; }
+.hidden { display: none !important; }
+.muted { color: var(--muted); font-size: .9em; }
+.progress-bar { height: 5px; border-radius: 20px; background: var(--surface-2); overflow: hidden; }
+.progress-fill { height: 100%; border-radius: inherit; background: var(--accent); transition: width 180ms ease; }
+#fx-canvas { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+#app-shell { position: relative; display: flex; width: 100%; height: 100%; }
+

@@ -11,9 +11,8 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.BackHandler
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.Crossfade
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -85,6 +84,7 @@ import com.myreader.core.tasks.TaskStatus
 import com.myreader.feature.audio.AudiobookPlayerScreen
 import com.myreader.feature.bookshelf.BookshelfScreen
 import com.myreader.feature.bookshelf.BookshelfViewState
+import com.myreader.feature.knowledge.NotebookScreen
 import com.myreader.feature.bookshelf.ExternalBrowserState
 import com.myreader.feature.bookshelf.ExternalSourcesScreen
 import com.myreader.feature.comic.ComicReaderScreen
@@ -112,42 +112,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
-
-private enum class PrimaryTab(val label: String, val icon: ImageVector) {
-    BOOKSHELF("书库", Icons.AutoMirrored.Rounded.MenuBook),
-    NOVEL("发现", Icons.Rounded.Language),
-    VAULT("私密", Icons.Rounded.Lock),
-    TOOLS("工坊", Icons.Rounded.DashboardCustomize)
-}
-
-private sealed class SubRoute {
-    data object ImageToPdf : SubRoute()
-    data class PdfCompressor(val preselectedItemId: String? = null) : SubRoute()
-    data object StorageSense : SubRoute()
-    data object ReadingInsights : SubRoute()
-    data object SkinStudio : SubRoute()
-    data object PrivacyVault : SubRoute()
-    data object LanSync : SubRoute()
-    data object ExternalSources : SubRoute()
-    data class GitHubSync(val startEncryptedTab: Boolean = false) : SubRoute()
-    data class OpenItem(
-        val item: LibraryItemEntity,
-        val resolvedFile: File,
-        val returnToVault: Boolean = false,
-        val returnToLanSync: Boolean = false,
-        val returnToCloudVault: Boolean = false,
-        val isEphemeralLanPreview: Boolean = false,
-        val remoteBaseUrl: String? = null,
-        val remoteDeviceId: String = "",
-        val remoteOriginalItemId: String? = null,
-        val remoteStreamUrl: String? = null,
-        val remoteStreamHeaders: Map<String, String> = emptyMap(),
-        val remoteEncryptedStreamSpec: RemoteEncryptedStreamSpec? = null,
-        val document: ReaderDocument? = null,
-        val returnToExternalSources: Boolean = false,
-        val openedAtMs: Long = System.currentTimeMillis()
-    ) : SubRoute()
-}
 
 @Composable
 fun MyReaderApp(
@@ -201,8 +165,9 @@ fun MyReaderApp(
     }
     val publicImages by publicImagesFlow.collectAsState(initial = emptyList())
 
-    var activeTab by remember { mutableStateOf(PrimaryTab.BOOKSHELF) }
-    var activeSubRoute by remember { mutableStateOf<SubRoute?>(null) }
+    val navigation: MyReaderNavigation = viewModel()
+    val activeTab by navigation.activeTab.collectAsState()
+    var activeSubRoute by bindState(navigation.activeSubRoute, navigation::open)
     var gitHubEncryptedTabActive by remember { mutableStateOf(false) }
     val vaultUnlockState by container.privacyVaultManager.unlockState.collectAsState()
     // Hoisted above reader/tool sub-routes so exiting a remote PC video restores exact repository, filter & scroll!
@@ -235,7 +200,7 @@ fun MyReaderApp(
         if (activeTab == PrimaryTab.VAULT && target != PrimaryTab.VAULT) {
             container.privacyVaultManager.lockVault()
         }
-        activeTab = target
+        navigation.selectTab(target)
     }
 
     fun openLibraryItem(item: LibraryItemEntity, fromVault: Boolean = false) {
@@ -531,148 +496,10 @@ fun MyReaderApp(
     MyReaderTheme(skin = activeSkin) {
         Box(modifier = Modifier.fillMaxSize()) {
             when (val sub = activeSubRoute) {
-            is SubRoute.OpenItem -> {
-                val taskManager = container.backgroundTaskManager
-                val tasks by taskManager.tasks.collectAsState()
-                val runningTaskCount = tasks.count { it.status == TaskStatus.RUNNING }
-                val inPip = LocalIsInPiPMode.current
-                val showTaskFooter = runningTaskCount > 0 && !inPip
-                var showReaderTasks by remember { mutableStateOf(false) }
-                val noteAccess = remember(sub, container) {
-                    val remoteScope = sub.remoteOriginalItemId?.let { remoteId ->
-                        tabletNoteIdentity("lan", sub.remoteDeviceId.ifBlank { sub.remoteBaseUrl.orEmpty().trimEnd('/') }, remoteId)
-                    }
-                    val localPrivate = sub.item.isPrivate && sub.returnToVault &&
-                        !sub.returnToLanSync && !sub.returnToCloudVault
-                    TabletNoteAccess(
-                        dao = if (!sub.item.isPrivate || localPrivate) container.database.bookmarkDao() else null,
-                        storageId = remoteScope?.let { "tablet_note_$it" },
-                        privateKey = if (localPrivate) container.privacyVaultManager::getOrCreateMasterKey else null,
-                        sensitive = sub.item.isPrivate
-                    )
-                }
-                val externalProgress: ((Long, Long, Float) -> Unit)? = remember(sub.item.id, sub.returnToExternalSources) {
-                    if (sub.returnToExternalSources) {
-                        { position, total, fraction -> externalStore.saveProgress(sub.item.id, position, total, fraction) }
-                    } else null
-                }
-                val lanProgress = remember(sub.remoteBaseUrl, sub.remoteOriginalItemId) {
-                    buildRemoteProgressCallback(sub)
-                }
-                val progressCallback = externalProgress ?: lanProgress
-                Column(Modifier.fillMaxSize()) {
-                    Box(
-                        Modifier.weight(1f).fillMaxWidth().then(
-                            if (showTaskFooter) Modifier.consumeWindowInsets(WindowInsets.navigationBars) else Modifier
-                        )
-                    ) {
-                        key(sub.openedAtMs, sub.item.id) {
-                            CompositionLocalProvider(LocalTabletNoteAccess provides noteAccess) {
-                            when (sub.item.resolvedType()) {
-                                MediaType.PDF -> PdfReaderScreen(
-                                    item = sub.item,
-                                    resolvedFile = sub.resolvedFile,
-                                    isExpandedScreen = useReaderSidebar,
-                                    database = container.database,
-                                    onRemoteProgressUpdate = progressCallback,
-                                    document = sub.document,
-                                    persistLocalProgress = !sub.returnToExternalSources,
-                                    onBack = { closeSubRoute() }
-                                )
-                                MediaType.IMAGE -> ImageViewerScreen(
-                                    initialItem = sub.item,
-                                    initialResolvedFile = sub.resolvedFile,
-                                    galleryItems = if (sub.returnToExternalSources) emptyList() else publicImages,
-                                    remoteImageUrl = sub.remoteStreamUrl,
-                                    remoteImageHeaders = sub.remoteStreamHeaders,
-                                    document = sub.document,
-                                    onImageRead = externalProgress?.let { { it(0L, 1L, 1f) } },
-                                    onBack = { closeSubRoute() }
-                                )
-                                MediaType.TEXT, MediaType.EPUB -> TextReaderScreen(
-                                    item = sub.item,
-                                    resolvedFile = sub.resolvedFile,
-                                    isExpandedScreen = isExpanded,
-                                    database = container.database,
-                                    onRemoteProgressUpdate = progressCallback,
-                                    document = sub.document,
-                                    persistLocalProgress = !sub.returnToExternalSources,
-                                    onBack = { closeSubRoute() }
-                                )
-                                MediaType.WORD -> WordEditorScreen(
-                                    item = sub.item,
-                                    resolvedFile = sub.resolvedFile,
-                                    isExpandedScreen = useReaderSidebar,
-                                    libraryManager = container.libraryManager,
-                                    document = sub.document,
-                                    readOnly = sub.returnToExternalSources || sub.isEphemeralLanPreview || sub.item.isPrivate,
-                                    onProgress = externalProgress,
-                                    onBack = { closeSubRoute() }
-                                )
-                                MediaType.PPT -> PptxViewerScreen(
-                                    item = sub.item,
-                                    resolvedFile = sub.resolvedFile,
-                                    isExpandedScreen = useReaderSidebar,
-                                    database = container.database,
-                                    onRemoteProgressUpdate = progressCallback,
-                                    document = sub.document,
-                                    persistLocalProgress = !sub.returnToExternalSources,
-                                    onBack = { closeSubRoute() }
-                                )
-                                MediaType.COMIC -> ComicReaderScreen(
-                                    item = sub.item,
-                                    resolvedFile = sub.resolvedFile,
-                                    isExpandedScreen = isExpanded,
-                                    database = container.database,
-                                    onRemoteProgressUpdate = progressCallback,
-                                    document = sub.document,
-                                    persistLocalProgress = !sub.returnToExternalSources,
-                                    onBack = { closeSubRoute() }
-                                )
-                                MediaType.VIDEO -> VideoPlayerScreen(
-                                    item = sub.item,
-                                    vaultManager = container.privacyVaultManager,
-                                    database = container.database,
-                                    remoteStreamUrl = sub.remoteStreamUrl,
-                                    remoteStreamHeaders = sub.remoteStreamHeaders,
-                                    remoteEncryptedStreamSpec = sub.remoteEncryptedStreamSpec,
-                                    onRemoteProgressUpdate = progressCallback,
-                                    documentUri = sub.document?.uri,
-                                    persistLocalProgress = !sub.returnToExternalSources,
-                                    onBack = { closeSubRoute() }
-                                )
-                                MediaType.AUDIO -> AudiobookPlayerScreen(
-                                    item = sub.item,
-                                    resolvedFile = sub.resolvedFile,
-                                    database = container.database,
-                                    remoteStreamUrl = sub.remoteStreamUrl,
-                                    remoteStreamHeaders = sub.remoteStreamHeaders,
-                                    onRemoteProgressUpdate = progressCallback,
-                                    documentUri = sub.document?.uri,
-                                    persistLocalProgress = !sub.returnToExternalSources,
-                                    onBack = { closeSubRoute() }
-                                )
-                            }
-                            }
-                        }
-                    }
-                    if (showTaskFooter) {
-                        Surface(color = MaterialTheme.colorScheme.surface) {
-                            Row(
-                                Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 8.dp),
-                                horizontalArrangement = if (isExpanded) Arrangement.End else Arrangement.Center
-                            ) {
-                                TextButton(onClick = { showReaderTasks = true }) {
-                                    Text("后台任务 ($runningTaskCount)")
-                                }
-                            }
-                        }
-                    }
-                }
-                if (showReaderTasks && !inPip) {
-                    TaskCenterModalSheet(taskManager, onDismiss = { showReaderTasks = false })
-                }
-            }
+            is SubRoute.OpenItem -> ReaderDestination(
+                sub, container, useReaderSidebar, isExpanded, publicImages, externalStore,
+                ::buildRemoteProgressCallback, ::closeSubRoute
+            )
 
             SubRoute.ExternalSources -> ExternalSourcesScreen(
                 store = externalStore,
@@ -710,6 +537,8 @@ fun MyReaderApp(
                 onOpenPcOffload = { activeSubRoute = SubRoute.LanSync },
                 onBack = { closeSubRoute() }
             )
+
+            SubRoute.Notebook -> NotebookScreen(container.database) { closeSubRoute() }
 
             SubRoute.ReadingInsights -> SkinBackgroundScaffold(skin = activeSkin) {
                 ReadingInsightsScreen(
@@ -761,11 +590,7 @@ fun MyReaderApp(
             null -> {
                 // Persistent 4-Tab Adaptive Shell (Tablet Left Rail / Phone Floating Glass Dock)
                 val tabContent: @Composable () -> Unit = {
-                    Crossfade(
-                        targetState = activeTab,
-                        animationSpec = tween(durationMillis = 160),
-                        label = "primaryTabCrossfade"
-                    ) { tab ->
+                    MyReaderTabHost(activeTab = activeTab) { tab ->
                         when (tab) {
                             PrimaryTab.BOOKSHELF -> SkinBackgroundScaffold(skin = activeSkin) {
                                 BookshelfScreen(
@@ -826,7 +651,8 @@ fun MyReaderApp(
                                     onOpenStorageSense = { activeSubRoute = SubRoute.StorageSense },
                                     onOpenPrivacyVault = { selectPrimaryTab(PrimaryTab.VAULT) },
                                     onOpenLanSync = { activeSubRoute = SubRoute.LanSync },
-                                    onOpenGitHubSync = { activeSubRoute = SubRoute.GitHubSync(startEncryptedTab = false) }
+                                    onOpenGitHubSync = { activeSubRoute = SubRoute.GitHubSync(startEncryptedTab = false) },
+                                    onOpenNotebook = { activeSubRoute = SubRoute.Notebook }
                                 )
                             }
                         }

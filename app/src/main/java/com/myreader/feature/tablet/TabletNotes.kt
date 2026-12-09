@@ -259,7 +259,8 @@ internal fun ReaderNotesMenu(
     onToggleInk: () -> Unit,
     onAddBookmark: () -> Unit,
     onOpenNotes: () -> Unit,
-    sessionOnly: Boolean
+    sessionOnly: Boolean,
+    onOpenAssistant: (() -> Unit)? = null
 ) {
     var expanded by remember { mutableStateOf(false) }
     androidx.compose.foundation.layout.Box {
@@ -287,6 +288,12 @@ internal fun ReaderNotesMenu(
                 expanded = false
                 onOpenNotes()
             })
+            onOpenAssistant?.let {
+                DropdownMenuItem(text = { Text("AI 伴读") }, onClick = {
+                    expanded = false
+                    it()
+                })
+            }
         }
     }
 }

@@ -96,6 +96,8 @@ def build_executable(icon):
             "--collect-all", "clr_loader",
             "--collect-submodules", "zeroconf",
             "--collect-submodules", "qrcode",
+            "--collect-submodules", "pc_companion",
+            "--collect-submodules", "pc_server_internal",
             "--workpath", str(work / "work"), "--specpath", str(work), "--distpath", str(work / "dist"),
             str(COMPANION_DIR / "myreader_desktop.py"),
         ], cwd=work, check=True)

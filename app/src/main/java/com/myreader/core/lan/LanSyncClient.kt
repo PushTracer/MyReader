@@ -101,7 +101,6 @@ class LanSyncClient(
     private val libraryState = stats?.let { LanLibraryStateStore(context, database, it) }
     internal var metadataSyncStore: LanMetadataStore? = null
     private val syncLock = Mutex()
-    private val transferLocks = Array(32) { Mutex() }
     private val repoPrefs = context.getSharedPreferences("myreader_lan_repos", Context.MODE_PRIVATE)
 
     val localDeviceId: String = runCatching { repoPrefs.getString("local_device_id", null) }.getOrNull()
@@ -116,6 +115,10 @@ class LanSyncClient(
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
+
+    private val downloads = LanDownloadTransfer(client, fingerprints) { request, baseUrl ->
+        request.withPeerAuth(baseUrl)
+    }
 
     private val previewCacheDir: File
         get() = File(context.cacheDir, "lan_preview").apply { mkdirs() }
@@ -690,7 +693,7 @@ class LanSyncClient(
             val type = MediaType.fromWireName(remote.mediaType)
             val ext = LocalLibraryManager.defaultExtension(type)
             val dest = File(previewCacheDir, "preview_${remote.id}.$ext")
-            downloadUrlToFile(buildFileStreamUrl(baseUrl, remote.id), dest, remote.fileSizeBytes,
+            downloads.download(buildFileStreamUrl(baseUrl, remote.id), dest, remote.fileSizeBytes,
                 onProgress, remote.contentFingerprint)
             dest
         }
@@ -750,7 +753,7 @@ class LanSyncClient(
                 val ext = LocalLibraryManager.defaultExtension(type)
                 val localId = existing?.id ?: if (sameId == null) remote.id else UUID.randomUUID().toString()
                 val destFile = File(libraryManager.libraryDir, "$localId.$ext")
-                downloadUrlToFile(buildFileStreamUrl(baseUrl, remote.id), destFile, remote.fileSizeBytes,
+                downloads.download(buildFileStreamUrl(baseUrl, remote.id), destFile, remote.fileSizeBytes,
                     onProgress, remote.contentFingerprint)
 
                 val folder = remote.folderTag.ifBlank { "局域网同步" }
@@ -1215,86 +1218,4 @@ class LanSyncClient(
         } }
     }
 
-    private suspend fun downloadUrlToFile(
-        url: String,
-        destFile: File,
-        expectedTotal: Long,
-        onProgress: (Long, Long) -> Unit,
-        expectedFingerprint: String = ""
-    ) {
-        val transferContext = currentCoroutineContext()
-        val destination = destFile.absoluteFile
-        val lock = transferLocks[(destination.path.hashCode() and Int.MAX_VALUE) % transferLocks.size]
-        lock.withLock {
-        val stagingDir = File(destination.parentFile, ".transfers").apply { mkdirs() }
-        val key = MessageDigest.getInstance("SHA-256")
-            .digest("$url|${destination.name}|$expectedTotal|$expectedFingerprint".toByteArray())
-            .joinToString("") { "%02x".format(it) }
-        val resumable = expectedFingerprint.isNotEmpty() && expectedTotal > 0
-        val tempFile = if (resumable) File(stagingDir, "$key.part")
-            else File.createTempFile("lan-", ".part", stagingDir)
-        try {
-            if (expectedTotal > 0 && tempFile.length() >= expectedTotal) tempFile.delete()
-            val offset = tempFile.length()
-            val request = Request.Builder().url(url).withPeerAuth(url.substringBeforeLast("/api/file/"))
-                .header("Accept-Encoding", "identity")
-            if (offset > 0) request.header("Range", "bytes=$offset-")
-            val req = request.get().build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("下载失败 HTTP ${resp.code}")
-                val body = resp.body ?: error("空响应体")
-                val append = resp.code == 206 && offset > 0
-                val responseLength = body.contentLength()
-                val total = if (append) {
-                    val range = parseDownloadRange(resp.header("Content-Range"), offset, expectedTotal)
-                    if (range == null || responseLength >= 0 && responseLength != range - offset) {
-                        tempFile.delete()
-                        error("服务器返回的续传范围无效")
-                    }
-                    range
-                } else {
-                    check(resp.code == 200) { "服务器未返回完整文件" }
-                    if (expectedTotal > 0 && responseLength >= 0 && responseLength != expectedTotal) {
-                        tempFile.delete()
-                        error("对端文件大小已变化，请刷新目录")
-                    }
-                    if (expectedTotal > 0) expectedTotal else responseLength
-                }
-                var copied = if (append) offset else 0L
-                var lastReport = copied
-                if (copied > 0) onProgress(copied, total)
-                body.byteStream().use { input ->
-                    FileOutputStream(tempFile, append).use { out ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            transferContext.ensureActive()
-                            val size = input.read(buffer)
-                            if (size == -1) break
-                            check(total < 0 || copied + size <= total) { "下载超出预计文件大小" }
-                            out.write(buffer, 0, size)
-                            copied += size
-                            if (copied - lastReport >= 1024 * 1024 || copied == total) {
-                                onProgress(copied, total)
-                                lastReport = copied
-                            }
-                        }
-                    }
-                }
-                check(total < 0L || copied == total) { "下载文件大小不完整" }
-                if (copied != lastReport) onProgress(copied, total)
-            }
-            transferContext.ensureActive()
-            if (expectedFingerprint.isNotEmpty() && fingerprints.of(tempFile) != expectedFingerprint) {
-                tempFile.delete()
-                error("文件内容指纹校验失败，请刷新目录后重试")
-            }
-            Files.move(
-                tempFile.toPath(), destination.toPath(),
-                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING
-            )
-        } finally {
-            if (!resumable) tempFile.delete()
-        }
-        }
-    }
 }

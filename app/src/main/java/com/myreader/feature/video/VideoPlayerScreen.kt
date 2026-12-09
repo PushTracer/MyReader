@@ -124,6 +124,9 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
+import android.view.SurfaceView
+import androidx.compose.material.icons.rounded.PhotoCamera
+import com.myreader.feature.knowledge.saveVideoClipping
 import com.myreader.LocalIsInPiPMode
 import com.myreader.MainActivity
 import com.myreader.core.cloud.RemoteEncryptedStreamSpec
@@ -192,6 +195,8 @@ fun VideoPlayerScreen(
     var previewThumbBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var scrubPreviewPosMs by remember { mutableLongStateOf(-1L) }
     val scope = rememberCoroutineScope()
+    var videoSurface by remember { mutableStateOf<SurfaceView?>(null) }
+    var clipping by remember { mutableStateOf(false) }
 
     LaunchedEffect(isMiniWindow) {
         if (isMiniWindow) {
@@ -560,6 +565,7 @@ fun VideoPlayerScreen(
             },
             update = { pv ->
                 pv.player = exoPlayer
+                videoSurface = pv.videoSurfaceView as? SurfaceView
                 pv.resizeMode = resizeMode
                 pv.subtitleView?.apply {
                     setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, subtitleStyle.fontSizeSp)
@@ -806,6 +812,36 @@ fun VideoPlayerScreen(
                     }
                     IconButton(onClick = { showTracksSheet = true }) {
                         Icon(Icons.Rounded.Audiotrack, "音轨与字幕", tint = Color.White)
+                    }
+                    if (!item.isPrivate && persistLocalProgress && remoteStreamUrl.isNullOrBlank() &&
+                        remoteEncryptedStreamSpec == null
+                    ) {
+                        IconButton(enabled = !clipping, onClick = {
+                            val surface = videoSurface ?: return@IconButton
+                            val timestamp = exoPlayer.currentPosition.coerceAtLeast(0L)
+                            clipping = true
+                            scope.launch {
+                                try {
+                                    val frame = captureVideoFrame(surface)
+                                    try {
+                                        withContext(Dispatchers.IO) {
+                                            val current = database.libraryDao().getById(item.id)
+                                            check(current != null && !current.isPrivate)
+                                            saveVideoClipping(context, database.bookmarkDao(), current, timestamp, frame)
+                                        }
+                                    } finally {
+                                        frame.recycle()
+                                    }
+                                    Toast.makeText(context, "截图已保存到笔记中心", Toast.LENGTH_SHORT).show()
+                                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    Toast.makeText(context, "无法保存视频截图", Toast.LENGTH_SHORT).show()
+                                } finally {
+                                    clipping = false
+                                }
+                            }
+                        }) { Icon(Icons.Rounded.PhotoCamera, "保存当前画面到笔记中心", tint = Color.White) }
                     }
                     IconButton(onClick = {
                         abLoop = when {

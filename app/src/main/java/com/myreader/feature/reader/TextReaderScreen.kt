@@ -138,6 +138,9 @@ import com.myreader.core.storage.LibraryItemEntity
 import com.myreader.core.storage.ReaderDocument
 import kotlinx.coroutines.CancellationException
 import com.myreader.core.storage.MediaType
+import com.myreader.feature.knowledge.AssistantAction
+import com.myreader.feature.knowledge.ReadingAssistantDialog
+import com.myreader.feature.knowledge.recapIndices
 import com.myreader.core.storage.MyReaderDatabase
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -278,6 +281,7 @@ fun TextReaderScreen(
 
     // HUD & Panels
     var showHud by remember { mutableStateOf(true) }
+    var showAssistant by remember { mutableStateOf(false) }
     var showTocSheet by remember { mutableStateOf(false) }
     var showTabletTocRail by remember(isExpandedScreen) { mutableStateOf(false) }
     var showTypographySheet by remember { mutableStateOf(false) }
@@ -1306,6 +1310,38 @@ fun TextReaderScreen(
         }
     }
 
+    if (showAssistant && !item.isPrivate) {
+        ReadingAssistantDialog(
+            "AI 伴读",
+            AssistantAction.entries.filter { it != AssistantAction.NOTES },
+            { showAssistant = false }
+        ) { action, input ->
+            when (action) {
+                AssistantAction.DEFINE, AssistantAction.TRANSLATE -> input
+                AssistantAction.CHAPTER, AssistantAction.CHARACTERS -> chapterText.take(24_000)
+                AssistantAction.RECAP -> {
+                    val earlier = recapIndices(currentChapterIndex, chapters.size, limit = 12).map { index ->
+                        chapters[index].title.take(180) + "\n" + engine.loadChapterContent(index, purifyRules).takeLast(1500)
+                    }
+                    val pagesRead = if (horizontalPaging) {
+                        chapterPages.take(currentPageInChapter).joinToString("\n").takeLast(3500)
+                    } else ""
+                    (earlier + pagesRead).joinToString("\n\n")
+                }
+                AssistantAction.BOOK -> {
+                    val catalog = chapters.joinToString("\n") { it.title.take(100) }.take(5000)
+                    val samples = if (chapters.size <= 16) chapters.indices.toList()
+                    else List(16) { (chapters.lastIndex.toLong() * it / 15).toInt() }
+                    val excerpts = samples.map { index ->
+                        chapters[index].title.take(160) + "\n" + engine.loadChapterContent(index, purifyRules).take(950)
+                    }
+                    catalog + "\n\n" + excerpts.joinToString("\n\n")
+                }
+                AssistantAction.NOTES -> ""
+            }
+        }
+    }
+
     // Add Highlight + Note Dialog
     if (showAnnotateDialog) {
         val pagePreview = chapterPages.getOrNull(currentPageInChapter).orEmpty().take(48).replace('\n', ' ').trim()
@@ -1328,6 +1364,9 @@ fun TextReaderScreen(
                         label = { Text("批注笔记（可选）") },
                         maxLines = 3
                     )
+                    if (!item.isPrivate) {
+                        TextButton(onClick = { showAnnotateDialog = false; showAssistant = true }) { Text("AI 伴读") }
+                    }
                 }
             },
             confirmButton = {

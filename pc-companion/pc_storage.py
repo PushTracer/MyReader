@@ -27,6 +27,10 @@ CREATE TABLE IF NOT EXISTS bookmarks (
     row_id INTEGER PRIMARY KEY, item_id TEXT NOT NULL REFERENCES items(id), created_at INTEGER, payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS bookmarks_item_created ON bookmarks(item_id, created_at);
+CREATE TABLE IF NOT EXISTS desktop_notes (
+    item_id TEXT NOT NULL REFERENCES items(id), id TEXT NOT NULL, payload TEXT NOT NULL, image BLOB,
+    PRIMARY KEY (item_id, id)
+);
 CREATE TABLE IF NOT EXISTS novel_sources (
     id TEXT PRIMARY KEY, enabled INTEGER NOT NULL, source_type INTEGER NOT NULL, payload TEXT NOT NULL,
     sort_order INTEGER NOT NULL
@@ -307,6 +311,23 @@ class PcMetadataStore:
         assignments = ", ".join(f"{field}=NULL" for field in (*ITEM_FIELDS, "extra"))
         self.execute(f"UPDATE items SET {assignments} WHERE id=?", (item_id,))
         self.execute("DELETE FROM bookmarks WHERE item_id=?", (item_id,))
+        self.execute("DELETE FROM desktop_notes WHERE item_id=?", (item_id,))
+
+    def add_note(self, item_id, note, image):
+        self.execute("INSERT INTO desktop_notes VALUES (?, ?, ?, ?)", (item_id, note["id"], encode(note), image))
+
+    def desktop_notes(self):
+        grouped = {}
+        for item_id, payload in self.rows("SELECT item_id, payload FROM desktop_notes"):
+            grouped.setdefault(item_id, []).append(json.loads(payload))
+        return grouped
+
+    def note_image(self, item_id, note_id):
+        rows = self.rows("SELECT image FROM desktop_notes WHERE item_id=? AND id=?", (item_id, note_id))
+        return rows[0][0] if rows else None
+
+    def delete_note(self, item_id, note_id):
+        return bool(self.execute("DELETE FROM desktop_notes WHERE item_id=? AND id=?", (item_id, note_id)))
 
     def bookmarks(self, item_id):
         return [(row_id, json.loads(payload)) for row_id, payload in

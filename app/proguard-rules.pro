@@ -1,12 +1,13 @@
 -keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod
--keep class com.myreader.core.skin.** { *; }
--keep class com.myreader.core.cloud.** { *; }
--keep class com.myreader.core.lan.** { *; }
--keep class com.myreader.core.storage.** { *; }
--keep class com.myreader.feature.reader.scraper.** { *; }
--keep class com.myreader.feature.insights.** { *; }
+-keep,includedescriptorclasses class com.myreader.**$$serializer { *; }
+-keepclassmembers class com.myreader.** {
+    *** Companion;
+}
 -keepclassmembers class * {
     @kotlinx.serialization.Serializable <fields>;
+}
+-keep class * extends androidx.lifecycle.ViewModel {
+    public <init>(...);
 }
 -dontwarn org.jsoup.**
 -dontwarn javax.annotation.**

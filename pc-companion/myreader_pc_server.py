@@ -61,125 +61,106 @@ from pc_library_state import combined_stats, exchange_state
 from pc_remote_library import CACHE_LIMIT, RemoteLibraries
 from pc_watcher import WindowsDirectoryWatcher
 from pc_storage import DB_NAME, LEGACY_NAME, PcMetadataStore
-from pc_engines import (
-    _COMIC_ZIP_POOL, CHUNK_SIZE, LAN_IPV4_NETWORKS, LEGADO_DOWNLOAD_LIMIT, THUMB_DIR_NAME, VAULT_NAME,
-    ComicArchiveParser, DocxParser, ImageExifReader,
-    PcBackgroundTaskManager, PcLanPeerManager, PcPdfToolkit, PcReadingStats, PcRemotePreviewCache,
-    PcReverseBridgeManager, PcStorageAnalyzer, PcThumbnailManager, PcVideoTranscoder, PcWebNovelScraper,
-    PeerAddressForbidden, PptxParser, RemotePreviewTooLarge, TextBookParser, WebDownloadTooLarge,
-    atomic_json, copy_chunks, download_comic_to_cbz, fetch_legado_json, fetch_online_image,
-    is_in_vault, online_image_user_agent, parse_legado_sources, safe_filename, safe_path, source_identity,
-    source_type, staged_path,
+from pc_companion.assistant import ReadingAssistant
+from pc_companion.bridge import (
+    LAN_IPV4_NETWORKS,
+    PcRemotePreviewCache,
+    PcReverseBridgeManager,
+    PeerAddressForbidden,
+    RemotePreviewTooLarge,
 )
+from pc_companion.common import (
+    CHUNK_SIZE,
+    THUMB_DIR_NAME,
+    VAULT_NAME,
+    atomic_json,
+    copy_chunks,
+    is_in_vault,
+    safe_filename,
+    safe_path,
+    staged_path,
+)
+from pc_companion.discovery import (
+    LEGADO_DOWNLOAD_LIMIT,
+    PcWebNovelScraper,
+    WebDownloadTooLarge,
+    download_comic_to_cbz,
+    fetch_legado_json,
+    fetch_online_image,
+    online_image_user_agent,
+    parse_legado_sources,
+    source_identity,
+    source_type,
+)
+from pc_companion.lan import (
+    DISCOVERY_UDP_PORT,
+    EXCLUDED_IPV4_NETWORKS,
+    PcLanPeerManager,
+    _fix_firewall,
+    _firewall_rules_script,
+    _firewall_status,
+    _lan_broadcasts,
+    _local_ipv4_interfaces,
+    _pick_storage_folder,
+    _windows_powershell,
+    detect_local_ipv4s,
+    handshake_peer,
+)
+from pc_companion.notes import NotesMixin
+from pc_companion.readers import (
+    _COMIC_ZIP_POOL,
+    ComicArchiveParser,
+    DocxParser,
+    ImageExifReader,
+    PcPdfToolkit,
+    PcReadingStats,
+    PcVideoTranscoder,
+    PptxParser,
+    TextBookParser,
+)
+from pc_companion.server import (
+    DEFAULT_HTTP_PORT,
+    DEFAULT_STORAGE_DIR,
+    EXT_TO_MEDIA_TYPE,
+    MEDIA_TO_EXT,
+    STATIC_MIME,
+    TRANSFER_FOLDER,
+    EmbeddedServerHandle,
+    _is_myreader_server,
+    _storage_path,
+    configured_storage_dirs,
+    format_bytes,
+    launch_desktop_window,
+    main,
+    reveal_file,
+    start_embedded_server as _start_embedded_server,
+    start_udp_beacon,
+    storage_config_path,
+)
+from pc_companion.storage import PcStorageAnalyzer
+from pc_companion.tasks import PcBackgroundTaskManager
+from pc_companion.thumbnails import PcThumbnailManager
+from pc_companion.vault import ApiError, PcVault, RequestBody
 
-DEFAULT_HTTP_PORT = 18923
-DEFAULT_STORAGE_DIR = Path.home() / "MyReaderStorage"
-TRANSFER_FOLDER = "移动端转存"
-DISCOVERY_UDP_PORT = 18924
-EXCLUDED_IPV4_NETWORKS = tuple(ipaddress.IPv4Network(network) for network in (
-    "127.0.0.0/8", "169.254.0.0/16", "198.18.0.0/15",
-))
+
 STATIC_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static"
-STATIC_MIME = {
-    ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
-    ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
-    ".svg": "image/svg+xml", ".png": "image/png", ".wasm": "application/wasm",
-    ".woff2": "font/woff2",
-}
-
-EXT_TO_MEDIA_TYPE = {
-    ".pdf": "PDF",
-    ".jpg": "IMAGE", ".jpeg": "IMAGE", ".png": "IMAGE", ".webp": "IMAGE",
-    ".gif": "IMAGE", ".bmp": "IMAGE", ".heic": "IMAGE", ".heif": "IMAGE",
-    ".txt": "TEXT", ".md": "TEXT",
-    ".epub": "EPUB",
-    ".cbz": "COMIC", ".cbr": "COMIC", ".cb7": "COMIC", ".zip": "COMIC",
-    ".docx": "WORD",
-    ".pptx": "PPT",
-    ".mp4": "VIDEO", ".mkv": "VIDEO", ".webm": "VIDEO", ".mov": "VIDEO", ".avi": "VIDEO",
-    ".mp3": "AUDIO", ".m4b": "AUDIO", ".m4a": "AUDIO", ".ogg": "AUDIO",
-    ".wav": "AUDIO", ".flac": "AUDIO", ".aac": "AUDIO",
-}
-
-MEDIA_TO_EXT = {
-    "PDF": ".pdf", "VIDEO": ".mp4", "AUDIO": ".mp3", "TEXT": ".txt", "TXT": ".txt", "EPUB": ".epub",
-    "IMAGE": ".jpg", "WORD": ".docx", "DOCX": ".docx", "PPT": ".pptx", "PPTX": ".pptx",
-    "COMIC": ".cbz",
-}
 
 
 def now_ms():
     return int(time.time() * 1000)
 
 
+def start_embedded_server(*args, **kwargs):
+    return _start_embedded_server(*args, index_factory=PcLibraryIndex, handler_factory=make_handler, **kwargs)
+
+
 def public_item(item):
     return {key: value for key, value in item.items() if not key.startswith("_")}
 
 
-class ApiError(Exception):
-    def __init__(self, status, message):
-        super().__init__(message)
-        self.status = status
 
 
-class RequestBody:
-    def __init__(self, stream, size):
-        self.stream = stream
-        self.remaining = size
-
-    def read(self, size=-1):
-        data = self.stream.read(self.remaining if size < 0 else min(size, self.remaining))
-        self.remaining -= len(data)
-        return data
-
-
-def storage_config_path(override=None):
-    configured = override or os.environ.get("MYREADER_CONFIG_FILE")
-    if configured:
-        return Path(configured).expanduser().resolve()
-    if sys.platform == "win32":
-        return Path(os.environ.get("APPDATA", Path.home())) / "MyReader" / "config.json"
-    return Path.home() / ".config" / "myreader" / "config.json"
-
-
-def _storage_path(value):
-    if not isinstance(value, str) or not value.strip() or "\x00" in value:
-        raise ValueError("请输入有效的仓库路径")
-    path = Path(value.strip()).expanduser().absolute()
-    try:
-        resolved = path.resolve()
-    except RuntimeError as exc:
-        raise ValueError("无法解析仓库路径") from exc
-    if any(is_in_vault(candidate) or THUMB_DIR_NAME in (part.casefold() for part in candidate.parts)
-           for candidate in (path, resolved)):
-        raise ValueError("仓库位置不能设在保险箱或缩略图缓存内")
-    return resolved
-
-
-def configured_storage_dirs(storage_dirs=None, config_file=None):
-    if isinstance(storage_dirs, (str, os.PathLike)):
-        storage_dirs = [storage_dirs]
-    if storage_dirs:
-        return [Path(directory).expanduser() for directory in storage_dirs]
-    try:
-        config = json.loads(storage_config_path(config_file).read_text(encoding="utf-8"))
-        primary = _storage_path(config["primaryDir"])
-        if primary.is_dir():
-            extras = config.get("extraDirs", [])
-            dirs = [primary]
-            if isinstance(extras, list):
-                for extra in extras:
-                    with suppress(OSError, ValueError):
-                        path = _storage_path(extra)
-                        if path.is_dir():
-                            dirs.append(path)
-            return dirs
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
-        pass
-    return [DEFAULT_STORAGE_DIR]
-
-
-class PcLibraryIndex:
+class PcLibraryIndex(NotesMixin):
     SCAN_INTERVAL_SECONDS = 15.0
     RECONCILE_INTERVAL_SECONDS = 60.0
     PROGRESS_FIELDS = ("lastPosition", "totalUnits", "progress", "lastOpenedAt")
@@ -203,6 +184,7 @@ class PcLibraryIndex:
         self.device_name = device_name
         self.device_id = hashlib.sha256(f"{socket.gethostname()}:{self.primary_dir}".encode("utf-8")).hexdigest()[:32]
         self.config_file = storage_config_path(config_file)
+        self.assistant = ReadingAssistant(self.config_file)
         self.meta_file = self.primary_dir / DB_NAME
         self._lock = threading.RLock()
         self.events = EventHub()
@@ -1684,20 +1666,6 @@ class PcLibraryIndex:
         return [dict(bookmark, id=self._bookmark_id(item_id, bookmark, i))
                 for i, bookmark in enumerate(self.get_bookmarks(item_id))]
 
-    def all_notes(self):
-        with self._lock:
-            notes = []
-            for item_id, item in self._items_by_id.items():
-                for bookmark in self.get_desktop_bookmarks(item_id):
-                    notes.append({
-                        "itemId": item_id, "itemTitle": item["title"], "mediaType": item["mediaType"],
-                        "id": bookmark["id"], "label": bookmark.get("label", ""),
-                        "position": bookmark.get("position", 0), "excerpt": bookmark.get("excerpt", ""),
-                        "note": bookmark.get("note", ""), "createdAt": bookmark.get("createdAt", 0),
-                    })
-        notes.sort(key=lambda note: note["createdAt"] if type(note["createdAt"]) is int else 0, reverse=True)
-        return notes
-
     def notes_markdown(self):
         def escape(value):
             return re.sub(r"([\\`*_{}\[\]#!|~])", r"\\\1", html.escape(str(value), quote=False))
@@ -2190,428 +2158,6 @@ class PcLibraryIndex:
             item["contentFingerprint"] = content_fingerprint(path)
 
 
-class PcVault:
-    PREVIEW_TYPES = frozenset(("TEXT", "EPUB", "WORD", "PPT", "COMIC"))
-    PREVIEW_CHUNK_LIMIT = 1024 * 1024
-
-    def __init__(self, root):
-        self.root = root
-        self.directory = root / VAULT_NAME
-        self._lock = threading.RLock()
-        self._preview_lock = threading.RLock()
-        self._previews = {}
-        self._preview_generation = 0
-        self._closed = False
-
-    @staticmethod
-    def encrypted_meta(value):
-        if not isinstance(value, str) or not 40 <= len(value) <= 24576:
-            raise ValueError("Invalid encrypted vault metadata")
-        if len(base64.b64decode(value, validate=True)) < 29:
-            raise ValueError("Invalid encrypted vault metadata")
-        return {"title": "加密文件", "fileName": "", "encMeta": value}
-
-    def migrate_meta(self, updates):
-        if not isinstance(updates, list) or any(not isinstance(item, dict) for item in updates):
-            raise ValueError("Expected a list of encrypted metadata updates")
-        with self._lock:
-            items = self._items()
-            migrated = 0
-            for update in updates:
-                metadata = self.encrypted_meta(update.get("encMeta"))
-                item = items.get(update.get("id"))
-                if item is None or item.get("encMeta"):
-                    continue
-                for field in ("mediaType", "originalSize", "fileSizeBytes"):
-                    item.pop(field, None)
-                item.update(metadata)
-                migrated += 1
-            if migrated:
-                atomic_json(self._path("index.json"), items)
-        return {"ok": True, "migrated": migrated}
-
-    def create_preview(self, stream, size, media, file_name, total):
-        if media not in self.PREVIEW_TYPES or total < size:
-            raise ValueError("Invalid preview metadata")
-        suffix = Path(file_name).suffix.lower()
-        if media == "TEXT" and suffix in (".log", ".json", ".csv"):
-            suffix = ".txt"
-        if EXT_TO_MEDIA_TYPE.get(suffix) != media:
-            raise ValueError("File name does not match the preview media type")
-        with self._preview_lock:
-            generation = self._preview_generation
-        directory = tempfile.TemporaryDirectory(prefix="myreader-vault-preview-")
-        try:
-            path = Path(directory.name) / ("preview" + suffix)
-            with path.open("wb") as output:
-                copy_chunks(stream, output, size)
-            with self._preview_lock:
-                if self._closed or generation != self._preview_generation:
-                    raise ApiError(409, "Vault preview session was locked")
-                session_id = secrets.token_urlsafe(24)
-                self._previews[session_id] = (directory, path, media, total)
-        except BaseException:
-            directory.cleanup()
-            raise
-        return session_id
-
-    def append_preview(self, session_id, offset, data):
-        with self._preview_lock:
-            _, path, _, total = self._previews[session_id]
-            if offset < 0 or path.stat().st_size != offset or offset + len(data) > total:
-                raise ApiError(409, "Invalid preview upload offset")
-            with path.open("r+b") as output:
-                output.seek(offset)
-                try:
-                    output.write(data)
-                    output.flush()
-                except OSError:
-                    output.truncate(offset)
-                    raise
-
-    @contextmanager
-    def preview(self, session_id):
-        with self._preview_lock:
-            _, path, media, total = self._previews[session_id]
-            if path.stat().st_size != total:
-                raise ApiError(409, "Vault preview upload is incomplete")
-            yield path, media
-
-    def delete_preview(self, session_id):
-        with self._preview_lock:
-            if (entry := self._previews.pop(session_id, None)) is not None:
-                entry[0].cleanup()
-
-    def clear_previews(self):
-        with self._preview_lock:
-            self._preview_generation += 1
-            for session_id in tuple(self._previews):
-                self.delete_preview(session_id)
-
-    def close(self):
-        with self._preview_lock:
-            self._closed = True
-            self.clear_previews()
-
-    def _path(self, name, create=False):
-        path = self.directory / name
-        if not safe_path(path, self.root):
-            raise ApiError(409, "Vault storage path is unsafe")
-        if create:
-            self.directory.mkdir(mode=0o700, exist_ok=True)
-        return path
-
-    @staticmethod
-    def _load(path, default):
-        try:
-            with path.open(encoding="utf-8") as stream:
-                return json.load(stream)
-        except FileNotFoundError:
-            return default
-
-    def config(self, patch=None):
-        with self._lock:
-            path = self._path("config.json", create=patch is not None)
-            data = self._load(path, {})
-            if patch is not None:
-                self._validate_config(patch)
-                data.update(patch)
-                atomic_json(path, data)
-            initialized = data.get("initialized", data.get("configured", bool(data)))
-            return dict(data, initialized=initialized, configured=data.get("configured", initialized))
-
-    @classmethod
-    def _validate_config(cls, value):
-        if isinstance(value, dict):
-            for key, field in value.items():
-                normalized = re.sub(r"[^a-z]", "", key.lower())
-                if re.fullmatch(r"(?:real|decoy|master|encryption|raw|plaintext)?(?:pin|password|passphrase|key)"
-                                r"(?:b64|base64|hex)?", normalized):
-                    raise ValueError("Vault configuration accepts salts, verifiers and encrypted keys")
-                cls._validate_config(field)
-        elif isinstance(value, list):
-            for field in value:
-                cls._validate_config(field)
-
-    def _items(self):
-        return self._load(self._path("index.json"), {})
-
-    def items(self, decoy):
-        with self._lock:
-            return sorted((item for item in self._items().values() if item["isDecoy"] == decoy),
-                          key=lambda item: item["createdAt"], reverse=True)
-
-    def upload(self, stream, size, metadata):
-        item_id = uuid.uuid4().hex
-        blob = self._path(item_id + ".blob", create=True)
-        with staged_path(self.directory) as temp:
-            with temp.open("wb") as output:
-                copy_chunks(stream, output, size)
-            with self._lock:
-                items = self._items()
-                item = dict(metadata, id=item_id, encryptedSize=size, encryptedSizeBytes=size,
-                            hasThumb=False, createdAt=now_ms())
-                items[item_id] = item
-                temp.replace(blob)
-                try:
-                    atomic_json(self._path("index.json"), items)
-                except Exception:
-                    blob.unlink(missing_ok=True)
-                    raise
-                return item
-
-    def thumbnail(self, item_id, stream, size):
-        with self._lock:
-            self._item(item_id)
-        with staged_path(self.directory) as temp:
-            with temp.open("wb") as output:
-                copy_chunks(stream, output, size)
-            with self._lock:
-                items = self._items()
-                item = self._item(item_id, items)
-                path = self._path(item_id + ".thumb")
-                if item["hasThumb"]:
-                    temp.replace(path)
-                else:
-                    item["hasThumb"] = True
-                    temp.replace(path)
-                    try:
-                        atomic_json(self._path("index.json"), items)
-                    except Exception:
-                        path.unlink(missing_ok=True)
-                        raise
-        return {"ok": True}
-
-    def _item(self, item_id, items=None):
-        if not re.fullmatch("[a-f0-9]{32}", item_id):
-            raise ApiError(404, "Vault item not found")
-        item = (self._items() if items is None else items).get(item_id)
-        if item is None:
-            raise ApiError(404, "Vault item not found")
-        return item
-
-    def open(self, item_id, kind):
-        with self._lock:
-            item = self._item(item_id)
-            if kind == "thumb" and not item["hasThumb"]:
-                raise ApiError(404, "Thumbnail not found")
-            path = self._path(f"{item_id}.{kind}")
-            return path, path.open("rb")
-
-    def delete(self, item_id):
-        with self._lock, ExitStack() as stack:
-            items = self._items()
-            self._item(item_id, items)
-            moved = []
-            try:
-                for ext in ("blob", "thumb"):
-                    path = self._path(f"{item_id}.{ext}")
-                    if path.exists():
-                        backup = stack.enter_context(staged_path(self.directory))
-                        path.replace(backup)
-                        moved.append((path, backup))
-                del items[item_id]
-                atomic_json(self._path("index.json"), items)
-            except Exception:
-                for path, backup in reversed(moved):
-                    backup.replace(path)
-                raise
-
-
-def _local_ipv4_interfaces():
-    if sys.platform == "win32":
-        # GetIpAddrTable gives the actual interface masks, including campus /16 networks.
-        get_table = ctypes.WinDLL("iphlpapi").GetIpAddrTable
-        size = ctypes.c_uint32()
-        if get_table(None, ctypes.byref(size), False) != 122:  # ERROR_INSUFFICIENT_BUFFER
-            return {}
-        table = ctypes.create_string_buffer(size.value)
-        if get_table(table, ctypes.byref(size), False):
-            return {}
-        count = ctypes.c_uint32.from_buffer(table).value
-        return {socket.inet_ntoa(address): socket.inet_ntoa(mask)
-                for address, _, mask, _, _, _, flags in struct.iter_unpack("=4sI4sIIHH", table[4:4 + count * 24])
-                if not flags & 0x8}  # MIB_IPADDR_DISCONNECTED
-    if shutil.which("ip"):
-        command = ["ip", "-o", "-4", "address", "show", "up"]
-        pattern = r"\binet ([\d.]+)/(\d+)\b"
-    elif shutil.which("ifconfig"):
-        command = ["ifconfig", "-a"]
-        pattern = r"\binet ([\d.]+) +netmask (0x[0-9a-f]+|[\d.]+)"
-    else:
-        return {}
-    try:
-        output = subprocess.check_output(command, text=True, errors="replace", stderr=subprocess.DEVNULL, timeout=1)
-    except (OSError, subprocess.SubprocessError):
-        return {}
-    return {ip: str(ipaddress.IPv4Address(int(mask, 16))) if mask.startswith("0x") else mask
-            for ip, mask in re.findall(pattern, output)}
-
-
-def detect_local_ipv4s() -> list[str]:
-    interfaces = _local_ipv4_interfaces()
-    ips = set(interfaces)
-    default_ip = None
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(("8.8.8.8", 80))
-            default_ip = sock.getsockname()[0]
-            ips.add(default_ip)
-    except OSError:
-        pass
-    try:
-        ips.update(info[4][0] for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET))
-    except OSError:
-        pass
-    addresses = [ipaddress.IPv4Address(ip) for ip in ips]
-    addresses = [ip for ip in addresses if not (
-        ip.is_unspecified or ip.is_multicast or ip.is_reserved or any(ip in net for net in EXCLUDED_IPV4_NETWORKS)
-    )]
-    return [str(ip) for ip in sorted(addresses, key=lambda ip: (
-        not any(ip in net for net in LAN_IPV4_NETWORKS), str(ip) != default_ip, str(ip) not in interfaces, ip,
-    ))]
-
-
-def _lan_broadcasts(ips):
-    masks = _local_ipv4_interfaces()
-    destinations = {"255.255.255.255": None}
-    for ip in ips:
-        try:
-            network = ipaddress.IPv4Network((ip, masks.get(ip, "24")), strict=False)
-            if network.prefixlen < 31:
-                destinations.setdefault(str(network.broadcast_address), ip)
-        except ValueError:
-            continue
-    return destinations.items()
-
-
-def handshake_peer(host, port, local_port, index, *, pairing_code=None, connect=False):
-    payload = dict(index.lan_device_info(), port=local_port,
-                   candidateUrls=[f"http://{ip}:{local_port}" for ip in detect_local_ipv4s()])
-    return index.lan.handshake_peer(host, port, local_port, payload, pairing_code=pairing_code, connect=connect)
-
-
-def _windows_powershell(script, *, timeout, sta=False):
-    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-    executable = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    return subprocess.run([str(executable), "-NoProfile", "-NonInteractive", *(["-STA"] if sta else []),
-                           "-EncodedCommand", encoded],
-                          capture_output=True, encoding="utf-8", errors="replace", timeout=timeout,
-                          creationflags=subprocess.CREATE_NO_WINDOW)
-
-
-def _pick_storage_folder():
-    if sys.platform != "win32":
-        raise ApiError(501, "请直接输入本机文件夹路径")
-    script = """
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-Add-Type -AssemblyName System.Windows.Forms
-$owner = New-Object System.Windows.Forms.Form
-$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-try {
-    $owner.TopMost = $true
-    $owner.ShowInTaskbar = $false
-    $owner.Opacity = 0
-    $owner.Show()
-    $dialog.Description = 'MyReader'
-    $dialog.ShowNewFolderButton = $true
-    if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
-        [Console]::WriteLine($dialog.SelectedPath)
-    }
-} finally {
-    $dialog.Dispose()
-    $owner.Dispose()
-}
-"""
-    try:
-        result = _windows_powershell(script, timeout=120, sta=True)
-    except subprocess.TimeoutExpired as exc:
-        raise ApiError(504, "选择文件夹超时，请重试或直接输入路径") from exc
-    if result.returncode:
-        raise ApiError(500, "无法打开文件夹选择窗口，请直接输入路径")
-    path = result.stdout.strip()
-    return {"ok": True, "path": path, "cancelled": not path}
-
-
-def _firewall_rules_script(port):
-    return f"""
-function Test-MyReaderRule($name, $protocol, $port) {{
-    foreach ($rule in @(Get-NetFirewallRule -PolicyStore ActiveStore -DisplayName $name -ErrorAction SilentlyContinue)) {{
-        if ($rule.Enabled -ne 'True' -or $rule.Direction -ne 'Inbound' -or $rule.Action -ne 'Allow' -or $rule.Profile -ne 'Any') {{ continue }}
-        $filter = $rule | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
-        if ($filter.Protocol -eq $protocol -and $filter.LocalPort -eq [string]$port) {{ return $true }}
-    }}
-    return $false
-}}
-$tcpName = 'MyReader Desktop Port {port}'
-$udpName = 'MyReader Desktop Discovery {DISCOVERY_UDP_PORT}'
-"""
-
-
-def _firewall_status(port):
-    if sys.platform != "win32":
-        return {"supported": False}
-    script = _firewall_rules_script(port) + f"""
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$profiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object {{ [string]$_.NetworkCategory }} | Sort-Object -Unique)
-@{{profiles=$profiles; tcpAllowed=(Test-MyReaderRule $tcpName TCP {port}); udpAllowed=(Test-MyReaderRule $udpName UDP {DISCOVERY_UDP_PORT})}} | ConvertTo-Json -Compress
-"""
-    try:
-        result = _windows_powershell(script, timeout=6)
-        if result.returncode == 0:
-            return dict(json.loads(result.stdout), supported=True)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        pass
-    return {"supported": True}
-
-
-def _fix_firewall(port):
-    if sys.platform != "win32":
-        return {"ok": False, "message": "一键放行防火墙端口仅适用于 Windows"}
-    rules = _firewall_rules_script(port)
-    test = f"(Test-MyReaderRule $tcpName TCP {port}) -and (Test-MyReaderRule $udpName UDP {DISCOVERY_UDP_PORT})"
-    add_rules = rules + rf"""
-if (-not (Test-MyReaderRule $tcpName TCP {port})) {{
-    & "$env:SystemRoot\System32\netsh.exe" advfirewall firewall add rule "name=$tcpName" dir=in action=allow protocol=TCP localport={port} profile=any remoteip=localsubnet | Out-Null
-    if ($LASTEXITCODE -ne 0) {{ exit 1 }}
-}}
-if (-not (Test-MyReaderRule $udpName UDP {DISCOVERY_UDP_PORT})) {{
-    & "$env:SystemRoot\System32\netsh.exe" advfirewall firewall add rule "name=$udpName" dir=in action=allow protocol=UDP localport={DISCOVERY_UDP_PORT} profile=any remoteip=localsubnet | Out-Null
-    if ($LASTEXITCODE -ne 0) {{ exit 1 }}
-}}
-if ({test}) {{ exit 0 }}
-exit 1
-"""
-    encoded = base64.b64encode(add_rules.encode("utf-16-le")).decode("ascii")
-    script = rules + f"""
-if ({test}) {{ exit 0 }}
-try {{
-    $exe = (Get-Process -Id $PID).Path
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-    $options = @{{FilePath=$exe; ArgumentList=@('-NoProfile', '-NonInteractive', '-EncodedCommand', '{encoded}'); WindowStyle='Hidden'; Wait=$true; PassThru=$true; ErrorAction='Stop'}}
-    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {{ $options.Verb = 'RunAs' }}
-    $process = Start-Process @options
-    exit $process.ExitCode
-}} catch {{ exit 1 }}
-"""
-    try:
-        if _windows_powershell(script, timeout=120).returncode == 0:
-            return {"ok": True, "message": f"已放行本地子网入站 TCP {port} 和 UDP {DISCOVERY_UDP_PORT}"}
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return {"ok": False, "message": "防火墙规则未能全部启用，请确认 Windows 管理员授权与防火墙策略"}
-
-
-def format_bytes(size: int) -> str:
-    if size < 1024:
-        return f"{size} B"
-    for unit in ("KB", "MB", "GB", "TB"):
-        size /= 1024.0
-        if size < 1024.0:
-            return f"{size:.1f} {unit}"
-    return f"{size:.2f} PB"
 
 
 def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
@@ -2736,6 +2282,17 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                     and re.fullmatch(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?", host) is not None
                     and self.headers.get("Sec-Fetch-Site", "").lower() in ("", "none", "same-origin")
                     and (origin is None or origin.lower() == f"http://{host}"))
+
+        def _assistant_browser(self):
+            self._loopback_browser()
+            origin = self.headers.get("Origin", "").lower()
+            expected = f'http://{self.headers.get("Host", "").lower()}'
+            fetch_site = self.headers.get("Sec-Fetch-Site", "").lower()
+            if (self.headers.get("X-MyReader-Bridge") is not None
+                    or self.headers.get("X-MyReader-Token") is not None
+                    or self.headers.get("Authorization") is not None
+                    or (origin != expected and (self.command == "POST" or fetch_site != "same-origin"))):
+                raise ApiError(403, "Open assistant settings from the same-origin desktop UI")
 
         def _lan_token(self):
             authorization = self.headers.get("Authorization", "").split()
@@ -2879,6 +2436,8 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                             raise ApiError(404, "File not found")
                     except OSError as exc:
                         raise ApiError(409, "File could not be deleted") from exc
+                case ("notes", item_id, note_id):
+                    index.delete_desktop_note(item_id, note_id)
                 case ("bookmarks", item_id, bookmark_id):
                     index.delete_bookmark(item_id, bookmark_id)
                 case ("vault", "item", item_id):
@@ -2950,9 +2509,27 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                     return
                 case ("stats",):
                     result = index.reading_stats()
+                case ("assistant", "settings"):
+                    self._assistant_browser()
+                    result = index.assistant.settings()
                 case ("notes", "all"):
-                    notes = index.all_notes()
+                    notes = index.all_notes(book=query.get("book", ""), tag=query.get("tag", ""), text=query.get("text", ""))
                     result = {"notes": notes, "totalCount": len(notes)}
+                case ("notes", "archive.zip"):
+                    archive, size = index.notes_archive(book=query.get("book", ""), tag=query.get("tag", ""),
+                                                        text=query.get("text", ""))
+                    with archive:
+                        self._send_content_headers(200, "application/zip", size, cache="no-store",
+                                                   disposition='attachment; filename="MyReader_Notes.zip"')
+                        if not head_only:
+                            shutil.copyfileobj(archive, self.wfile, 128 * 1024)
+                    return
+                case ("notes", item_id, note_id, "image"):
+                    data = index.note_image(item_id, note_id)
+                    self._send_content_headers(200, "image/jpeg", len(data), cache="no-store")
+                    if not head_only:
+                        self.wfile.write(data)
+                    return
                 case ("notes", "export.md"):
                     body = index.notes_markdown().encode("utf-8")
                     self._send_content_headers(200, "text/markdown; charset=utf-8", len(body), cache="no-store",
@@ -3368,6 +2945,16 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                 self._authorize_lan()
             elif path != "/api/handshake":
                 self._loopback_browser()
+            if parts in (("assistant", "ask"), ("assistant", "settings")):
+                self._assistant_browser()
+                if self.headers.get_content_type() != "application/json":
+                    raise ApiError(415, "Use application/json")
+                if parts[1] == "settings":
+                    result = index.assistant.settings(self._json_body(16 * 1024))
+                else:
+                    result = index.assistant.ask(self._json_body(96 * 1024), index)
+                self._send_json(200, result)
+                return
             if (parts in (("storage", "pick-folder"), ("storage", "relocate"), ("tasks", "clear"))
                     or (len(parts) == 3 and parts[0] == "tasks" and parts[2] == "cancel")):
                 self._post_desktop(parts)
@@ -3436,6 +3023,8 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                     result = index.create_folder(self._json_body().get("name"))
                 case ("remote-libraries", action):
                     result = index.remote_library_action(action, self._json_body())
+                case ("notes", item_id):
+                    result = index.add_desktop_note(item_id, self._json_body(1450 * 1024))
                 case ("bookmarks", item_id):
                     result = index.add_bookmark(item_id, self._json_body())
                 case ("stats", "session"):
@@ -4223,226 +3812,6 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
     return MyReaderPcHandler
 
 
-def start_udp_beacon(index: PcLibraryIndex, port: int, stop_event: threading.Event):
-    def loop():
-        while not stop_event.is_set():
-            if index.sharing_paused.is_set():
-                stop_event.wait(2.2)
-                continue
-            payload = json.dumps({
-                "app": "MyReaderLAN", "deviceName": index.device_name, "deviceId": index.device_id,
-                "port": port, "itemCount": index.library_version()["itemCount"], "isPcHost": True,
-            }, ensure_ascii=False).encode("utf-8")
-            for destination, source in _lan_broadcasts(detect_local_ipv4s()):
-                try:
-                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                        if source:
-                            sock.bind((source, 0))
-                        sock.sendto(payload, (destination, DISCOVERY_UDP_PORT))
-                except OSError:
-                    pass
-            stop_event.wait(2.2)
-
-    t = threading.Thread(target=loop, daemon=True, name="MyReader beacon")
-    t.start()
-    return t
-
-
-class EmbeddedServerHandle:
-    def __init__(self, port, index=None, cleanup=None, *, enable_beacon=False):
-        self.port = port
-        self.url = f"http://127.0.0.1:{port}"
-        self.index = index  # An attached server owns its own index and lifecycle.
-        self._cleanup = cleanup
-        self._lock = threading.Lock()
-        self._enable_beacon = enable_beacon
-
-    def set_sharing_paused(self, paused):
-        with self._lock:
-            if self.index is None or self._cleanup is None:
-                return
-            if paused and not self.index.sharing_paused.is_set():
-                self.index.sharing_paused.set()
-                if self.index._dnssd is not None:
-                    self.index._dnssd.close()
-                    self.index._dnssd = None
-            elif not paused and self.index.sharing_paused.is_set():
-                self.index.sharing_paused.clear()
-                if self._enable_beacon:
-                    self.index.start_dns_sd(self.port)
-
-    def stop(self):
-        with self._lock:
-            if self._cleanup is not None:
-                self._cleanup.close()
-                self._cleanup = None
-
-
-def _is_myreader_server(port):
-    connection = HTTPConnection("127.0.0.1", port, timeout=1)
-    try:
-        connection.request("GET", "/api/info")
-        with connection.getresponse() as response:
-            if response.status == 200:
-                info = json.loads(response.read(65536))
-                return isinstance(info, dict) and info.get("isPcHost") is True
-    except (OSError, HTTPException, ValueError):
-        pass
-    finally:
-        connection.close()
-    return False
-
-
-def start_embedded_server(storage_dirs=None, port=DEFAULT_HTTP_PORT, device_name=None, enable_beacon=True, *, config_file=None):
-    """Start a LAN-capable HTTP server, or attach to a MyReader already on port."""
-    dirs = configured_storage_dirs(storage_dirs, config_file)
-    if device_name is None:
-        device_name = f"PC · {socket.gethostname()}"
-
-    try:
-        server = EmbeddedHTTPServer(("0.0.0.0", port), None)
-    except OSError as exc:
-        # An exclusive Windows listener or reserved port can report WSAEACCES.
-        if not port or (exc.errno != errno.EADDRINUSE and getattr(exc, "winerror", None) not in (10013, 10048)):
-            raise
-        if _is_myreader_server(port):
-            return EmbeddedServerHandle(port)
-        server = EmbeddedHTTPServer(("0.0.0.0", 0), None)
-
-    with ExitStack() as cleanup:
-        index_cleanup = cleanup.enter_context(ExitStack())
-        cleanup.callback(server.server_close)
-        bound_port = server.server_port
-        index = PcLibraryIndex(dirs[0], dirs[1:], device_name, config_file=config_file)
-        index_cleanup.callback(index.close)
-        server.RequestHandlerClass = make_handler(index, bound_port)
-        try:
-            index.lan.start()
-        except OSError as exc:
-            print(f"UDP discovery listener unavailable: {exc}")
-
-        if enable_beacon:
-            index.start_dns_sd(bound_port)
-            stop_event = threading.Event()
-            beacon = start_udp_beacon(index, bound_port, stop_event)
-            index_cleanup.callback(beacon.join)
-            index_cleanup.callback(stop_event.set)
-
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1},
-                                  daemon=True, name="MyReader HTTP server")
-        thread.start()
-        cleanup.callback(thread.join)
-        cleanup.callback(server.shutdown)
-        index.start_index_refresh()
-        index.start_peer_handshakes(bound_port)
-        index.start_lan_sync()
-        index.start_subscriptions()
-        return EmbeddedServerHandle(bound_port, index, cleanup.pop_all(), enable_beacon=enable_beacon)
-
-
-def reveal_file(path):
-    if sys.platform == "win32":
-        command = ["explorer.exe", f"/select,{path}"]
-    elif sys.platform == "darwin":
-        command = ["open", "-R", str(path)]
-    else:
-        command = ["xdg-open", str(path.parent)]
-    try:
-        subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return True
-    except OSError:
-        return False
-
-
-def launch_desktop_window(url, *, browser_profile=None, on_default_browser=None):
-    candidates = [
-        "msedge", "microsoft-edge", "microsoft-edge-stable", "chrome",
-        "google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
-    ]
-    if sys.platform == "win32":
-        for variable in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
-            if directory := os.environ.get(variable):
-                candidates.extend(str(Path(directory) / browser) for browser in (
-                    "Microsoft/Edge/Application/msedge.exe", "Google/Chrome/Application/chrome.exe",
-                ))
-    elif sys.platform == "darwin":
-        for directory in (Path("/Applications"), Path.home() / "Applications"):
-            candidates.extend(str(directory / bundle) for bundle in (
-                "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-                "Google Chrome.app/Contents/MacOS/Google Chrome",
-            ))
-    for candidate in candidates:
-        executable = shutil.which(candidate)
-        if executable:
-            command = [executable, f"--app={url}", "--window-size=1380,880"]
-            if browser_profile is not None:
-                command.extend([f"--user-data-dir={browser_profile}", "--disable-background-mode",
-                                "--no-first-run", "--no-default-browser-check"])
-            try:
-                process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except OSError:
-                continue
-            if browser_profile is None or process.wait() == 0:
-                return True
-    opened = webbrowser.open(url)
-    if opened and on_default_browser is not None:
-        on_default_browser()
-    return opened
-
-
-def main():
-    parser = argparse.ArgumentParser(description="MyReader PC Companion Storage & Live Streaming Server")
-    parser.add_argument("--dir", action="append", default=[], help="Storage folder(s) to serve (can specify multiple)")
-    parser.add_argument("--port", type=int, default=DEFAULT_HTTP_PORT, help=f"HTTP port (default {DEFAULT_HTTP_PORT})")
-    parser.add_argument("--name", default=f"PC · {socket.gethostname()}", help="Display name shown on Android MyReader")
-    parser.add_argument("--no-beacon", action="store_true", help="Disable UDP auto-discovery broadcast")
-    parser.add_argument("--app", action="store_true", help="Open the desktop app window")
-    args = parser.parse_args()
-
-    dirs = configured_storage_dirs(args.dir)
-    index = PcLibraryIndex(dirs[0], dirs[1:], args.name)
-
-    server = EmbeddedHTTPServer(("0.0.0.0", args.port), make_handler(index, args.port))
-    bound_port = server.server_address[1]
-    stop_event = threading.Event()
-    try:
-        index.lan.start()
-    except OSError as exc:
-        print(f"UDP discovery listener unavailable: {exc}")
-    beacon = None
-    if not args.no_beacon:
-        index.start_dns_sd(bound_port)
-        beacon = start_udp_beacon(index, bound_port, stop_event)
-
-    free_b, total_b = index.disk_usage()
-    print("=" * 64)
-    print(f"  MyReader PC Companion Storage Server ({args.name})")
-    print(f"  Storage Root : {index.primary_dir}")
-    print(f"  Free Space   : {format_bytes(free_b)} / {format_bytes(total_b)}")
-    print(f"  Indexed Items: {len(index.catalog_dtos())}")
-    for ip in detect_local_ipv4s():
-        print(f"  LAN Address  : http://{ip}:{bound_port}")
-    print("=" * 64)
-    print("Press Ctrl+C to stop.")
-    if args.app:
-        threading.Thread(target=launch_desktop_window, args=(f"http://127.0.0.1:{bound_port}",),
-                         daemon=True, name="MyReader app window").start()
-
-    try:
-        index.start_index_refresh()
-        index.start_peer_handshakes(bound_port)
-        index.start_lan_sync()
-        index.start_subscriptions()
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nStopping MyReader PC Companion Server...")
-    finally:
-        stop_event.set()
-        server.server_close()
-        if beacon:
-            beacon.join()
-        index.close()
 
 
 if __name__ == "__main__":

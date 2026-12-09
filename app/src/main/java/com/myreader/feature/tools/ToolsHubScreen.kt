@@ -81,7 +81,8 @@ fun ToolsHubScreen(
     onOpenStorageSense: () -> Unit,
     onOpenPrivacyVault: () -> Unit,
     onOpenLanSync: () -> Unit,
-    onOpenGitHubSync: () -> Unit
+    onOpenGitHubSync: () -> Unit,
+    onOpenNotebook: () -> Unit = {}
 ) {
     val cols = if (isExpandedScreen) 2 else 1
     val vaultConfigured = remember { vaultManager.isPinConfigured() }
@@ -153,6 +154,12 @@ fun ToolsHubScreen(
                         )
                     }
                 }
+            }
+        }
+
+        item(span = { GridItemSpan(cols) }) {
+            androidx.compose.material3.OutlinedButton(onClick = onOpenNotebook) {
+                Text("笔记中心")
             }
         }
 

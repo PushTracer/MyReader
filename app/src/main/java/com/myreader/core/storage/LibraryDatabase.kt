@@ -231,6 +231,20 @@ interface BookmarkDao {
     """)
     suspend fun getNotebookSnapshot(): List<BookmarkEntity>
 
+    @Query("""
+        SELECT b.* FROM bookmarks b JOIN library_items item ON item.id = b.itemId
+        WHERE item.isPrivate = 0 AND b.excerpt NOT GLOB 'myreader:ink:1:gcm:*'
+        ORDER BY b.createdAt DESC
+    """)
+    fun observePublicClippings(): Flow<List<BookmarkEntity>>
+
+    @Query("""
+        UPDATE bookmarks SET note = :note WHERE id = :id AND EXISTS (
+            SELECT 1 FROM library_items item WHERE item.id = bookmarks.itemId AND item.isPrivate = 0
+        )
+    """)
+    suspend fun updatePublicNote(id: Long, note: String)
+
     @Query("SELECT * FROM bookmarks WHERE itemId = :itemId ORDER BY createdAt DESC")
     suspend fun getForItemSnapshot(itemId: String): List<BookmarkEntity>
 

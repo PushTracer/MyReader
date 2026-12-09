@@ -1,87 +1,14 @@
+import { bindSelectionButton, openReaderAssistant, selectedText } from './modules/assistant.mjs';
+import { assToVtt } from './modules/media_helpers.mjs';
+import { captureVideoFrame, openNoteEditor, videoTimestamp } from './modules/notes.mjs';
+import { NOVEL_PALETTES, escHtml, proxyParams, paginateChapterText } from './modules/text_pagination.mjs';
+
 /**
  * MyReader Desktop · 120Hz Horizontal Swipe Engine & Multi-Format Readers
  * Supports: TXT/EPUB (Horizontal Paginated + Scroll), PDF (Canvas Swipe + Native),
  * Image Gallery, PPTX Presentation, DOCX Reader/Editor, Video Player (Range 206 + PiP + 2x).
  */
-window.MyReaderReaders = (() => {
-  const NOVEL_PALETTES = [
-    { name: '跟随皮肤', bg: null, fg: null },
-    { name: '宣纸暖白', bg: '#f6f1e6', fg: '#26211b' },
-    { name: '护眼豆沙', bg: '#e3eddf', fg: '#1f2e22' },
-    { name: '羊皮古卷', bg: '#ede0c8', fg: '#2f2316' },
-    { name: '柔黑夜读', bg: '#111318', fg: '#d5dae3' }
-  ];
-
-  function escHtml(str) {
-    return String(str ?? '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
-  }
-
-  function proxyParams(peer, itemId, extra = {}) {
-    const p = new URLSearchParams({ host: peer.host, port: String(peer.port), itemId: String(itemId) });
-    if (peer.deviceId) p.set('deviceId', peer.deviceId);
-    for (const [k, v] of Object.entries(extra)) {
-      if (v !== undefined && v !== null) p.set(k, String(v));
-    }
-    return p.toString();
-  }
-
-  /**
-   * Paginates a chapter cleanly on paragraph / sentence boundaries for horizontal swipe reading.
-   */
-  function paginateChapterText(title, body, budgetChars) {
-    const safeBudget = Math.max(180, Math.min(3600, budgetChars || 900));
-    const cleanBody = String(body || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
-    if (!cleanBody) {
-      return [title ? `${title}\n\n（本章暂无内容）` : '（本章暂无内容）'];
-    }
-    const fullText = title ? `${title}\n\n${cleanBody}` : cleanBody;
-    if (fullText.length <= safeBudget) return [fullText];
-
-    const pages = [];
-    let cursor = 0;
-    const total = fullText.length;
-
-    while (cursor < total) {
-      while (cursor < total && fullText[cursor] === '\n') cursor++;
-      if (cursor >= total) break;
-
-      let idx = cursor;
-      let units = 0;
-      let lastNl = -1;
-      let lastSent = -1;
-      let lastSpace = -1;
-
-      while (idx < total && units < safeBudget) {
-        const ch = fullText[idx];
-        const code = fullText.charCodeAt(idx);
-        units += ch === '\n' ? 24 : (code < 128 ? 1 : 2);
-        if (ch === '\n') lastNl = idx + 1;
-        else if ('。！？”.!?'.includes(ch)) lastSent = idx + 1;
-        else if (ch === ' ' || ch === '\t') lastSpace = idx + 1;
-        idx++;
-      }
-
-      if (idx >= total) {
-        const tail = fullText.slice(cursor).trimEnd();
-        if (tail) pages.push(tail);
-        break;
-      }
-
-      const minCut = cursor + Math.max(1, Math.floor((idx - cursor) * 0.55));
-      const cut = Math.max(
-        cursor + 1,
-        lastNl >= minCut ? lastNl : (lastSent >= minCut ? lastSent : (lastSpace >= minCut ? lastSpace : idx))
-      );
-      const slice = fullText.slice(cursor, cut).trimEnd();
-      if (slice) pages.push(slice);
-      cursor = cut;
-    }
-    return pages.length ? pages : [fullText];
-  }
+export const readers = (() => {
 
   /**
    * 120Hz GPU-accelerated horizontal swipe controller supporting:
@@ -298,6 +225,7 @@ window.MyReaderReaders = (() => {
       purifyRules: ''
     }, ctx.getSettings().reader || {});
 
+    const localNotes = !item.vaulted && !ctx.vaultPreviewSessionId && !ctx.remotePeer;
     let chapters = [];
     let currentChapter = Math.max(0, Number(item.lastPosition || 0));
     let chapterTitle = item.title;
@@ -329,6 +257,8 @@ window.MyReaderReaders = (() => {
           <button class="btn sm" id="txt-mode-btn">${ctx.icon(prefs.horizontalPaging ? 'book' : 'list', 15)} ${prefs.horizontalPaging ? '左右滑动翻页' : '上下滚动'}</button>
           <button class="btn sm" id="txt-search-btn">${ctx.icon('search', 15)} 搜书</button>
           <button class="btn sm" id="txt-bm-btn" ${ctx.vaultPreviewSessionId ? 'hidden' : ''}>${ctx.icon('bookmark', 15)} 书签</button>
+          ${localNotes ? `<button class="btn sm" id="txt-clip">${ctx.icon('bookmark', 15)} 摘录</button>
+            <button class="btn sm" id="txt-assistant">${ctx.icon('book', 15)} 伴读</button>` : ''}
           <button class="btn sm" id="txt-tts-btn">${ctx.icon('activity', 15)} 听书</button>
           <button class="btn sm" id="txt-typo-btn">Aa 排版</button>
         </div>
@@ -617,7 +547,7 @@ window.MyReaderReaders = (() => {
     });
 
     function onKey(e) {
-      if (e.target.closest('input, textarea')) return;
+      if (e.target.closest('#modal-overlay, input, textarea, select, button') || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') { e.preventDefault(); nextPageOrChap(); }
       else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); prevPageOrChap(); }
       else if (e.key === 'Escape') close();
@@ -639,6 +569,14 @@ window.MyReaderReaders = (() => {
     }
 
     ctx.closeReader = close;
+    bindSelectionButton(overlay.querySelector('#txt-assistant'), () => {
+      openReaderAssistant(ctx, item, selectedText(stage), currentChapter);
+    });
+    bindSelectionButton(overlay.querySelector('#txt-clip'), () => {
+      const excerpt = selectedText(stage).slice(0, 8000);
+      if (!excerpt) return ctx.toast('请先划选要摘录的正文');
+      openNoteEditor(ctx, item, { kind: 'clipping', position: currentChapter, label: chapterTitle.slice(0, 250), excerpt });
+    });
     overlay.querySelector('#txt-back').onclick = close;
     overlay.querySelector('#txt-toc-toggle').onclick = () => { tocOpen = !tocOpen; tocEl.classList.toggle('collapsed', !tocOpen); renderView(); };
     overlay.querySelector('#txt-prev').onclick = prevPageOrChap;
@@ -812,6 +750,7 @@ window.MyReaderReaders = (() => {
     const fileUrl = overrideUrl || (ctx.remotePeer
       ? `/api/lan/proxy/file?${proxyParams(ctx.remotePeer, item.id)}`
       : `/api/file/${encodeURIComponent(item.id)}`);
+    const localNotes = !overrideUrl && !item.vaulted && !ctx.vaultPreviewSessionId && !ctx.remotePeer;
     const storedPage = Math.max(1, (Math.trunc(Number(item.lastPosition)) || 0) + 1);
     let totalPages = Math.max(0, Math.trunc(Number(item.totalUnits)) || 0);
     let currentPage = totalPages ? Math.min(totalPages, storedPage) : storedPage;
@@ -857,6 +796,8 @@ window.MyReaderReaders = (() => {
           <button class="btn sm" id="pdf-night" aria-pressed="false">${ctx.icon('palette', 15)} 夜间反色</button>
           <button class="btn sm" id="pdf-zoom-out" aria-label="缩小" disabled>−</button>
           <button class="btn sm" id="pdf-zoom-in" aria-label="放大" disabled>${ctx.icon('plus', 15)}</button>
+          ${localNotes ? `<button class="btn sm" id="pdf-note">${ctx.icon('bookmark', 15)} 批注</button>
+            <button class="btn sm" id="pdf-assistant">${ctx.icon('book', 15)} 伴读</button>` : ''}
           <button class="btn sm" id="pdf-bm" ${overrideUrl ? 'hidden' : ''}>${ctx.icon('bookmark', 15)} 书签</button>
         </div>
       </header>
@@ -1102,6 +1043,7 @@ window.MyReaderReaders = (() => {
     });
 
     function onKey(e) {
+      if (e.target.closest('#modal-overlay')) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && !findToggle.disabled) {
         e.preventDefault();
         toggleFind(true);
@@ -1143,6 +1085,23 @@ window.MyReaderReaders = (() => {
       saveProgress();
     }, { signal: lifetime.signal });
     ctx.closeReader = close;
+    function selectionPage() {
+      const selection = document.getSelection();
+      const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+      const anchor = range?.startContainer;
+      const element = anchor?.nodeType === Node.ELEMENT_NODE ? anchor : anchor?.parentElement;
+      const page = element?.closest('[data-page-number]');
+      return page && stage.contains(page) ? Number(page.dataset.pageNumber) : currentPage;
+    }
+    bindSelectionButton($('pdf-note'), () => {
+      if (initializing) return;
+      const page = selectionPage();
+      const excerpt = selectedText(stage).slice(0, 8000);
+      openNoteEditor(ctx, item, { kind: 'annotation', position: page - 1, label: `? ${page} ?`, excerpt });
+    });
+    bindSelectionButton($('pdf-assistant'), () => {
+      if (!initializing) openReaderAssistant(ctx, item, selectedText(stage), selectionPage() - 1, false);
+    });
     $('pdf-back').onclick = close;
     $('pdf-prev').onclick = () => stepPage(-1);
     $('pdf-next').onclick = () => stepPage(1);
@@ -1756,37 +1715,8 @@ window.MyReaderReaders = (() => {
     let activeSubBlobUrl = null;
     let transcodeProbe = null;
     let usingTranscode = false;
-
-    function assToVtt(assText) {
-      const lines = String(assText || '').replace(/\r/g, '').split('\n');
-      const cues = [];
-      let fmt = null;
-      const normTime = (raw) => {
-        const m = /^(\d+):(\d{1,2}):(\d{1,2})[.,](\d{1,3})$/.exec(String(raw || '').trim());
-        if (!m) return null;
-        const hh = m[1].padStart(2, '0');
-        const mm = m[2].padStart(2, '0');
-        const ss = m[3].padStart(2, '0');
-        const cs = m[4].length <= 2 ? m[4].padEnd(3, '0') : m[4].slice(0, 3);
-        return `${hh}:${mm}:${ss}.${cs}`;
-      };
-      for (const line of lines) {
-        if (line.startsWith('Format:') && !fmt) {
-          fmt = line.slice(7).split(',').map(s => s.trim().toLowerCase());
-        } else if (line.startsWith('Dialogue:')) {
-          const cols = fmt || ['layer', 'start', 'end', 'style', 'name', 'marginl', 'marginr', 'marginv', 'effect', 'text'];
-          const parts = line.slice(9).trimStart().split(',');
-          const startIdx = Math.max(1, cols.indexOf('start'));
-          const endIdx = Math.max(2, cols.indexOf('end'));
-          const textIdx = cols.indexOf('text') >= 0 ? cols.indexOf('text') : cols.length - 1;
-          const st = normTime(parts[startIdx]);
-          const ed = normTime(parts[endIdx]);
-          const body = parts.slice(textIdx).join(',').replace(/\{\\[^}]*\}/g, '').replace(/\\[nN]/g, '\n').replace(/\\h/g, ' ').trim();
-          if (st && ed && body) cues.push(`${st} --> ${ed}\n${body}`);
-        }
-      }
-      return 'WEBVTT\n\n' + cues.join('\n\n') + '\n';
-    }
+    let transcodeStart = 0;
+    const localCapture = !overrideUrl && !item.vaulted && !ctx.vaultPreviewSessionId && !ctx.remotePeer;
 
     function setTrackSource(srcUrl, label) {
       if (activeSubBlobUrl && activeSubBlobUrl !== srcUrl) {
@@ -1819,6 +1749,7 @@ window.MyReaderReaders = (() => {
           <select id="vid-emb-sub" class="select-input hidden" aria-label="内嵌字幕" style="padding:5px 8px;"></select>
           <button class="btn sm" id="vid-sub-btn">${ctx.icon('file', 15)} 字幕（SRT / VTT / ASS）</button>
           <input id="vid-sub-input" type="file" accept=".srt,.vtt,.ass,.ssa" hidden />
+          ${localCapture ? `<button class="btn sm" id="vid-capture">${ctx.icon('image', 15)} 截图笔记</button>` : ''}
           <button class="btn sm" id="vid-pip">${ctx.icon('external-link', 15)} 画中画</button>
         </div>
       </div>
@@ -1833,6 +1764,17 @@ window.MyReaderReaders = (() => {
     `;
 
     const video = overlay.querySelector('#vid-el');
+    const capture = overlay.querySelector('#vid-capture');
+    if (capture) capture.onclick = () => {
+      try {
+        const position = Math.round((transcodeStart + video.currentTime) * 1000);
+        const image = captureVideoFrame(video);
+        if (!image) return ctx.toast('当前画面尚未就绪');
+        openNoteEditor(ctx, item, { kind: 'screenshot', position, label: videoTimestamp(position), image });
+      } catch {
+        ctx.toast('当前视频帧无法截图');
+      }
+    };
     const pill2x = overlay.querySelector('#vid-2x-pill');
     const rateSel = overlay.querySelector('#vid-rate');
     const subInput = overlay.querySelector('#vid-sub-input');
@@ -1857,7 +1799,8 @@ window.MyReaderReaders = (() => {
         usingTranscode = true;
         const startAt = Math.max(0, video.currentTime || resumeSeconds || 0);
         subHint.textContent = '已自动切换实时转码兼容流 · 按住画面 2x 倍速';
-        video.src = `${localStreamBase}?start=${encodeURIComponent(startAt.toFixed(1))}`;
+        transcodeStart = Number(startAt.toFixed(1));
+        video.src = `${localStreamBase}?start=${encodeURIComponent(transcodeStart)}`;
         video.load();
         return;
       }
@@ -1897,8 +1840,9 @@ window.MyReaderReaders = (() => {
           usingTranscode = true;
           const startAt = resumeSeconds > 2 ? resumeSeconds : 0;
           subHint.textContent = `ffmpeg 实时转码（${probe.strategy}） · 按住画面 2x 倍速`;
-          video.src = startAt > 0
-            ? `${localStreamBase}?start=${encodeURIComponent(startAt.toFixed(1))}`
+          transcodeStart = Number(startAt.toFixed(1));
+          video.src = transcodeStart > 0
+            ? `${localStreamBase}?start=${encodeURIComponent(transcodeStart)}`
             : localStreamBase;
           video.load();
         }
@@ -1987,7 +1931,7 @@ window.MyReaderReaders = (() => {
     };
 
     function onKey(e) {
-      if (e.key !== 'Escape' && e.target.closest?.('select,input')) return;
+      if (e.target.closest?.('#modal-overlay') || (e.key !== 'Escape' && e.target.closest?.('select,input,button'))) return;
       if (e.key === 'ArrowRight') { e.preventDefault(); video.currentTime = Math.min(video.duration || 0, video.currentTime + 5); }
       else if (e.key === 'ArrowLeft') { e.preventDefault(); video.currentTime = Math.max(0, video.currentTime - 5); }
       else if (e.key === ' ') { e.preventDefault(); if (video.paused) video.play(); else video.pause(); }
@@ -2455,3 +2399,5 @@ window.MyReaderReaders = (() => {
     openAudioPlayer
   };
 })();
+
+window.MyReaderReaders = readers;

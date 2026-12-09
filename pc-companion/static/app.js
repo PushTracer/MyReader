@@ -1,3 +1,10 @@
+import { readers } from './readers.js';
+import { openAssistantSettings } from './modules/assistant.mjs';
+import { ICONS, icon } from './modules/icons.mjs';
+import { openNotesCenter } from './modules/notes.mjs';
+import { SKINS } from './modules/skins.mjs';
+import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
+
 /**
  * MyReader Desktop · Main Application Controller
  * Full Android Feature Parity: Bookshelf, Web Novel Multi-Source, Zero-Knowledge Privacy Vault,
@@ -5,65 +12,34 @@
  */
 (() => {
 
-  const ICONS = {
-    library: '<path d="M4 5v14m5-14v14m5-12 4-2 4 13-4 2z"/>',
-    globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18Z"/>',
-    lock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/>',
-    unlock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 7.5-2m-3.5 9v3"/>',
-    sliders: '<path d="M4 7h5m4 0h7M4 17h9m4 0h3"/><circle cx="11" cy="7" r="2"/><circle cx="15" cy="17" r="2"/>',
-    palette: '<path d="M12 3a9 9 0 0 0 0 18h1.2a1.8 1.8 0 0 0 1.2-3.2 1.4 1.4 0 0 1 1-2.4H17a4 4 0 0 0 4-4 9 9 0 0 0-9-8.4Z"/><path d="M7.5 12h.01M9 7.5h.01m4.5-.5h.01m4 3h.01"/>',
-    activity: '<path d="M2 12h5l3-7 4 14 3-7h5"/>',
-    search: '<circle cx="10.5" cy="10.5" r="6.25"/><path d="m16 16 4 4"/>',
-    plus: '<path d="M12 5v14M5 12h14"/>',
-    grid: '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/>',
-    list: '<path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/>',
-    eye: '<path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.5"/>',
-    'eye-off': '<path d="m3 3 18 18M10 6.2a11 11 0 0 1 2-.2c6.5 0 10 6 10 6a16 16 0 0 1-3 3.4M6.1 7.3A15.8 15.8 0 0 0 2 12s3.5 6 10 6a11 11 0 0 0 5-1.2m-6.8-6.6a2.5 2.5 0 0 0 3.6 3.6"/>',
-    folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
-    'folder-plus': '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Zm9 3v6m-3-3h6"/>',
-    refresh: '<path d="M19.4 8a8 8 0 0 0-13-2L4 8m0-5v5h5m-4.4 8a8 8 0 0 0 13 2l2.4-2m0 5v-5h-5"/>',
-    sync: '<path d="M4 8h15m-4-4 4 4-4 4m5 4H5m4 4-4-4 4-4"/>',
-    download: '<path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4"/>',
-    upload: '<path d="M12 15V3M8 7l4-4 4 4M4 16v4h16v-4"/>',
-    trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5m4-5v5"/>',
-    more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
-    play: '<path d="M8 5l12 7-12 7Z"/>',
-    laptop: '<rect x="5" y="4" width="14" height="12" rx="2"/><path d="M5 16l-2 4h18l-2-4m-9 1h4"/>',
-    smartphone: '<rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18h2"/>',
-    'hard-drive': '<rect x="3" y="13" width="18" height="7" rx="2"/><path d="M3 15 6 5h12l3 10M7 16.5h.01m4 0h.01"/>',
-    compress: '<path d="M8 3v5H3m13-5v5h5M8 21v-5H3m13 5v-5h5M3 3l5 5m13-5-5 5M3 21l5-5m13 5-5-5"/>',
-    images: '<rect x="6" y="3" width="15" height="15" rx="2"/><path d="M3 7v12a2 2 0 0 0 2 2h12M6 15l4-4 3 3 3-4 5 5"/><circle cx="11" cy="7.5" r=".75"/>',
-    bookmark: '<path d="M6 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16l-6-4Z"/>',
-    flame: '<path d="M12 22c4 0 7-3 7-7 0-3-2-5-3.5-6.5.2 2-1 3-1 3C14 7.5 11.5 6 11 3c-3 3-6 7-6 12a7 7 0 0 0 7 7Zm0 0a3 3 0 0 0 3-3c0-2-2-3-3-4.5-1 1.5-3 2.5-3 4.5a3 3 0 0 0 3 3Z"/>',
-    'chevron-down': '<path d="m6 9 6 6 6-6"/>',
-    'chevron-right': '<path d="m9 6 6 6-6 6"/>',
-    'chevron-left': '<path d="m15 6-6 6 6 6"/>',
-    x: '<path d="m6 6 12 12M18 6 6 18"/>',
-    check: '<path d="m5 12 4 4L19 6"/>',
-    select: '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8 12 3 3 5-6"/>',
-    star: '<path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9Z"/>',
-    'external-link': '<path d="M13 4h7v7m0-7-9 9m7 0v6H5V6h6"/>',
-    wifi: '<path d="M3 9a15 15 0 0 1 18 0M6 12.5a10 10 0 0 1 12 0m-9 3.5a5 5 0 0 1 6 0m-3 3h.01"/>',
-    shield: '<path d="M12 22s8-4 8-10V6l-8-3-8 3v6c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/>',
-    file: '<path d="M13 3H6v18h12V8Zm0 0v6h5M9 13h6m-6 4h6"/>',
-    book: '<path d="M12 6v14M3 5c3-1 6-.5 9 1 3-1.5 6-2 9-1v14c-3-1-6-.5-9 1-3-1.5-6-2-9-1Z"/>',
-    film: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16m10-16v16M3 9h4m-4 6h4m10-6h4m-4 6h4"/>',
-    slides: '<path d="M3 4h18v12H3Zm9 12v4m-4 1 4-3 4 3m-8-9 3-3 2 2 3-4"/>',
-    copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 4H4v12"/>'
-  };
-
-  function icon(name, size = 18) {
-    return `<svg class="icon" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${ICONS[name] || ''}</svg>`;
+  function peerDeviceId(peer) {
+    return String(peer?.deviceId || '').trim().toLowerCase();
   }
 
-  const SKINS = [
-    { id: 'paper_light', name: '月白书笺', desc: '典雅纸感浅色' },
-    { id: 'obsidian_dark', name: '墨曜暗夜', desc: '低眩光深色护眼' },
-    { id: 'warm_xuan', name: '宣纸暖光', desc: '温润书香暖调' },
-    { id: 'moss_forest', name: '苔藓静林', desc: '自然青绿护眼' },
-    { id: 'nebula_violet', name: '霞紫星穹', desc: '深邃星云氛围' },
-    { id: 'vintage_parchment', name: '复古羊皮', desc: '古卷羊皮典藏' }
-  ];
+  function peerKey(peer) {
+    const deviceId = peerDeviceId(peer);
+    return deviceId ? `device:${deviceId}` : `address:${peer.host}:${peer.port}`;
+  }
+
+  function getActivePeer() {
+    if (state.activeRepoKey === 'local') return null;
+    return state.lanPeers.find(peer => state.activeRepoDeviceId
+      ? peerDeviceId(peer) === state.activeRepoDeviceId
+      : peerKey(peer) === state.activeRepoKey) || null;
+  }
+
+  function currentPeer(peer) {
+    if (!peer) return null;
+    const deviceId = peerDeviceId(peer);
+    return state.lanPeers.find(candidate => deviceId
+      ? peerDeviceId(candidate) === deviceId
+      : candidate.host === peer.host && candidate.port === peer.port) || peer;
+  }
+
+  function peerAddress(peer) {
+    const { host, port, deviceId } = currentPeer(peer);
+    return deviceId ? { host, port, deviceId } : { host, port };
+  }
 
   const state = {
     tab: 'bookshelf',
@@ -118,57 +94,7 @@
     remoteError: null
   };
 
-  function normalizeMediaType(raw) {
-    const k = String(raw || '').trim().toUpperCase();
-    if (k === 'WORD' || k === 'DOC' || k === 'DOCX') return 'DOCX';
-    if (k === 'PPT' || k === 'PPTX') return 'PPTX';
-    if (k === 'IMG' || k === 'IMAGE') return 'IMAGE';
-    if (['CBZ', 'CBR', 'CB7', 'ZIP', 'COMIC'].includes(k)) return 'COMIC';
-    if (['AUDIO', 'MP3', 'M4B', 'M4A', 'OGG', 'WAV', 'FLAC', 'AAC'].includes(k)) return 'AUDIO';
-    if (k === 'TXT' || k === 'TEXT') return 'TEXT';
-    return k || 'PDF';
-  }
-
-  function peerDeviceId(peer) {
-    return String(peer?.deviceId || '').trim().toLowerCase();
-  }
-
-  function peerKey(peer) {
-    const deviceId = peerDeviceId(peer);
-    return deviceId ? `device:${deviceId}` : `address:${peer.host}:${peer.port}`;
-  }
-
-  function getActivePeer() {
-    if (state.activeRepoKey === 'local') return null;
-    return state.lanPeers.find(peer => state.activeRepoDeviceId
-      ? peerDeviceId(peer) === state.activeRepoDeviceId
-      : peerKey(peer) === state.activeRepoKey) || null;
-  }
-
-  function currentPeer(peer) {
-    if (!peer) return null;
-    const deviceId = peerDeviceId(peer);
-    return state.lanPeers.find(candidate => deviceId
-      ? peerDeviceId(candidate) === deviceId
-      : candidate.host === peer.host && candidate.port === peer.port) || peer;
-  }
-
-  function peerAddress(peer) {
-    const { host, port, deviceId } = currentPeer(peer);
-    return deviceId ? { host, port, deviceId } : { host, port };
-  }
-
   const $ = (sel) => document.querySelector(sel);
-  const esc = (s) => String(s ?? '')
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-
-  function formatBytes(b) {
-    const n = Number(b || 0);
-    if (n < 1024) return `${n} B`;
-    if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KB`;
-    if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MB`;
-    return `${(n / 1024 ** 3).toFixed(2)} GB`;
-  }
 
   function toast(msg) {
     const stack = $('#toast-stack');
@@ -573,7 +499,7 @@
         return pollLibraryVersion();
       });
     }, remotePeer, overlay);
-    const R = window.MyReaderReaders;
+    const R = readers;
     if (type === 'PDF') R.openPdfReader(item, ctx, overrideUrl);
     else if (type === 'TEXT' || type === 'EPUB') R.openTextReader(item, ctx);
     else if (type === 'IMAGE') {
@@ -1111,10 +1037,12 @@
   function openDesktopSettings() {
     openModal('设置', `<div class="modal-action-stack">
       <button class="btn" data-desktop-setting="skin">${icon('palette')} 皮肤与阅读设置</button>
+      <button class="btn" data-desktop-setting="assistant">${icon('book')} 阅读助手</button>
       <button class="btn" data-desktop-setting="sync">${icon('sliders')} 局域网同步</button>
       <button class="btn" data-desktop-setting="storage">${icon('folder')} 仓库位置</button>
     </div>`, card => {
-      const actions = { skin: openSkinStudioModal, sync: openLanSyncSettings, storage: openStorageLocation };
+      const actions = { skin: openSkinStudioModal,
+        assistant: () => openAssistantSettings({ api, openModal, toast }), sync: openLanSyncSettings, storage: openStorageLocation };
       card.querySelectorAll('[data-desktop-setting]').forEach(button => {
         button.onclick = () => { closeModal(); actions[button.dataset.desktopSetting](); };
       });
@@ -4290,51 +4218,8 @@
   }
 
 
-  async function openNotesCenterModal() {
-    try {
-      const data = await api('/api/notes/all');
-      const notes = data.notes || [];
-      openModal(`书签与阅读笔记 (${notes.length})`, `
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-          <input id="notes-search-in" class="text-input" style="flex:1;" placeholder="筛选书名、标签、摘录或笔记…" />
-          <a class="btn primary" href="/api/notes/export.md" download="MyReader_Notes.md">${icon('download', 16)} 一键导出 .md</a>
-        </div>
-        <div class="list-table" id="notes-modal-list" style="max-height:420px;overflow-y:auto;"></div>
-      `, (m) => {
-        const listEl = m.querySelector('#notes-modal-list');
-        const render = (q) => {
-          const kw = q.trim().toLowerCase();
-          const filtered = kw ? notes.filter(n =>
-            (n.itemTitle || '').toLowerCase().includes(kw) ||
-            (n.label || '').toLowerCase().includes(kw) ||
-            (n.excerpt || '').toLowerCase().includes(kw) ||
-            (n.note || '').toLowerCase().includes(kw)
-          ) : notes;
-          listEl.innerHTML = filtered.length ? filtered.map(n => `
-            <div class="list-row">
-              <div style="min-width:0;">
-                <div style="font-size:12px;color:var(--accent);font-weight:600;">《${esc(n.itemTitle || '未知书籍')}》 · ${esc(n.label)}</div>
-                ${n.excerpt ? `<div class="muted">${esc(n.excerpt)}</div>` : ''}
-                ${n.note ? `<div style="margin-top:3px;">笔记：${esc(n.note)}</div>` : ''}
-              </div>
-              <button class="btn sm danger del-note-btn" data-iid="${esc(n.itemId)}" data-bid="${esc(n.id)}">删除</button>
-            </div>
-          `).join('') : '<div class="muted">暂无书签或笔记记录。</div>';
-          listEl.querySelectorAll('.del-note-btn').forEach(b => {
-            b.onclick = async () => {
-              await api(`/api/bookmarks/${encodeURIComponent(b.dataset.iid)}/${encodeURIComponent(b.dataset.bid)}`, { method: 'DELETE' });
-              closeModal();
-              openNotesCenterModal();
-              toast('已删除笔记');
-            };
-          });
-        };
-        render('');
-        m.querySelector('#notes-search-in').oninput = (e) => render(e.target.value);
-      });
-    } catch (e) {
-      toast(`加载笔记失败：${e.message}`);
-    }
+  function openNotesCenterModal() {
+    return openNotesCenter({ api, openModal, closeModal, toast, esc, icon });
   }
 
   let peerRequest = 0;

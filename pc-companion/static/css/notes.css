@@ -1,0 +1,15 @@
+.reading-assistant-form { display: grid; gap: 12px; }
+.reading-assistant-form > label { display: grid; gap: 4px; }
+.reading-assistant-form > label:has([type="checkbox"]) { display: flex; align-items: center; }
+.assistant-actions, .notes-filters, .note-tags { display: flex; flex-wrap: wrap; gap: 8px; }
+.notes-filters { margin-bottom: 12px; }
+.notes-filters input { flex: 1 1 140px; }
+.notes-filters select { max-width: min(100%, 13rem); }
+.notes-list { margin-top: 12px; max-height: 50vh; overflow: auto; }
+.note-row { align-items: start; }
+.note-row > div { min-width: 0; overflow-wrap: anywhere; }
+.note-tags span { padding: 2px 6px; border: 1px solid var(--border); border-radius: 5px; }
+.note-excerpt, .assistant-result { white-space: pre-wrap; overflow-wrap: anywhere; }
+blockquote.note-excerpt { margin: 8px 0; padding-inline-start: 10px; border-inline-start: 2px solid var(--border); }
+.note-image { max-width: min(100%, 300px); max-height: 180px; object-fit: contain; }
+.assistant-result { max-height: 32vh; overflow-y: auto; }

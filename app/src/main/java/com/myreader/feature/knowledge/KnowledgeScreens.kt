@@ -1,0 +1,344 @@
+package com.myreader.feature.knowledge
+
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import com.myreader.core.storage.MyReaderDatabase
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+@Composable
+internal fun ReadingAssistantDialog(
+    title: String,
+    actions: List<AssistantAction>,
+    onDismiss: () -> Unit,
+    evidence: suspend (AssistantAction, String) -> String
+) {
+    val context = LocalContext.current
+    val assistant = remember(context) { ReadingAssistant(context) }
+    val scope = rememberCoroutineScope()
+    var settings by remember { mutableStateOf<AssistantSettings?>(null) }
+    var options by remember { mutableStateOf(false) }
+    var configuring by remember { mutableStateOf(false) }
+    var action by remember { mutableStateOf(actions.first()) }
+    var input by remember { mutableStateOf("") }
+    var answer by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    LaunchedEffect(configuring) {
+        if (!configuring) {
+            try {
+                settings = assistant.settings()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                error = "无法读取受保护的 AI 设置"
+            }
+        }
+    }
+    if (configuring) {
+        AssistantSettingsDialog(assistant, settings) { configuring = false }
+        return
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(
+                Modifier.heightIn(max = 450.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (actions.size > 1) {
+                    Column {
+                        TextButton(enabled = !busy, onClick = { options = true }) { Text(action.label) }
+                        DropdownMenu(expanded = options, onDismissRequest = { options = false }) {
+                            actions.forEach { choice ->
+                                DropdownMenuItem(text = { Text(choice.label) }, onClick = {
+                                    action = choice
+                                    answer = ""
+                                    error = ""
+                                    options = false
+                                })
+                            }
+                        }
+                    }
+                }
+                val useInput = action in setOf(AssistantAction.DEFINE, AssistantAction.TRANSLATE, AssistantAction.NOTES)
+                if (useInput) {
+                    OutlinedTextField(
+                        value = input,
+                        onValueChange = { input = it.take(4000) },
+                        enabled = !busy,
+                        label = { Text(if (action == AssistantAction.NOTES) "关于笔记的问题" else "粘贴或输入划选的原文") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (action == AssistantAction.RECAP) Text("只发送当前位置之前的内容。")
+                if (action in setOf(AssistantAction.BOOK, AssistantAction.CHARACTERS)) {
+                    Text("可能包含未读情节。")
+                }
+                val destination = settings?.endpoint.orEmpty()
+                Text(
+                    if (destination.isBlank()) "使用前请配置 API 地址和模型。"
+                    else "发送时会将本次资料交给 ${assistantUrl(destination).host}。",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
+                if (answer.isNotBlank()) SelectionContainer { Text(answer) }
+                Button(
+                    enabled = !busy && destination.isNotBlank() && (!useInput || input.isNotBlank()),
+                    onClick = {
+                        busy = true
+                        answer = ""
+                        error = ""
+                        scope.launch {
+                            try {
+                                val source = evidence(action, input.trim())
+                                if (source.isBlank()) error = "没有符合条件的阅读内容或笔记"
+                                else answer = assistant.answer(action, input.trim(), source)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (problem: Exception) {
+                                error = if (problem is IOException) problem.message ?: "AI 请求失败" else "无法完成 AI 请求"
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    }
+                ) { Text(if (busy) "正在生成…" else "发送") }
+            }
+        },
+        dismissButton = { TextButton(enabled = !busy, onClick = { configuring = true }) { Text("配置 API") } },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } }
+    )
+}
+
+@Composable
+private fun AssistantSettingsDialog(
+    assistant: ReadingAssistant,
+    settings: AssistantSettings?,
+    onDismiss: () -> Unit
+) {
+    var endpoint by remember { mutableStateOf(settings?.endpoint.orEmpty()) }
+    var model by remember { mutableStateOf(settings?.model.orEmpty()) }
+    var key by remember { mutableStateOf("") }
+    var clearKey by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = { Text("AI 服务设置") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(endpoint, { endpoint = it.take(2048) }, label = { Text("API 地址") }, singleLine = true)
+                OutlinedTextField(model, { model = it.take(200) }, label = { Text("模型") }, singleLine = true)
+                OutlinedTextField(
+                    key, { key = it.take(4096); clearKey = false },
+                    label = { Text("API 密钥（可选）") }, visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true
+                )
+                if (settings?.hasKey == true) {
+                    TextButton(onClick = { clearKey = !clearKey; key = "" }) {
+                        Text(if (clearKey) "保留旧密钥" else "清除已存密钥")
+                    }
+                }
+                if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = { TextButton(enabled = !saving, onClick = onDismiss) { Text("取消") } },
+        confirmButton = {
+            TextButton(enabled = !saving, onClick = {
+                saving = true
+                scope.launch {
+                    try {
+                        assistant.save(endpoint, model, key, clearKey)
+                        onDismiss()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (problem: IllegalArgumentException) {
+                        error = problem.message.orEmpty()
+                    } catch (_: Exception) {
+                        error = "无法保存受保护的 AI 设置"
+                    } finally {
+                        saving = false
+                    }
+                }
+            }) { Text("保存") }
+        }
+    )
+}
+
+@Composable
+internal fun NotebookScreen(database: MyReaderDatabase, onBack: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val books by remember(database) { database.libraryDao().observePublicItems().catch { emit(emptyList()) } }
+        .collectAsState(initial = emptyList())
+    val marks by remember(database) { database.bookmarkDao().observePublicClippings().catch { emit(emptyList()) } }
+        .collectAsState(initial = emptyList())
+    val all = remember(books, marks) { publicClippings(books, marks) }
+    var query by remember { mutableStateOf("") }
+    var bookId by remember { mutableStateOf<String?>(null) }
+    var tag by remember { mutableStateOf<String?>(null) }
+    var status by remember { mutableStateOf("") }
+    var editing by remember { mutableStateOf<Clipping?>(null) }
+    var asking by remember { mutableStateOf(false) }
+    var exportRows by remember { mutableStateOf(emptyList<Clipping>()) }
+    val shown = remember(all, query, bookId, tag) { filterClippings(all, query, bookId, tag) }
+    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri: Uri? ->
+        val rows = exportRows
+        exportRows = emptyList()
+        if (uri != null && rows.isNotEmpty()) {
+            scope.launch {
+                status = try {
+                    withContext(Dispatchers.IO) {
+                        val output = context.contentResolver.openOutputStream(uri)
+                            ?: throw IOException("Unable to open document")
+                        writeNotebookZip(output, rows) { clippingFrame(context, it) }
+                    }
+                    "已导出 ${rows.size} 条笔记"
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    "导出失败"
+                }
+            }
+        }
+    }
+    Scaffold { inner ->
+        Column(
+            Modifier.fillMaxSize().padding(inner).padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = onBack) { Text("返回") }
+                Text("笔记中心", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                TextButton(onClick = { asking = true }) { Text("跨书问答") }
+            }
+            OutlinedTextField(
+                query, { query = it }, label = { Text("搜索书名、原文、批注或标签") },
+                modifier = Modifier.fillMaxWidth(), singleLine = true
+            )
+            Row {
+                val bookOptions = remember(all, tag) {
+                    filterClippings(all, "", null, tag).map { it.book }.distinctBy { it.id }
+                        .associate { it.id to it.title }
+                }
+                val tagOptions = remember(all, bookId) {
+                    filterClippings(all, "", bookId, null).flatMap { it.tags }.distinct().associateWith { it }
+                }
+                NotebookFilter(bookOptions, bookId, "全部书籍", Modifier.weight(1f)) { bookId = it }
+                NotebookFilter(tagOptions, tag, "全部标签", Modifier.weight(1f)) { tag = it }
+                TextButton(enabled = shown.isNotEmpty(), onClick = {
+                    exportRows = shown
+                    export.launch("MyReader-Notes.zip")
+                }) { Text("导出 Markdown") }
+            }
+            if (status.isNotBlank()) Text(status)
+            if (shown.isEmpty()) Text("没有符合条件的笔记")
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(shown, key = { it.mark.id }) { row ->
+                    ElevatedCard(onClick = { editing = row }, modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(row.title, style = MaterialTheme.typography.titleMedium)
+                            Text("${row.book.title} · ${row.location}", style = MaterialTheme.typography.labelMedium)
+                            if (row.excerpt.isNotBlank()) Text(row.excerpt, maxLines = 4)
+                            if (row.mark.note.isNotBlank()) Text(row.mark.note, maxLines = 4)
+                            if (row.tags.isNotEmpty()) Text(row.tags.joinToString("  ") { "#$it" })
+                            val frame = remember(row) { clippingFrame(context, row) }
+                            if (frame != null) {
+                                AsyncImage(frame, "视频截图", modifier = Modifier.fillMaxWidth().heightIn(max = 170.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    editing?.let { row ->
+        var draft by remember(row.mark.id) { mutableStateOf(row.mark.note) }
+        AlertDialog(
+            onDismissRequest = { editing = null },
+            title = { Text(row.title) },
+            text = {
+                OutlinedTextField(draft, { draft = it.take(8000) }, label = { Text("批注与 #标签（以空格分隔）") })
+            },
+            dismissButton = { TextButton(onClick = { editing = null }) { Text("取消") } },
+            confirmButton = {
+                TextButton(onClick = {
+                    editing = null
+                    scope.launch {
+                        try {
+                            database.bookmarkDao().updatePublicNote(row.mark.id, draft.trim())
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            status = "保存笔记失败"
+                        }
+                    }
+                }) { Text("保存") }
+            }
+        )
+    }
+    if (asking) {
+        ReadingAssistantDialog("个人笔记问答", listOf(AssistantAction.NOTES), { asking = false }) { _, question ->
+            withContext(Dispatchers.Default) { noteEvidence(all, question) }
+        }
+    }
+}
+
+@Composable
+private fun NotebookFilter(
+    options: Map<String, String>, selected: String?, allLabel: String, modifier: Modifier, onSelect: (String?) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Column(modifier) {
+        TextButton(onClick = { expanded = true }) { Text(options[selected] ?: selected ?: allLabel, maxLines = 1) }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(text = { Text(allLabel) }, onClick = { onSelect(null); expanded = false })
+            options.forEach { (id, label) ->
+                DropdownMenuItem(text = { Text(label) }, onClick = { onSelect(id); expanded = false })
+            }
+        }
+    }
+}
