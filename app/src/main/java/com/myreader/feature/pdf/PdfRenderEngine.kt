@@ -1,17 +1,21 @@
 package com.myreader.feature.pdf
 
+import android.content.ComponentCallbacks2
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.util.LruCache
+import com.myreader.core.memory.AppMemoryManager
+import com.myreader.core.memory.MemoryTrimmable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.Closeable
 import java.io.File
+import kotlin.math.sqrt
 
 /**
  * High-performance asynchronous PDF rendering engine backed by Android native PdfRenderer:
@@ -23,7 +27,7 @@ import java.io.File
 class PdfRenderEngine(
     private val pfd: ParcelFileDescriptor,
     private val tempFileToDelete: File? = null
-) : Closeable {
+) : Closeable, MemoryTrimmable {
 
     constructor(file: File, tempFileToDelete: File? = null) : this(
         ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY),
@@ -38,15 +42,31 @@ class PdfRenderEngine(
         throw e
     }
     private val renderMutex = Mutex()
+    @Volatile
+    private var isClosed = false
+    @Volatile
+    private var nativeClosed = false
 
     val pageCount: Int get() = renderer.pageCount
 
-    // Use up to 1/6 of VM max memory (capped at 72MB) for crisp cached page bitmaps
-    private val cacheBytes: Int = (Runtime.getRuntime().maxMemory() / 6L)
-        .coerceIn(16L * 1024 * 1024, 72L * 1024 * 1024).toInt()
+    // Use up to 1/8 of VM max memory (capped at 56MB) for cached page bitmaps
+    private val cacheBytes: Int = (Runtime.getRuntime().maxMemory() / 8L)
+        .coerceIn(16L * 1024 * 1024, 56L * 1024 * 1024).toInt()
 
     private val bitmapCache = object : LruCache<String, Bitmap>(cacheBytes) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
+    }
+
+    init {
+        AppMemoryManager.register(this)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || level == 15) {
+            bitmapCache.evictAll()
+        } else {
+            bitmapCache.trimToSize(cacheBytes / 2)
+        }
     }
 
     suspend fun renderPage(
@@ -54,40 +74,57 @@ class PdfRenderEngine(
         targetWidthPx: Int,
         autoCropMargins: Boolean = false
     ): Bitmap? = withContext(Dispatchers.IO) {
-        if (pageIndex < 0 || pageIndex >= pageCount) return@withContext null
-        val quantizedWidth = ((targetWidthPx.coerceIn(200, 2600) + 63) / 64) * 64
+        if (isClosed || pageIndex < 0 || pageIndex >= pageCount) return@withContext null
+        val quantizedWidth = ((targetWidthPx.coerceIn(200, 2048) + 63) / 64) * 64
         val cacheKey = "${pageIndex}_${quantizedWidth}_${autoCropMargins}"
 
         bitmapCache.get(cacheKey)?.let { if (!it.isRecycled) return@withContext it }
 
-        val rendered = renderMutex.withLock {
+        renderMutex.withLock {
+            if (isClosed) {
+                closeNativeResourcesLocked()
+                return@withLock null
+            }
             bitmapCache.get(cacheKey)?.let { if (!it.isRecycled) return@withLock it }
-            runCatching {
-                renderer.openPage(pageIndex).use { page ->
-                    val ratio = page.height.toFloat() / page.width.coerceAtLeast(1)
-                    val outW = quantizedWidth
-                    val outH = (outW * ratio).toInt().coerceIn(200, 3800)
-                    val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-                    bmp.eraseColor(Color.WHITE)
-                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            val rendered = try {
+                runCatching {
+                    renderer.openPage(pageIndex).use { page ->
+                        val ratio = page.height.toFloat() / page.width.coerceAtLeast(1)
+                        var outW = quantizedWidth
+                        var outH = (outW * ratio).toInt().coerceIn(200, 2800)
+                        val pixelCount = outW.toLong() * outH.toLong()
+                        if (pixelCount > MAX_PAGE_PIXELS) {
+                            val downscale = sqrt(MAX_PAGE_PIXELS.toDouble() / pixelCount.toDouble())
+                            outW = (outW * downscale).toInt().coerceAtLeast(200)
+                            outH = (outH * downscale).toInt().coerceAtLeast(200)
+                        }
+                        val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(Color.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
 
-                    if (autoCropMargins) {
-                        trimWhiteMargins(bmp)
-                    } else {
-                        bmp
+                        if (autoCropMargins) {
+                            trimWhiteMargins(bmp)
+                        } else {
+                            bmp
+                        }
                     }
-                }
-            }.getOrNull()
-        }
+                }.onFailure { err ->
+                    if (err is OutOfMemoryError) bitmapCache.evictAll()
+                }.getOrNull()
+            } finally {
+                if (isClosed) closeNativeResourcesLocked()
+            }
 
-        if (rendered != null) {
-            bitmapCache.put(cacheKey, rendered)
+            if (rendered != null && !isClosed) {
+                bitmapCache.put(cacheKey, rendered)
+            }
+            rendered
         }
-        rendered
     }
 
     suspend fun prefetchAround(currentPage: Int, targetWidthPx: Int, autoCropMargins: Boolean) {
-        val candidates = listOf(currentPage + 1, currentPage - 1, currentPage + 2)
+        if (AppMemoryManager.isHeapTight()) return
+        val candidates = listOf(currentPage + 1, currentPage - 1)
         for (idx in candidates) {
             if (idx in 0 until pageCount) {
                 renderPage(idx, targetWidthPx, autoCropMargins)
@@ -132,39 +169,70 @@ class PdfRenderEngine(
         viewportWidthPx: Int,
         viewportHeightPx: Int
     ): Bitmap? = withContext(Dispatchers.IO) {
-        if (pageIndex !in 0 until pageCount || zoom <= 1.05f) return@withContext null
-        val outW = viewportWidthPx.coerceIn(240, 2400)
-        val outH = viewportHeightPx.coerceIn(240, 2800)
+        if (isClosed || pageIndex !in 0 until pageCount || zoom <= 1.05f) return@withContext null
+        var outW = viewportWidthPx.coerceIn(240, 2048)
+        var outH = viewportHeightPx.coerceIn(240, 2400)
+        val pixelCount = outW.toLong() * outH.toLong()
+        if (pixelCount > MAX_TILE_PIXELS) {
+            val downscale = sqrt(MAX_TILE_PIXELS.toDouble() / pixelCount.toDouble())
+            outW = (outW * downscale).toInt().coerceAtLeast(240)
+            outH = (outH * downscale).toInt().coerceAtLeast(240)
+        }
         renderMutex.withLock {
-            runCatching {
-                renderer.openPage(pageIndex).use { page ->
-                    val (scale, tx, ty) = computeTileMatrixValues(
-                        pageWidth = page.width,
-                        pageHeight = page.height,
-                        viewportWidth = outW,
-                        viewportHeight = outH,
-                        zoom = zoom,
-                        panX = panX,
-                        panY = panY
-                    )
-                    val matrix = Matrix().apply {
-                        setScale(scale, scale)
-                        postTranslate(tx, ty)
+            if (isClosed) {
+                closeNativeResourcesLocked()
+                return@withLock null
+            }
+            try {
+                runCatching {
+                    renderer.openPage(pageIndex).use { page ->
+                        val (scale, tx, ty) = computeTileMatrixValues(
+                            pageWidth = page.width,
+                            pageHeight = page.height,
+                            viewportWidth = outW,
+                            viewportHeight = outH,
+                            zoom = zoom,
+                            panX = panX,
+                            panY = panY
+                        )
+                        val matrix = Matrix().apply {
+                            setScale(scale, scale)
+                            postTranslate(tx, ty)
+                        }
+                        Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888).also { bmp ->
+                            bmp.eraseColor(Color.WHITE)
+                            page.render(bmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        }
                     }
-                    Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888).also { bmp ->
-                        bmp.eraseColor(Color.WHITE)
-                        page.render(bmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                    }
-                }
-            }.getOrNull()
+                }.onFailure { err ->
+                    if (err is OutOfMemoryError) bitmapCache.evictAll()
+                }.getOrNull()
+            } finally {
+                if (isClosed) closeNativeResourcesLocked()
+            }
+        }
+    }
+
+    private fun closeNativeResourcesLocked() {
+        if (!nativeClosed) {
+            nativeClosed = true
+            runCatching { renderer.close() }
+            runCatching { pfd.close() }
+            runCatching { tempFileToDelete?.delete() }
         }
     }
 
     override fun close() {
+        isClosed = true
+        AppMemoryManager.unregister(this)
         bitmapCache.evictAll()
-        runCatching { renderer.close() }
-        runCatching { pfd.close() }
-        runCatching { tempFileToDelete?.delete() }
+        if (renderMutex.tryLock()) {
+            try {
+                closeNativeResourcesLocked()
+            } finally {
+                renderMutex.unlock()
+            }
+        }
     }
 
     internal data class CropBounds(val left: Int, val top: Int, val right: Int, val bottom: Int) {
@@ -173,6 +241,9 @@ class PdfRenderEngine(
     }
 
     internal companion object {
+        private const val MAX_PAGE_PIXELS = 4_500_000L
+        private const val MAX_TILE_PIXELS = 3_500_000L
+
         internal data class TileTransform(val scale: Float, val translateX: Float, val translateY: Float)
 
         internal fun computeTileMatrixValues(

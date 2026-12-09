@@ -119,11 +119,22 @@ object DocxEngine {
     ): ByteArray? = withContext(Dispatchers.IO) {
         val clean = mediaName.removePrefix("word/media/").replace('\\', '/')
         if (clean.isBlank() || clean.contains("..")) return@withContext null
+        val maxImageBytes = 24L * 1024 * 1024
         runCatching {
             ReaderArchive.open(file, document).use { zip ->
                 val entry = zip.getEntry("word/media/$clean") ?: return@use null
-                if (entry.isDirectory || entry.size > 32L * 1024 * 1024) return@use null
-                zip.getInputStream(entry).use { it.readBytes() }
+                if (entry.isDirectory || entry.size > maxImageBytes) return@use null
+                zip.getInputStream(entry).use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (out.size() + n > maxImageBytes) return@use null
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                }
             }
         }.getOrNull()
     }

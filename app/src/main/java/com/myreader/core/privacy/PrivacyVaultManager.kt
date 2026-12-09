@@ -12,6 +12,7 @@ import android.provider.OpenableColumns
 import android.util.Base64
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import com.myreader.core.memory.SafeBitmapDecoder
 import com.myreader.core.storage.LibraryItemEntity
 import com.myreader.core.storage.LocalLibraryManager
 import com.myreader.core.storage.MediaType
@@ -481,15 +482,13 @@ class PrivacyVaultManager(
                 }
                 MediaType.IMAGE -> {
                     totalUnits = 1L
-                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    if (bytes != null && bytes.isNotEmpty()) {
-                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                        var sample = 1
-                        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 480) sample *= 2
-                        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                    } else null
+                    SafeBitmapDecoder.decodeUri(
+                        context = context,
+                        uri = uri,
+                        maxWidth = 480,
+                        maxHeight = 480,
+                        maxPixels = 360_000
+                    )
                 }
                 MediaType.AUDIO -> {
                     val retriever = MediaMetadataRetriever()

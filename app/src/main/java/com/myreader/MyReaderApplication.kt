@@ -1,15 +1,22 @@
 package com.myreader
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.os.Process
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import coil.Coil
+import coil.ImageLoader
+import coil.ImageLoaderFactory
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
 import com.myreader.core.cloud.GitHubSyncManager
 import com.myreader.core.lan.LanSyncClient
 import com.myreader.core.lan.LanSyncServer
 import com.myreader.core.lan.LanFingerprints
 import com.myreader.core.lan.LanMetadataStore
+import com.myreader.core.memory.AppMemoryManager
 import com.myreader.core.privacy.PrivacyVaultManager
 import com.myreader.core.skin.SkinRepository
 import com.myreader.core.storage.LocalLibraryManager
@@ -89,7 +96,7 @@ class AppContainer(application: Application) {
     }
 }
 
-class MyReaderApplication : Application() {
+class MyReaderApplication : Application(), ImageLoaderFactory {
     lateinit var container: AppContainer
         private set
     private val discoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -138,6 +145,37 @@ class MyReaderApplication : Application() {
                 }
             })
         }
+    }
+
+    override fun newImageLoader(): ImageLoader {
+        return ImageLoader.Builder(this)
+            .memoryCache {
+                MemoryCache.Builder(this)
+                    .maxSizePercent(0.15)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(cacheDir.resolve("coil_cache"))
+                    .maxSizeBytes(50L * 1024L * 1024L)
+                    .build()
+            }
+            .build()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        AppMemoryManager.dispatchTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || level == 10 || level == 15) {
+            runCatching { Coil.imageLoader(this).memoryCache?.clear() }
+        }
+    }
+
+    @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        AppMemoryManager.dispatchTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+        runCatching { Coil.imageLoader(this).memoryCache?.clear() }
     }
 
     override fun onTerminate() {

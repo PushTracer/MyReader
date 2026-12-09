@@ -1,7 +1,10 @@
 package com.myreader.feature.ppt
 
+import android.content.ComponentCallbacks2
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import com.myreader.core.memory.AppMemoryManager
+import com.myreader.core.memory.MemoryTrimmable
+import com.myreader.core.memory.SafeBitmapDecoder
 import com.myreader.core.storage.ReaderArchive
 import com.myreader.core.storage.ReaderDocument
 import kotlinx.coroutines.Dispatchers
@@ -9,6 +12,7 @@ import kotlinx.coroutines.withContext
 import org.w3c.dom.Element
 import org.w3c.dom.Node
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
@@ -68,12 +72,36 @@ data class PptxPresentation(
  * Parses slide order, dimensions, positioned text shapes, embedded images, tables,
  * background fills, and speaker notes without bloated third-party office jars.
  */
-class PptxEngine(private val file: File, private val document: ReaderDocument? = null) : Closeable {
+class PptxEngine(private val file: File, private val document: ReaderDocument? = null) :
+    Closeable, MemoryTrimmable {
 
     private var zipFile: ReaderArchive? = null
+    @Volatile
+    private var isClosed = false
     private val imageCache = LinkedHashMap<String, Bitmap>(16, 0.75f, true)
     private var cachedBytes: Long = 0L
     private val maxCacheBytes: Long = 24L * 1024L * 1024L
+
+    init {
+        AppMemoryManager.register(this)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        synchronized(this) {
+            if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || level == 15) {
+                imageCache.clear()
+                cachedBytes = 0L
+            } else {
+                val targetBytes = maxCacheBytes / 2
+                val it = imageCache.entries.iterator()
+                while (cachedBytes > targetBytes && it.hasNext()) {
+                    val eldest = it.next()
+                    cachedBytes -= eldest.value.allocationByteCount
+                    it.remove()
+                }
+            }
+        }
+    }
 
     @Synchronized
     private fun getCachedBitmap(key: String): Bitmap? = imageCache[key]?.takeIf { !it.isRecycled }
@@ -144,21 +172,32 @@ class PptxEngine(private val file: File, private val document: ReaderDocument? =
     }
 
     suspend fun loadSlideImage(mediaEntryName: String, maxEdgePx: Int = 1400): Bitmap? = withContext(Dispatchers.IO) {
+        if (isClosed) return@withContext null
         getCachedBitmap(mediaEntryName)?.let { return@withContext it }
         val zip = zipFile ?: return@withContext null
         val entry = zip.getEntry(mediaEntryName) ?: return@withContext null
-        val bytes = runCatching { zip.getInputStream(entry).use { it.readBytes() } }.getOrNull() ?: return@withContext null
+        if (entry.isDirectory || entry.size > MAX_IMAGE_BYTES) return@withContext null
+        val bytes = runCatching {
+            zip.getInputStream(entry).use { input ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    if (out.size() + n > MAX_IMAGE_BYTES) return@use null
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+        }.getOrNull() ?: return@withContext null
 
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
-
-        var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxEdgePx) sample *= 2
-
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-        if (bmp != null) putCachedBitmap(mediaEntryName, bmp)
+        val bmp = SafeBitmapDecoder.decodeByteArray(
+            bytes = bytes,
+            maxWidth = maxEdgePx,
+            maxHeight = maxEdgePx,
+            maxPixels = 3_000_000
+        )
+        if (bmp != null && !isClosed) putCachedBitmap(mediaEntryName, bmp)
         bmp
     }
 
@@ -392,6 +431,8 @@ class PptxEngine(private val file: File, private val document: ReaderDocument? =
     }
 
     override fun close() {
+        isClosed = true
+        AppMemoryManager.unregister(this)
         synchronized(this) {
             imageCache.clear()
             cachedBytes = 0L
@@ -401,6 +442,7 @@ class PptxEngine(private val file: File, private val document: ReaderDocument? =
     }
 
     companion object {
+        private const val MAX_IMAGE_BYTES = 24L * 1024L * 1024L
         private const val REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     }
 }

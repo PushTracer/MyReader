@@ -2,9 +2,9 @@ package com.myreader.feature.audio
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import com.myreader.core.memory.SafeBitmapDecoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -55,7 +55,12 @@ object AudiobookEngine {
                     ?.let { artist = it }
             duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
             retriever.embeddedPicture?.let { art ->
-                cover = BitmapFactory.decodeByteArray(art, 0, art.size)
+                cover = SafeBitmapDecoder.decodeByteArray(
+                    bytes = art,
+                    maxWidth = 1024,
+                    maxHeight = 1024,
+                    maxPixels = 1_048_576
+                )
             }
         }
         runCatching { retriever.release() }

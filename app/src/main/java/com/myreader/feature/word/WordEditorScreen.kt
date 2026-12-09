@@ -1,8 +1,8 @@
 package com.myreader.feature.word
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.widget.Toast
+import com.myreader.core.memory.SafeBitmapDecoder
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -103,7 +103,9 @@ import com.myreader.feature.tablet.readerWheelZoom
 import com.myreader.feature.tablet.rejectReaderPalm
 import com.myreader.feature.tablet.rememberTabletNotes
 import com.myreader.feature.tablet.tabletNoteIdentity
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
@@ -440,8 +442,15 @@ fun WordEditorScreen(
                         is DocxBlock.Image -> {
                             var imgBmp by remember(block.id, block.mediaName) { mutableStateOf<Bitmap?>(null) }
                             LaunchedEffect(block.mediaName) {
-                                imgBmp = DocxEngine.loadEmbeddedImageBytes(resolvedFile, block.mediaName, document)?.let { bytes ->
-                                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                imgBmp = withContext(Dispatchers.IO) {
+                                    DocxEngine.loadEmbeddedImageBytes(resolvedFile, block.mediaName, document)?.let { bytes ->
+                                        SafeBitmapDecoder.decodeByteArray(
+                                            bytes = bytes,
+                                            maxWidth = 1600,
+                                            maxHeight = 1600,
+                                            maxPixels = 2_500_000
+                                        )
+                                    }
                                 }
                             }
                             Surface(

@@ -1,8 +1,8 @@
 package com.myreader.feature.reader
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.provider.OpenableColumns
+import com.myreader.core.memory.SafeBitmapDecoder
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -784,7 +784,12 @@ fun TextReaderScreen(
                                         LaunchedEffect(block.entryName) {
                                             imgBmp = withContext(Dispatchers.IO) {
                                                 engine.loadEpubImageBytes(block.entryName)?.let { bytes ->
-                                                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                                    SafeBitmapDecoder.decodeByteArray(
+                                                        bytes = bytes,
+                                                        maxWidth = 1600,
+                                                        maxHeight = 1600,
+                                                        maxPixels = 2_500_000
+                                                    )
                                                 }
                                             }
                                         }

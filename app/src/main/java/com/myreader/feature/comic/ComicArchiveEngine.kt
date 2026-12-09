@@ -1,13 +1,18 @@
 package com.myreader.feature.comic
 
+import android.content.ComponentCallbacks2
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.util.LruCache
+import com.myreader.core.memory.AppMemoryManager
+import com.myreader.core.memory.MemoryTrimmable
+import com.myreader.core.memory.SafeBitmapDecoder
 import com.myreader.core.storage.LocalLibraryManager
 import com.myreader.core.storage.ReaderArchive
 import com.myreader.core.storage.ReaderDocument
 import com.myreader.feature.pdf.PdfRenderEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
 import java.io.RandomAccessFile
@@ -19,10 +24,11 @@ import java.util.zip.ZipFile
  * Multi-format comic & manga archive engine:
  * - Zero-extraction CBZ / ZIP streaming via ReaderArchive
  * - Direct image folder reading with natural ordering
- * - Stored (uncompressed method 0x30 / 0) RAR4 / RAR5 (.cbr) streaming parser
- * - Smart white-margin auto-crop via PdfRenderEngine.findContentBounds
+ * - Streaming Stored (uncompressed method 0x30 / 0) RAR4 / RAR5 (.cbr) parser via RandomAccessFile
+ * - Memory-bounded LruCache + SafeBitmapDecoder + smart white-margin auto-crop
  */
-class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument? = null) : Closeable {
+class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument? = null) :
+    Closeable, MemoryTrimmable {
 
     private sealed class PageSource {
         data class Zip(val entry: ZipEntry) : PageSource()
@@ -33,10 +39,20 @@ class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument
     private var zipFile: ReaderArchive? = null
     private var rarBytesFile: RandomAccessFile? = null
     private val sources: List<PageSource>
+    @Volatile
+    private var isClosed = false
     var unsupportedMessage: String? = null
         private set
 
+    private val cacheBytes: Int = (Runtime.getRuntime().maxMemory() / 8L)
+        .coerceIn(16L * 1024 * 1024, 48L * 1024 * 1024).toInt()
+
+    private val pageCache = object : LruCache<String, Bitmap>(cacheBytes) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
+    }
+
     init {
+        AppMemoryManager.register(this)
         if (document == null && archiveFile.isDirectory) {
             val imgs = scanDirectoryImages(archiveFile)
             sources = imgs.map { PageSource.FolderFile(it) }
@@ -45,10 +61,7 @@ class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument
             when (fmt) {
                 "rar4", "rar5" -> {
                     val entries = runCatching {
-                        archiveFile.inputStream().use { inp ->
-                            val headerAndData = inp.readBytes()
-                            if (fmt == "rar5") parseStoredRar5Entries(headerAndData) else parseStoredRar4Entries(headerAndData)
-                        }
+                        if (fmt == "rar5") parseStoredRar5Entries(archiveFile) else parseStoredRar4Entries(archiveFile)
                     }.getOrDefault(emptyList())
                     if (entries.isEmpty()) {
                         unsupportedMessage = "该 CBR 使用了固实或压缩存储（非 Stored），暂不支持直接流式读取"
@@ -70,6 +83,7 @@ class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument
                         scanImageEntries(zip.entries()).map { PageSource.Zip(it) }
                     } catch (e: Exception) {
                         zip.close()
+                        AppMemoryManager.unregister(this)
                         throw e
                     }
                 }
@@ -81,14 +95,17 @@ class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument
                 scanImageEntries(zip.entries()).map { PageSource.Zip(it) }
             } catch (e: Exception) {
                 zip.close()
+                AppMemoryManager.unregister(this)
                 throw e
             }
         }
     }
 
-    private val pageCache = object : LinkedHashMap<String, Bitmap>(10, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean {
-            return size > 8
+    override fun onTrimMemory(level: Int) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || level == 15) {
+            pageCache.evictAll()
+        } else {
+            pageCache.trimToSize(cacheBytes / 2)
         }
     }
 
@@ -106,31 +123,39 @@ class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument
         maxWidthPx: Int,
         autoCropMargins: Boolean = false
     ): Bitmap? = withContext(Dispatchers.IO) {
+        if (isClosed) return@withContext null
         val source = sources.getOrNull(index) ?: return@withContext null
-        val targetW = maxWidthPx.coerceIn(480, 2400)
+        val targetW = maxWidthPx.coerceIn(480, 2048)
         val cacheKey = "${index}_${targetW}_$autoCropMargins"
-        synchronized(pageCache) {
-            pageCache[cacheKey]?.takeIf { !it.isRecycled }?.let { return@withContext it }
-        }
+        pageCache.get(cacheKey)?.takeIf { !it.isRecycled }?.let { return@withContext it }
 
-        val rawBytes = readSourceBytes(source) ?: return@withContext null
+        val decoded = when (source) {
+            is PageSource.FolderFile -> {
+                if (!source.file.isFile || source.file.length() !in 1..MAX_ENTRY_BYTES) {
+                    null
+                } else {
+                    SafeBitmapDecoder.decodeFile(
+                        path = source.file.absolutePath,
+                        maxWidth = targetW,
+                        maxHeight = MAX_PAGE_HEIGHT,
+                        maxPixels = MAX_PAGE_PIXELS
+                    )
+                }
+            }
+            is PageSource.Zip, is PageSource.RarSlice -> {
+                val rawBytes = readSourceBytes(source) ?: return@withContext null
+                SafeBitmapDecoder.decodeByteArray(
+                    bytes = rawBytes,
+                    maxWidth = targetW,
+                    maxHeight = MAX_PAGE_HEIGHT,
+                    maxPixels = MAX_PAGE_PIXELS
+                )
+            }
+        } ?: return@withContext null
 
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
-
-        var sample = 1
-        while (bounds.outWidth / sample > targetW * 1.4f) {
-            sample *= 2
-        }
-        val opts = BitmapFactory.Options().apply {
-            inSampleSize = sample
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts) ?: return@withContext null
         val finalBmp = if (autoCropMargins) cropWhiteMargins(decoded) else decoded
-        synchronized(pageCache) {
-            pageCache[cacheKey] = finalBmp
+        if (!isClosed) {
+            pageCache.put(cacheKey, finalBmp)
         }
         finalBmp
     }
@@ -144,7 +169,7 @@ class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument
                 val zf = zipFile ?: return@runCatching null
                 if (source.entry.size > MAX_ENTRY_BYTES) return@runCatching null
                 zf.getInputStream(source.entry).use { input ->
-                    val output = java.io.ByteArrayOutputStream()
+                    val output = ByteArrayOutputStream()
                     val buffer = ByteArray(32 * 1024)
                     while (true) {
                         val count = input.read(buffer)
@@ -187,7 +212,8 @@ class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument
         maxWidthPx: Int,
         autoCropMargins: Boolean = false
     ) = withContext(Dispatchers.IO) {
-        for (delta in listOf(1, 2, -1)) {
+        if (AppMemoryManager.isHeapTight()) return@withContext
+        for (delta in listOf(1, -1)) {
             val target = index + delta
             if (target in 0 until pageCount) {
                 runCatching { renderPage(target, maxWidthPx, autoCropMargins) }
@@ -196,7 +222,9 @@ class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument
     }
 
     override fun close() {
-        synchronized(pageCache) { pageCache.clear() }
+        isClosed = true
+        AppMemoryManager.unregister(this)
+        pageCache.evictAll()
         runCatching { zipFile?.close() }
         runCatching { rarBytesFile?.close() }
     }
@@ -205,6 +233,9 @@ class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument
 
     companion object {
         private const val MAX_ENTRY_BYTES = 40L * 1024L * 1024L
+        private const val MAX_RAR_HEADER_BYTES = 1024 * 1024
+        private const val MAX_PAGE_HEIGHT = 3200
+        private const val MAX_PAGE_PIXELS = 4_500_000
 
         fun detectFormat(file: File): String {
             if (file.isDirectory) return "dir"
@@ -225,6 +256,153 @@ class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument
                 .toList()
         }
 
+        fun parseStoredRar4Entries(file: File): List<RarEntrySlice> {
+            if (!file.isFile) return emptyList()
+            return runCatching {
+                RandomAccessFile(file, "r").use { raf ->
+                    val fileLen = raf.length()
+                    if (fileLen < 14L) return@use emptyList()
+                    val out = mutableListOf<RarEntrySlice>()
+                    var pos = 7L
+                    val prefix = ByteArray(11)
+
+                    fun u16(buf: ByteArray, o: Int) = (buf[o].toInt() and 0xFF) or ((buf[o + 1].toInt() and 0xFF) shl 8)
+                    fun u32(buf: ByteArray, o: Int): Long = (buf[o].toLong() and 0xFF) or
+                        ((buf[o + 1].toLong() and 0xFF) shl 8) or
+                        ((buf[o + 2].toLong() and 0xFF) shl 16) or
+                        ((buf[o + 3].toLong() and 0xFF) shl 24)
+
+                    while (pos + 7L <= fileLen) {
+                        raf.seek(pos)
+                        val prefRead = minOf(11L, fileLen - pos).toInt()
+                        raf.readFully(prefix, 0, prefRead)
+                        val headType = prefix[2].toInt() and 0xFF
+                        val headFlags = u16(prefix, 3)
+                        val headSize = u16(prefix, 5)
+                        if (headSize < 7 || headSize > MAX_RAR_HEADER_BYTES || pos + headSize > fileLen) break
+                        if (headType == 0x7B) break
+
+                        if (headType == 0x74) {
+                            if (headSize < 32 || pos + headSize.toLong() > fileLen) break
+                            val hdr = ByteArray(headSize)
+                            raf.seek(pos)
+                            raf.readFully(hdr)
+                            var packSize = u32(hdr, 7)
+                            var unpSize = u32(hdr, 11)
+                            val method = hdr[25].toInt() and 0xFF
+                            val nameSize = u16(hdr, 26)
+                            var cursor = 32
+                            if ((headFlags and 0x0100) != 0) {
+                                if (cursor + 8 > headSize) break
+                                val highPack = u32(hdr, cursor)
+                                val highUnp = u32(hdr, cursor + 4)
+                                if (highPack > 0x7FFF_FFFFL || highUnp > 0x7FFF_FFFFL) break
+                                packSize = packSize or (highPack shl 32)
+                                unpSize = unpSize or (highUnp shl 32)
+                                cursor += 8
+                            }
+                            if (packSize < 0L || unpSize < 0L || cursor + nameSize > headSize) break
+                            val rawName = hdr.copyOfRange(cursor, cursor + nameSize)
+                            val nameBytes = if ((headFlags and 0x0200) != 0) {
+                                val zeroIdx = rawName.indexOf(0.toByte())
+                                if (zeroIdx >= 0) rawName.copyOf(zeroIdx) else rawName
+                            } else rawName
+                            val name = String(nameBytes, Charset.forName("UTF-8")).replace('\\', '/')
+                            val dataStart = pos + headSize.toLong()
+                            if (packSize > fileLen - dataStart) break
+                            val dataEnd = dataStart + packSize
+                            val isDir = (headFlags and 0xE0) == 0xE0
+                            if (!isDir && method == 0x30 && (headFlags and 0x04) == 0 && packSize == unpSize && unpSize in 1..MAX_ENTRY_BYTES) {
+                                if (isImageEntryName(name)) {
+                                    out.add(RarEntrySlice(name, dataStart, unpSize))
+                                }
+                            }
+                            pos = dataEnd
+                            continue
+                        }
+
+                        val addSize = if ((headFlags and 0x8000) != 0 && prefRead >= 11) u32(prefix, 7) else 0L
+                        val nextPos = pos + headSize.toLong() + addSize
+                        if (nextPos <= pos || nextPos > fileLen) break
+                        pos = nextPos
+                    }
+                    out
+                }
+            }.getOrDefault(emptyList())
+        }
+
+        fun parseStoredRar5Entries(file: File): List<RarEntrySlice> {
+            if (!file.isFile) return emptyList()
+            return runCatching {
+                RandomAccessFile(file, "r").use { raf ->
+                    val fileLen = raf.length()
+                    if (fileLen < 16L) return@use emptyList()
+                    val out = mutableListOf<RarEntrySlice>()
+                    var pos = 8L
+                    val vintBuf = ByteArray(16)
+
+                    while (pos + 6L <= fileLen) {
+                        val sizeOffset = pos + 4L
+                        val probeLen = minOf(vintBuf.size.toLong(), fileLen - sizeOffset).toInt()
+                        if (probeLen <= 0) break
+                        raf.seek(sizeOffset)
+                        raf.readFully(vintBuf, 0, probeLen)
+
+                        val (headSize, p1Rel) = readRarVint(vintBuf, 0, probeLen)
+                        val headStart = sizeOffset + p1Rel.toLong()
+                        val headEnd = headStart + headSize
+                        if (headSize <= 0L || headSize > MAX_RAR_HEADER_BYTES || headEnd > fileLen) break
+
+                        val hdr = ByteArray(headSize.toInt())
+                        raf.seek(headStart)
+                        raf.readFully(hdr)
+
+                        val (headType, p2) = readRarVint(hdr, 0)
+                        val (headFlags, p3) = readRarVint(hdr, p2)
+                        if (headType < 0L || headFlags < 0L) break
+                        var cur = p3
+                        if ((headFlags and 0x01L) != 0L) {
+                            val r = readRarVint(hdr, cur)
+                            if (r.first < 0L) break
+                            cur = r.second
+                        }
+                        val dataSize = if ((headFlags and 0x02L) != 0L) {
+                            val r = readRarVint(hdr, cur)
+                            if (r.first < 0L) break
+                            cur = r.second
+                            r.first
+                        } else 0L
+                        if (dataSize < 0L || dataSize > fileLen - headEnd) break
+                        if (headType == 5L) break
+                        if (headType == 2L) {
+                            val (fileFlags, f1) = readRarVint(hdr, cur)
+                            val (unpSize, f2) = readRarVint(hdr, f1)
+                            val (_, f3) = readRarVint(hdr, f2) // attributes
+                            var fc = f3
+                            if ((fileFlags and 0x02L) != 0L && fc + 4 <= hdr.size) fc += 4
+                            if ((fileFlags and 0x04L) != 0L && fc + 4 <= hdr.size) fc += 4
+                            val (compInfo, c1) = readRarVint(hdr, fc)
+                            val (_, c2) = readRarVint(hdr, c1) // host os
+                            val (nameLen, c3) = readRarVint(hdr, c2)
+                            val isDir = (fileFlags and 0x01L) != 0L
+                            val method = ((compInfo shr 7) and 0x07L).toInt()
+                            val nl = if (nameLen in 1L..hdr.size.toLong()) nameLen.toInt() else -1
+                            if (nl > 0 && c3 + nl <= hdr.size) {
+                                val name = String(hdr, c3, nl, Charset.forName("UTF-8")).replace('\\', '/')
+                                if (!isDir && method == 0 && dataSize == unpSize && unpSize in 1..MAX_ENTRY_BYTES && isImageEntryName(name)) {
+                                    out.add(RarEntrySlice(name, headEnd, unpSize))
+                                }
+                            }
+                        }
+                        val nextPos = headEnd + dataSize
+                        if (nextPos <= pos) break
+                        pos = nextPos
+                    }
+                    out
+                }
+            }.getOrDefault(emptyList())
+        }
+
         fun parseStoredRar4Entries(data: ByteArray): List<RarEntrySlice> {
             if (data.size < 14) return emptyList()
             val out = mutableListOf<RarEntrySlice>()
@@ -242,7 +420,7 @@ class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument
                 if (headSize < 7 || pos + headSize > data.size) break
                 if (headType == 0x7B) break
                 if (headType == 0x74) {
-                    if (pos + 32 > data.size) break
+                    if (headSize < 32 || pos + headSize > data.size) break
                     var packSize = u32(pos + 7)
                     var unpSize = u32(pos + 11)
                     val method = data[pos + 25].toInt() and 0xFF
@@ -250,11 +428,14 @@ class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument
                     var cursor = pos + 32
                     if ((headFlags and 0x0100) != 0) {
                         if (cursor + 8 > pos + headSize) break
-                        packSize = packSize or (u32(cursor) shl 32)
-                        unpSize = unpSize or (u32(cursor + 4) shl 32)
+                        val highPack = u32(cursor)
+                        val highUnp = u32(cursor + 4)
+                        if (highPack > 0x7FFF_FFFFL || highUnp > 0x7FFF_FFFFL) break
+                        packSize = packSize or (highPack shl 32)
+                        unpSize = unpSize or (highUnp shl 32)
                         cursor += 8
                     }
-                    if (cursor + nameSize > pos + headSize) break
+                    if (packSize < 0L || unpSize < 0L || cursor + nameSize > pos + headSize) break
                     val rawName = data.copyOfRange(cursor, cursor + nameSize)
                     val nameBytes = if ((headFlags and 0x0200) != 0) {
                         val zeroIdx = rawName.indexOf(0.toByte())
@@ -279,17 +460,18 @@ class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument
             return out
         }
 
-        private fun readRarVint(buf: ByteArray, start: Int): Pair<Long, Int> {
+        private fun readRarVint(buf: ByteArray, start: Int, limit: Int = buf.size): Pair<Long, Int> {
             var pos = start
             var v = 0L
             var shift = 0
-            while (pos < buf.size && shift < 63) {
+            val maxEnd = minOf(limit, buf.size)
+            while (pos < maxEnd && shift < 63) {
                 val b = buf[pos++].toInt() and 0xFF
                 v = v or ((b.toLong() and 0x7FL) shl shift)
                 if ((b and 0x80) == 0) return v to pos
                 shift += 7
             }
-            return 0L to buf.size
+            return -1L to maxEnd
         }
 
         fun parseStoredRar5Entries(data: ByteArray): List<RarEntrySlice> {
@@ -303,13 +485,20 @@ class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument
                 if (headSize <= 0 || headEnd > data.size) break
                 val (headType, p2) = readRarVint(data, p1)
                 val (headFlags, p3) = readRarVint(data, p2)
+                if (headType < 0L || headFlags < 0L) break
                 var cur = p3
-                if ((headFlags and 0x01L) != 0L) cur = readRarVint(data, cur).second
+                if ((headFlags and 0x01L) != 0L) {
+                    val r = readRarVint(data, cur)
+                    if (r.first < 0L) break
+                    cur = r.second
+                }
                 val dataSize = if ((headFlags and 0x02L) != 0L) {
                     val r = readRarVint(data, cur)
+                    if (r.first < 0L) break
                     cur = r.second
                     r.first
                 } else 0L
+                if (dataSize < 0L || dataSize > data.size - headEnd) break
                 if (headType == 5L) break
                 if (headType == 2L) {
                     val (fileFlags, f1) = readRarVint(data, cur)
@@ -323,17 +512,17 @@ class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument
                     val (nameLen, c3) = readRarVint(data, c2)
                     val isDir = (fileFlags and 0x01L) != 0L
                     val method = ((compInfo shr 7) and 0x07L).toInt()
-                    val nl = nameLen.toInt()
+                    val nl = if (nameLen in 1L..headEnd.toLong()) nameLen.toInt() else -1
                     if (nl > 0 && c3 + nl <= headEnd) {
                         val name = String(data, c3, nl, Charset.forName("UTF-8")).replace('\\', '/')
                         if (!isDir && method == 0 && dataSize == unpSize && unpSize in 1..MAX_ENTRY_BYTES && isImageEntryName(name)) {
-                            if (headEnd.toLong() + dataSize <= data.size) {
-                                out.add(RarEntrySlice(name, headEnd.toLong(), unpSize))
-                            }
+                            out.add(RarEntrySlice(name, headEnd.toLong(), unpSize))
                         }
                     }
                 }
-                pos = (headEnd.toLong() + dataSize).toInt()
+                val nextPos = headEnd.toLong() + dataSize
+                if (nextPos <= pos || nextPos > data.size) break
+                pos = nextPos.toInt()
             }
             return out
         }
@@ -363,20 +552,37 @@ class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument
 
         fun extractFirstImageBytes(archiveFile: File): ByteArray? = runCatching {
             if (archiveFile.isDirectory) {
-                return@runCatching scanDirectoryImages(archiveFile).firstOrNull()?.readBytes()
+                return@runCatching scanDirectoryImages(archiveFile).firstOrNull()
+                    ?.takeIf { it.length() in 1..MAX_ENTRY_BYTES }
+                    ?.readBytes()
             }
             val fmt = detectFormat(archiveFile)
             if (fmt == "rar4" || fmt == "rar5") {
-                val raw = archiveFile.readBytes()
-                val list = (if (fmt == "rar5") parseStoredRar5Entries(raw) else parseStoredRar4Entries(raw))
+                val list = (if (fmt == "rar5") parseStoredRar5Entries(archiveFile) else parseStoredRar4Entries(archiveFile))
                     .sortedWith { a, b -> LocalLibraryManager.NaturalNameComparator.compare(a.name, b.name) }
                 val first = list.firstOrNull() ?: return@runCatching null
-                return@runCatching raw.copyOfRange(first.offset.toInt(), (first.offset + first.size).toInt())
+                if (first.size !in 1..MAX_ENTRY_BYTES) return@runCatching null
+                return@runCatching RandomAccessFile(archiveFile, "r").use { raf ->
+                    val buf = ByteArray(first.size.toInt())
+                    raf.seek(first.offset)
+                    raf.readFully(buf)
+                    buf
+                }
             }
             ZipFile(archiveFile).use { zip ->
                 val first = scanImageEntries(zip).firstOrNull() ?: return@use null
                 if (first.size > MAX_ENTRY_BYTES) return@use null
-                zip.getInputStream(first).use { it.readBytes() }
+                zip.getInputStream(first).use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (out.size() + n > MAX_ENTRY_BYTES) return@use null
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                }
             }
         }.getOrNull()
 
@@ -384,8 +590,7 @@ class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument
             if (archiveFile.isDirectory) return@runCatching scanDirectoryImages(archiveFile).size
             val fmt = detectFormat(archiveFile)
             if (fmt == "rar4" || fmt == "rar5") {
-                val raw = archiveFile.readBytes()
-                return@runCatching (if (fmt == "rar5") parseStoredRar5Entries(raw) else parseStoredRar4Entries(raw)).size
+                return@runCatching (if (fmt == "rar5") parseStoredRar5Entries(archiveFile) else parseStoredRar4Entries(archiveFile)).size
             }
             ZipFile(archiveFile).use { zip -> scanImageEntries(zip).size }
         }.getOrDefault(0)

@@ -123,10 +123,22 @@ import com.myreader.feature.tablet.rememberTabletNotes
 import com.myreader.core.storage.LibraryItemEntity
 import com.myreader.core.storage.ReaderDocument
 import com.myreader.core.storage.MyReaderDatabase
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicReference
+
+private data class PdfOpenResult(
+    val engine: PdfRenderEngine?,
+    val encrypted: Boolean,
+    val pwdWrong: Boolean,
+    val structureFile: File?
+)
 
 enum class PdfViewMode(val label: String) {
     SINGLE_PAGE("单页滑动/点按"),
@@ -175,69 +187,127 @@ fun PdfReaderScreen(
 
     var outlines by remember(item.id, resolvedFile.absolutePath) { mutableStateOf<List<PdfOutlineNode>>(emptyList()) }
     var pageTexts by remember(item.id, resolvedFile.absolutePath) { mutableStateOf<List<String>>(emptyList()) }
+    var structureFile by remember(item.id, resolvedFile.absolutePath) { mutableStateOf<File?>(null) }
+    var isIndexingStructure by remember(item.id, resolvedFile.absolutePath) { mutableStateOf(false) }
+
+    val pendingEngineRef = remember(item.id, resolvedFile.absolutePath) {
+        AtomicReference<PdfRenderEngine?>(null)
+    }
+
+    DisposableEffect(item.id, resolvedFile.absolutePath) {
+        onDispose {
+            pendingEngineRef.getAndSet(null)?.close()
+        }
+    }
 
     LaunchedEffect(item.id, resolvedFile.absolutePath, submittedPassword) {
         isEngineLoading = true
+        pendingEngineRef.getAndSet(null)?.close()
         val prev = engine
         engine = null
         prev?.close()
+        outlines = emptyList()
+        pageTexts = emptyList()
+        structureFile = null
+        isIndexingStructure = false
+
         val result = withContext(Dispatchers.IO) {
-            val rawBytes = runCatching {
-                when {
-                    document != null -> document.openStream().use { it.readBytes() }
-                    resolvedFile.isFile -> resolvedFile.readBytes()
-                    else -> null
-                }
-            }.getOrNull()
-
+            val ioContext = currentCoroutineContext()
             var opened: PdfRenderEngine? = null
-            var encrypted = rawBytes?.let { PdfStructureEngine.isEncryptedPdf(it) } == true
+            var encrypted = false
             var pwdWrong = false
+            var resolvedStructFile: File? = null
+            var tempDec: File? = null
 
-            if (submittedPassword == null) {
-                opened = runCatching {
-                    if (document == null) PdfRenderEngine(resolvedFile) else PdfRenderEngine(document.openDescriptor())
-                }.getOrNull()
-                if (opened == null && !encrypted && rawBytes != null) {
-                    encrypted = PdfStructureEngine.isEncryptedPdf(rawBytes)
-                }
-            } else {
-                val pwd = submittedPassword.orEmpty()
-                if (rawBytes != null) {
-                    val tempDec = File.createTempFile("pdf_dec_", ".pdf", context.cacheDir)
-                    val decryptedOk = PdfStructureEngine.decryptStandardPdf(rawBytes, pwd, tempDec)
-                    if (decryptedOk) {
-                        opened = runCatching { PdfRenderEngine(tempDec, tempFileToDelete = tempDec) }.getOrNull()
-                        if (opened != null) {
-                            val decBytes = runCatching { tempDec.readBytes() }.getOrNull()
-                            if (decBytes != null) {
-                                outlines = PdfStructureEngine.extractOutlines(decBytes)
-                                pageTexts = PdfStructureEngine.extractPageTexts(decBytes)
+            try {
+                if (submittedPassword == null) {
+                    opened = runCatching {
+                        if (document == null) PdfRenderEngine(resolvedFile) else PdfRenderEngine(document.openDescriptor())
+                    }.getOrNull()
+                    if (opened != null) {
+                        resolvedStructFile = if (document == null) resolvedFile else null
+                    } else {
+                        encrypted = PdfStructureEngine.isEncryptedPdf(resolvedFile, document)
+                    }
+                } else {
+                    encrypted = true
+                    val pwd = submittedPassword.orEmpty()
+                    val candidateTemp = runCatching { File.createTempFile("pdf_dec_", ".pdf", context.cacheDir) }.getOrNull()
+                    tempDec = candidateTemp
+                    if (candidateTemp != null) {
+                        val decryptedOk = PdfStructureEngine.decryptStandardPdf(
+                            file = if (document == null) resolvedFile else null,
+                            document = document,
+                            password = pwd,
+                            outputFile = candidateTemp,
+                            cancelCheck = { ioContext.ensureActive() }
+                        )
+                        if (decryptedOk) {
+                            opened = runCatching { PdfRenderEngine(candidateTemp, tempFileToDelete = candidateTemp) }.getOrNull()
+                            if (opened != null) {
+                                resolvedStructFile = candidateTemp
+                                tempDec = null
+                            } else {
+                                candidateTemp.delete()
+                                tempDec = null
+                                pwdWrong = true
                             }
                         } else {
-                            tempDec.delete()
+                            candidateTemp.delete()
+                            tempDec = null
                             pwdWrong = true
                         }
                     } else {
-                        tempDec.delete()
                         pwdWrong = true
                     }
-                } else {
-                    pwdWrong = true
                 }
+                if (!ioContext.isActive) {
+                    opened?.close()
+                    tempDec?.delete()
+                    throw CancellationException()
+                }
+                pendingEngineRef.getAndSet(opened)?.close()
+                PdfOpenResult(opened, encrypted, pwdWrong, resolvedStructFile)
+            } catch (t: Throwable) {
+                opened?.close()
+                tempDec?.delete()
+                throw t
             }
-
-            if (opened != null && rawBytes != null && !encrypted) {
-                outlines = PdfStructureEngine.extractOutlines(rawBytes)
-                pageTexts = PdfStructureEngine.extractPageTexts(rawBytes)
-            }
-            Triple(opened, encrypted, pwdWrong)
         }
-        passwordProtected = result.second || submittedPassword != null
-        engine = result.first
-        needsPassword = result.second && result.first == null
-        passwordError = if (result.third) "密码错误或暂不支持该 PDF 加密算法" else null
+        val handedOffEngine = pendingEngineRef.getAndSet(null) ?: result.engine
+        passwordProtected = result.encrypted || submittedPassword != null
+        structureFile = result.structureFile
+        engine = handedOffEngine
+        needsPassword = (result.encrypted || result.pwdWrong) && handedOffEngine == null
+        passwordError = if (result.pwdWrong) "密码错误或暂不支持该 PDF 加密算法" else null
         isEngineLoading = false
+    }
+
+    LaunchedEffect(engine, structureFile) {
+        if (engine == null) return@LaunchedEffect
+        val targetFile = structureFile
+        val targetDoc = if (targetFile == null) document else null
+        if (targetFile == null && targetDoc == null) return@LaunchedEffect
+        isIndexingStructure = true
+        val structure = withContext(Dispatchers.IO) {
+            val ioContext = currentCoroutineContext()
+            try {
+                PdfStructureEngine.extractStructure(
+                    file = targetFile,
+                    document = targetDoc,
+                    cancelCheck = { ioContext.ensureActive() }
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        if (structure != null) {
+            outlines = structure.outlines
+            pageTexts = structure.pageTexts
+        }
+        isIndexingStructure = false
     }
 
     DisposableEffect(engine) {
@@ -475,6 +545,7 @@ fun PdfReaderScreen(
                         onSearchFocusChanged = { searchFocused = it },
                         onJumpPage = ::jumpToPage,
                         onDeleteBookmark = notes::delete,
+                        isIndexingStructure = isIndexingStructure,
                         modifier = Modifier.statusBarsPadding()
                     )
                 }
@@ -891,6 +962,7 @@ fun PdfReaderScreen(
                         showToolsSheet = false
                     },
                     onDeleteBookmark = notes::delete,
+                    isIndexingStructure = isIndexingStructure,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(420.dp)
@@ -947,6 +1019,7 @@ private fun PdfStructurePanel(
     onJumpPage: (Int) -> Unit,
     onDeleteBookmark: (BookmarkEntity) -> Unit,
     onSearchFocusChanged: (Boolean) -> Unit = {},
+    isIndexingStructure: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val searchHits = remember(pageTexts, searchQuery) {
@@ -1073,7 +1146,15 @@ private fun PdfStructurePanel(
                             .onFocusChanged { onSearchFocusChanged(it.hasFocus) }
                     )
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (searchQuery.isNotBlank() && searchHits.isEmpty()) {
+                        if (isIndexingStructure && pageTexts.isEmpty()) {
+                            item {
+                                Text(
+                                    "正在后台索引全文文本，请稍候…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        } else if (searchQuery.isNotBlank() && searchHits.isEmpty()) {
                             item {
                                 Text(
                                     if (pageTexts.all { it.isBlank() }) "该 PDF 可能为纯扫描图片版，暂无可搜索文本层。" else "未找到匹配关键词的内容。",

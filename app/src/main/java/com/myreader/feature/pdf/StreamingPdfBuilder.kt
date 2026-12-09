@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.net.Uri
 import androidx.exifinterface.media.ExifInterface
+import com.myreader.core.memory.SafeBitmapDecoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -180,37 +181,68 @@ object StreamingPdfBuilder {
         jpegQuality: Int,
         allowDirectEmbed: Boolean
     ): PreparedJpeg? {
-        val rawBytes = context.contentResolver.openInputStream(spec.uri)?.use { it.readBytes() }
-            ?: return null
-        if (rawBytes.size < 4) return null
+        val header = ByteArray(2)
+        val headerRead = context.contentResolver.openInputStream(spec.uri)?.use { inp ->
+            inp.read(header)
+        } ?: return null
+        if (headerRead < 2) return null
 
-        val exifRotation = readExifRotation(rawBytes)
+        val exifRotation = readExifRotation(context, spec.uri)
         val totalRotation = (exifRotation + spec.rotationDegrees) % 360
 
-        val isRawJpeg = (rawBytes[0] == 0xFF.toByte() && rawBytes[1] == 0xD8.toByte())
-        if (allowDirectEmbed && isRawJpeg && totalRotation == 0 && jpegQuality >= 95) {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-            if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        val openedBounds = context.contentResolver.openInputStream(spec.uri)?.use { inp ->
+            BitmapFactory.decodeStream(inp, null, bounds)
+            true
+        } ?: false
+        if (!openedBounds || bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        val maxDirectEmbedBytes = 16L * 1024L * 1024L
+        val isRawJpeg = (header[0] == 0xFF.toByte() && header[1] == 0xD8.toByte())
+        if (allowDirectEmbed && isRawJpeg && totalRotation == 0 && jpegQuality >= 95 &&
+            (spec.sizeBytes <= 0L || spec.sizeBytes <= maxDirectEmbedBytes)
+        ) {
+            val rawBytes = context.contentResolver.openInputStream(spec.uri)?.use { inp ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val n = inp.read(buf)
+                    if (n < 0) break
+                    if (out.size() + n > maxDirectEmbedBytes) return@use null
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+            if (rawBytes != null && rawBytes.size >= 4) {
                 return PreparedJpeg(rawBytes, bounds.outWidth, bounds.outHeight)
             }
         }
 
-        // Decode with safe downsampling cap (max ~2400px long edge) to prevent OOM on 48MP photos
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-
-        var sample = 1
-        val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-        while (maxDim / sample > 2400) sample *= 2
+        // Decode with safe downsampling cap (max ~2400px long edge & 4.5MP) to prevent OOM on 48MP photos
+        val sample = SafeBitmapDecoder.computeInSampleSize(
+            srcWidth = bounds.outWidth,
+            srcHeight = bounds.outHeight,
+            maxWidth = 2400,
+            maxHeight = 2400,
+            maxPixels = 4_500_000
+        )
 
         val decodeOpts = BitmapFactory.Options().apply {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.RGB_565
         }
-        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
-            ?: return null
+        val decoded = try {
+            context.contentResolver.openInputStream(spec.uri)?.use { inp ->
+                BitmapFactory.decodeStream(inp, null, decodeOpts)
+            }
+        } catch (_: OutOfMemoryError) {
+            decodeOpts.inSampleSize = (decodeOpts.inSampleSize * 2).coerceAtLeast(2)
+            runCatching {
+                context.contentResolver.openInputStream(spec.uri)?.use { inp ->
+                    BitmapFactory.decodeStream(inp, null, decodeOpts)
+                }
+            }.getOrNull()
+        } ?: return null
 
         val oriented = if (totalRotation != 0) {
             val matrix = Matrix().apply { postRotate(totalRotation.toFloat()) }
@@ -227,14 +259,16 @@ object StreamingPdfBuilder {
         return PreparedJpeg(baos.toByteArray(), outW, outH)
     }
 
-    private fun readExifRotation(bytes: ByteArray): Int = runCatching {
-        val exif = ExifInterface(bytes.inputStream())
-        when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> 90
-            ExifInterface.ORIENTATION_ROTATE_180 -> 180
-            ExifInterface.ORIENTATION_ROTATE_270 -> 270
-            else -> 0
-        }
+    private fun readExifRotation(context: Context, uri: Uri): Int = runCatching {
+        context.contentResolver.openInputStream(uri)?.use { inp ->
+            val exif = ExifInterface(inp)
+            when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                else -> 0
+            }
+        } ?: 0
     }.getOrDefault(0)
 
     private data class Placement(
