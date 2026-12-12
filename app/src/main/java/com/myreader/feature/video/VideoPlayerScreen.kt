@@ -59,7 +59,13 @@ import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Subtitles
-import androidx.compose.material3.AlertDialog
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -200,6 +206,8 @@ fun VideoPlayerScreen(
 
     LaunchedEffect(isMiniWindow) {
         if (isMiniWindow) {
+            showTracksSheet = false
+            scrubPreviewPosMs = -1L
             showControls = false
             gestureBanner = null
             longPressBoost = false
@@ -331,9 +339,25 @@ fun VideoPlayerScreen(
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
+    // Android 12+ handles automatic PiP as part of the home gesture.
+    if (android.os.Build.VERSION.SDK_INT >= 31 && activity != null) {
+        DisposableEffect(activity, isPlaying, showTracksSheet, item.isPrivate) {
+            runCatching {
+                activity.setPictureInPictureParams(PictureInPictureParams.Builder()
+                    .setAutoEnterEnabled(isPlaying && !showTracksSheet && !item.isPrivate)
+                    .setSeamlessResizeEnabled(true).build())
+            }
+            onDispose {
+                runCatching {
+                    activity.setPictureInPictureParams(PictureInPictureParams.Builder()
+                        .setAutoEnterEnabled(false).build())
+                }
+            }
+        }
+    }
     DisposableEffect(lifecycleOwner, exoPlayer, activity) {
         (activity as? MainActivity)?.autoPipParamsProvider = {
-            if (!exoPlayer.isPlaying) null
+            if (!exoPlayer.isPlaying || showTracksSheet || item.isPrivate) null
             else {
                 val vs = exoPlayer.videoSize
                 val ratio = if (vs.width > 0 && vs.height > 0) {
@@ -362,7 +386,7 @@ fun VideoPlayerScreen(
                         AudioPlaybackBridge.startOrUpdate(
                             context,
                             AudioNotificationState(
-                                title = item.title,
+                                title = if (item.isPrivate) "私密视频" else item.title,
                                 subtitle = "视频后台听音中",
                                 isPlaying = exoPlayer.isPlaying,
                                 positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
@@ -526,9 +550,20 @@ fun VideoPlayerScreen(
         }
     }
 
+    val settingsOpen = showTracksSheet && !isMiniWindow
+    val sidePanel = cfg.screenWidthDp >= 700 || cfg.screenWidthDp > cfg.screenHeightDp
+    val panelWidth = minOf(356, cfg.screenWidthDp / 2).dp
+    val panelHeight = minOf(380, cfg.screenHeightDp / 2).dp
+    BackHandler(enabled = settingsOpen) { showTracksSheet = false }
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .padding(
+                end = if (settingsOpen && sidePanel) panelWidth else 0.dp,
+                bottom = if (settingsOpen && !sidePanel) panelHeight else 0.dp
+            )
+            .clipToBounds()
             .background(Color.Black)
             .focusRequester(focusRequester)
             .focusable()
@@ -765,7 +800,7 @@ fun VideoPlayerScreen(
 
         // Sleek Translucent Top & Bottom Video Controls (strictly hidden in PiP / mini-window mode)
         AnimatedVisibility(
-            visible = showControls && !isMiniWindow,
+            visible = showControls && !isMiniWindow && !settingsOpen,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
@@ -800,16 +835,18 @@ fun VideoPlayerScreen(
                         }
                         Text(
                             text = when {
-                                remoteEncryptedStreamSpec != null -> "云端 AES-256-GCM 零落盘实时硬解 · 防截屏保护"
-                                !remoteStreamUrl.isNullOrBlank() && remoteStreamHeaders.isNotEmpty() -> "局域网加密内容实时流式预览（不保存本地）"
+                                remoteEncryptedStreamSpec != null -> "加密流媒体 · 防截屏保护"
+                                !remoteStreamUrl.isNullOrBlank() && remoteStreamHeaders.isNotEmpty() -> "局域网直连 · 进度同步"
                                 !remoteStreamUrl.isNullOrBlank() -> "局域网实时流式预览（不保存本地）· 支持进度拖拽"
                                 item.isPrivate -> "AES-256-GCM 零落盘流式硬解"
                                 else -> "Media3 硬件加速播放 · 长按 2x 倍速"
                             },
                             color = Color.White.copy(alpha = 0.72f),
-                            style = MaterialTheme.typography.labelSmall
+                            style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis
                         )
                     }
+                    Row(Modifier.widthIn(max = (cfg.screenWidthDp * 0.55f).dp)
+                        .horizontalScroll(rememberScrollState())) {
                     IconButton(onClick = { showTracksSheet = true }) {
                         Icon(Icons.Rounded.Audiotrack, "音轨与字幕", tint = Color.White)
                     }
@@ -899,6 +936,8 @@ fun VideoPlayerScreen(
                     }) {
                         Icon(Icons.Rounded.PictureInPictureAlt, "画中画", tint = Color.White)
                     }
+                }
+
                 }
 
                 // Center Play/Pause Glass Button
@@ -1014,15 +1053,24 @@ fun VideoPlayerScreen(
             }
         }
 
-        if (showTracksSheet) {
+    }
+        if (settingsOpen) {
             var trackTab by remember { mutableIntStateOf(0) }
             val audioTracks = remember(currentTracks) { VideoPlayerHelpers.extractTracks(currentTracks, C.TRACK_TYPE_AUDIO) }
             val subTracks = remember(currentTracks) { VideoPlayerHelpers.extractTracks(currentTracks, C.TRACK_TYPE_TEXT) }
-            AlertDialog(
-                onDismissRequest = { showTracksSheet = false },
-                title = { Text("音轨与字幕设置") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Surface(
+                modifier = if (sidePanel) Modifier.align(Alignment.CenterEnd).width(panelWidth).fillMaxSize()
+                    else Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(panelHeight),
+                tonalElevation = 4.dp
+            ) {
+                Column(Modifier.navigationBarsPadding()
+                    .then(if (sidePanel) Modifier.statusBarsPadding() else Modifier)
+                    .verticalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("音轨与字幕", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                        TextButton(onClick = { showTracksSheet = false }) { Text("完成") }
+                    }
                         TabRow(selectedTabIndex = trackTab) {
                             Tab(selected = trackTab == 0, onClick = { trackTab = 0 }, text = { Text("音轨(${audioTracks.size})") })
                             Tab(selected = trackTab == 1, onClick = { trackTab = 1 }, text = { Text("内嵌字幕(${subTracks.size})") })
@@ -1129,12 +1177,8 @@ fun VideoPlayerScreen(
                                 }
                             }
                         }
-                    }
-                },
-                confirmButton = {
-                    Button(onClick = { showTracksSheet = false }) { Text("完成") }
                 }
-            )
+            }
         }
     }
 }
@@ -1144,5 +1188,5 @@ private fun formatTime(ms: Long): String {
     val h = totalSec / 3600
     val m = (totalSec % 3600) / 60
     val s = totalSec % 60
-    return if (h > 0) String.format("%d:%02d:%02d", h, m, s) else String.format("%02d:%02d", m, s)
+    return if (h > 0) String.format(java.util.Locale.ROOT, "%d:%02d:%02d", h, m, s) else String.format(java.util.Locale.ROOT, "%02d:%02d", m, s)
 }

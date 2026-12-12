@@ -142,6 +142,6 @@ object VideoPlayerHelpers {
         val m = (totalMs % 3_600_000L) / 60_000L
         val s = (totalMs % 60_000L) / 1000L
         val ms = totalMs % 1000L
-        return String.format("%02d:%02d:%02d.%03d", h, m, s, ms)
+        return String.format(java.util.Locale.ROOT, "%02d:%02d:%02d.%03d", h, m, s, ms)
     }
 }

@@ -109,3 +109,10 @@ internal suspend fun MyReaderDatabase.mergeLanItem(
     }
     true
 }
+
+internal fun recoveryKey(deviceId: String, item: LanCatalogItem): String? {
+    if (deviceId.isBlank() || item.id.isBlank() || item.contentFingerprint.isBlank() || item.fileSizeBytes <= 0) return null
+    val identity = listOf(deviceId, item.id, item.contentFingerprint, item.fileSizeBytes.toString())
+        .joinToString("") { "${it.length}:$it" }
+    return java.util.UUID.nameUUIDFromBytes(identity.toByteArray()).toString()
+}

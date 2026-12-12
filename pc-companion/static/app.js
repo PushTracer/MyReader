@@ -51,6 +51,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     sortBy: 'recent',
     searchQuery: '',
     view: 'grid',
+    preferredView: 'auto',
     batch: { active: false, ids: new Set(), busy: false },
     settings: {
       skinId: 'paper_light',
@@ -164,14 +165,21 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   function applySettingsToDom() {
     const s = state.settings;
     const root = document.documentElement;
-    const fontScale = String(s.fontScale || 1);
+    const fontScale = String(Math.min(1.25, Math.max(.85, Number(s.fontScale) || 1)));
     const fontChanged = fontScale !== root.style.getPropertyValue('--font-scale');
-    root.setAttribute('data-skin', s.skinId || 'paper_light');
+    root.setAttribute('data-skin', SKINS.some(sk => sk.id === s.skinId) ? s.skinId : 'paper_light');
     root.style.setProperty('--font-scale', fontScale);
-    if (s.accentOverride) {
+    if (/^#[0-9a-f]{6}$/i.test(s.accentOverride)) {
+      const [r, g, b] = s.accentOverride.slice(1).match(/../g).map(hex => {
+        const c = parseInt(hex, 16) / 255;
+        return c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4;
+      });
+      const luminance = .2126 * r + .7152 * g + .0722 * b;
       root.style.setProperty('--accent', s.accentOverride);
+      root.style.setProperty('--accent-contrast', luminance > .179 ? '#000' : '#fff');
     } else {
       root.style.removeProperty('--accent');
+      root.style.removeProperty('--accent-contrast');
     }
     const colorKey = JSON.stringify([s.skinId, s.accentOverride]);
     const colorChanged = colorKey !== fxColorKey;
@@ -278,12 +286,14 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     scheduleFrame();
   }
 
-  async function updateSettings(patch) {
+  let settingsSave = Promise.resolve();
+  function updateSettings(patch) {
     state.settings = Object.assign({}, state.settings, patch);
     applySettingsToDom();
-    try {
-      await api('/api/settings', { method: 'POST', body: JSON.stringify(patch) });
-    } catch {}
+    settingsSave = settingsSave.then(() => api('/api/settings', {
+      method: 'POST', body: JSON.stringify(patch)
+    })).catch(() => toast('设置保存失败，请重试'));
+    return settingsSave;
   }
 
   const COVER_PREFERENCE = 'myreader.hideCovers';
@@ -295,10 +305,9 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     state.settings.hideCovers = hidden;
     try { localStorage.setItem(COVER_PREFERENCE, String(hidden)); } catch {}
     $('#tab-bookshelf').toggleAttribute('data-hide-covers', hidden);
-    const button = $('#btn-cover-visibility');
-    button.setAttribute('aria-pressed', String(hidden));
-    button.innerHTML = `${icon(hidden ? 'eye' : 'eye-off', 17)}<span>${hidden ? '显示封面' : '隐藏封面'}</span>`;
-    if (state.tab === 'novel') renderNovelTab();
+    $('#tab-vault').toggleAttribute('data-hide-covers', hidden);
+    if ($('#tab-novel').firstElementChild) renderNovelTab();
+    if (state.vault.key) renderVaultTab();
   }
 
   /* =======================================================================
@@ -560,14 +569,24 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     }
   }
 
+  const repositoryViews = new Map();
+  let restoreScroll = null;
   function selectRepository(repoKey) {
     if (repoKey !== state.activeRepoKey) {
       remoteRequest++;
+      const { category, folderFilter, sortBy, searchQuery } = state;
+      repositoryViews.set(state.activeRepoKey, {
+        category, folderFilter, sortBy, searchQuery,
+        scroll: restoreScroll ?? $('#tab-bookshelf').scrollTop
+      });
       state.activeRepoKey = repoKey;
       state.activeRepoDeviceId = peerDeviceId(state.lanPeers.find(peer => peerKey(peer) === repoKey));
       state.batch = { active: false, ids: new Set(), busy: false };
-      state.category = 'ALL';
-      state.folderFilter = '';
+      const { scroll, ...filters } = repositoryViews.get(repoKey) ||
+        { scroll: 0, category: 'ALL', folderFilter: '', sortBy: 'recent', searchQuery: '' };
+      Object.assign(state, filters);
+      $('#global-search').value = state.searchQuery;
+      restoreScroll = scroll;
       state.remoteCatalog = [];
       state.remoteError = null;
       state.remoteLoading = repoKey !== 'local';
@@ -1097,6 +1116,19 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
 
   function coverArt(item, thumbUrl = '', eager = false) {
     const [label, symbol, tone] = coverType(item);
+    if (!coverPreferenceReady || state.settings.hideCovers) {
+      return `<span class="cover-art cover-${tone}" aria-hidden="true"><span class="cover-design">
+        <span class="cover-symbol">${icon(symbol, 38)}</span></span></span>`;
+    }
+    if (label === 'TXT' && item.title && !item.hasCover && !item.hasThumb) {
+      const title = String(item.title).replace(/\.txt$/i, '').trim() || item.title;
+      let seed = 0;
+      for (const char of title) seed = (Math.imul(seed, 31) + char.codePointAt(0)) >>> 0;
+      const hue = [158, 210, 340, 25, 264, 183, 74][seed % 7];
+      return `<span class="cover-art type-cover" style="--hue:${hue}" aria-hidden="true">
+        <span class="type-title ${title.length > 12 ? 'long' : ''}">${esc(title)}</span>
+        <span class="type-mark">${icon('book', 17)}</span></span>`;
+    }
     return `<span class="cover-art cover-${tone}" aria-hidden="true">
       <span class="cover-design">
         <span class="cover-orbit"></span>
@@ -1260,15 +1292,22 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   }
 
   function shelfResume() {
-    if (state.activeRepoKey !== 'local' || state.searchQuery.trim() || state.category !== 'ALL' || state.folderFilter) {
+    if (state.batch.active || state.activeRepoKey !== 'local' || state.searchQuery.trim() || state.category !== 'ALL' || state.folderFilter) {
       return {};
     }
     const handoff = state.handoff?.available ? state.handoff : null;
-    const recent = state.catalog.reduce((latest, item) => {
-      const opened = item.progress > 0 || item.lastOpenedAt > (item.createdAt || 0);
-      return opened && item.lastOpenedAt > (latest?.lastOpenedAt || 0) ? item : latest;
-    }, null);
-    return { recent, handoff };
+    const reads = [];
+    for (const item of state.catalog) {
+      if (!(item.progress > 0 || item.lastOpenedAt > (item.createdAt || 0))) continue;
+      const i = reads.findIndex(other => item.lastOpenedAt > other.lastOpenedAt);
+      if (i < 0) {
+        if (reads.length < 6) reads.push(item);
+      } else {
+        reads.splice(i, 0, item);
+        if (reads.length > 6) reads.pop();
+      }
+    }
+    return { recent: reads[0], reads, handoff };
   }
 
   function updateProgressBar(container, pct) {
@@ -1281,7 +1320,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   function updateShelfResume() {
     const host = $('#tab-bookshelf');
     const strip = host.querySelector('.resume-strip');
-    const { recent, handoff } = shelfResume();
+    const { recent, handoff, reads } = shelfResume();
     const resume = recent || handoff?.item;
     if (!resume) {
       if (strip) {
@@ -1291,7 +1330,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       return;
     }
     const thumb = thumbnailUrl(resume, recent ? null : handoff.peer);
-    const key = JSON.stringify([recent?.id, resume.id, resume.title, thumb, handoff?.item?.id, handoff?.peer?.deviceName]);
+    const key = JSON.stringify([reads.length, recent?.id, resume.id, resume.title, thumb, handoff?.item?.id, handoff?.peer?.deviceName]);
     const pct = percent(resume.progress);
     const handoffTitle = handoff ? `${handoff.item?.title || ''} · ${percent(handoff.item?.progress)}%` : '';
     if (strip?.dataset.key === key) {
@@ -1308,13 +1347,14 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     next.innerHTML = `
       <div class="resume-cover">${coverArt(resume, thumb, true)}</div>
       <div class="resume-copy">
-        <span class="resume-label">${recent ? '继续阅读' : '跨设备接力'}</span>
+        <span class="resume-label">${recent ? '最近阅读' : '跨设备接力'}</span>
         <strong title="${esc(resume.title)}">${esc(resume.title)}</strong>
         <div class="resume-progress">${progressBar(pct)} <span>${pct}%</span></div>
       </div>
       ${handoff && recent ? `<button class="handoff-pill" data-shelf-action="handoff" title="${esc(handoffTitle)}">
         ${icon('smartphone', 15)} <span>${esc(handoff.peer?.deviceName || '手机')} · 接力</span>
       </button>` : ''}
+      ${reads.length > 1 ? `<button class="btn sm" data-shelf-action="history">最近 ${reads.length} 本</button>` : ''}
       <button class="btn primary resume-open" data-shelf-action="${recent ? 'resume' : 'handoff'}">${icon('play', 14)} 继续阅读</button>`;
     if (strip) strip.replaceWith(next);
     else host.prepend(next);
@@ -1425,7 +1465,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     const all = toolbar.querySelector('[data-shelf-action="batch-all"]');
     all.textContent = count && batch.ids.size === count ? '取消全选' : '全选';
     all.disabled = !count || batch.busy;
-    toolbar.querySelectorAll('button:not([data-shelf-action="batch-all"])')
+    toolbar.querySelectorAll('button:not([data-shelf-action="batch-all"]):not([data-shelf-action="batch-cancel"])')
       .forEach(button => { button.disabled = batch.busy || !batch.ids.size; });
   }
 
@@ -1436,7 +1476,8 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       return;
     }
     shelfRenderPending = false;
-    const scrollTop = host.scrollTop;
+    const scrollTop = restoreScroll ?? host.scrollTop;
+    if (!state.remoteLoading || state.remoteCatalog.length) restoreScroll = null;
     shelfWindow?.close();
     shelfWindow = null;
     const peer = getActivePeer();
@@ -1495,14 +1536,15 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           </label>
           <label class="filter-select">
             <select id="sort-select" aria-label="排序">
-              ${[['recent', '排序'], ['name', '名称'], ['size', '文件大小'], ['progress', '阅读进度']].map(([key, label]) =>
+              ${[['recent', '最近阅读'], ['name', '名称'], ['size', '文件大小'], ['progress', '阅读进度']].map(([key, label]) =>
                 `<option value="${key}" ${state.sortBy === key ? 'selected' : ''}>${label}</option>`).join('')}
             </select>${icon('chevron-down', 13)}
           </label>
-          ${peer ? '' : `<button class="btn sm folder-add" data-shelf-action="folder" title="新建文件夹">${icon('folder-plus', 16)} 文件夹</button>`}
+
         </div>
       </div>
       ${batch.active ? `<div class="shelf-batch" role="group" aria-label="批量操作">
+        <button class="btn sm" data-shelf-action="batch-cancel" ${batch.busy ? 'disabled' : ''}>退出多选</button>
         <span role="status">已选 ${batch.ids.size} 项</span>
         <button class="btn sm" data-shelf-action="batch-all">全选</button>
         ${peer ? `<button class="btn sm primary" data-shelf-action="batch-download" ${batchDisabled}>${icon('download', 15)} 批量下载保存到电脑</button>` : `
@@ -1552,6 +1594,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         return;
       }
       switch (button.dataset.shelfAction) {
+        case 'batch-cancel': toggleBatch(); break;
         case 'batch-all': {
           const selected = batch.ids.size !== list.length;
           batch.ids = selected ? new Set(visibleIds) : new Set();
@@ -1563,6 +1606,19 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         case 'batch-push': openPhonePush([...batch.ids], ids => clearBatchItems(batch, ids)); break;
         case 'batch-delete': runShelfBatch(batch, 'delete', [...batch.ids]); break;
         case 'batch-download': runShelfBatch(batch, 'download', [...batch.ids], peer); break;
+        case 'history': {
+          const { reads } = shelfResume();
+          openModal('最近阅读', reads.map((book, i) => `
+            <button class="btn recent-book" data-recent="${i}">
+              <span class="mini-cover">${coverArt(book, thumbnailUrl(book))}</span>
+              <strong>${esc(book.title)}</strong><span>${percent(book.progress)}%</span>
+            </button>`).join(''), modal => {
+            modal.querySelectorAll('[data-recent]').forEach(btn => {
+              btn.onclick = () => { closeModal(); openItem(reads[Number(btn.dataset.recent)]); };
+            });
+          });
+          break;
+        }
         case 'resume': {
           const { recent } = shelfResume();
           if (recent) openItem(recent);
@@ -1573,7 +1629,6 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           if (handoff?.item && handoff.peer) openItem(handoff.item, null, null, handoff.peer);
           break;
         }
-        case 'folder': openNewFolderModal(); break;
         case 'import': $('#file-upload-input').click(); break;
         case 'retry': loadActiveRemoteCatalog(peer); break;
         case 'reset':
@@ -1585,8 +1640,8 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           break;
       }
     };
-    host.querySelector('#folder-filter').onchange = e => { state.folderFilter = e.target.value; renderBookshelf(); };
-    host.querySelector('#sort-select').onchange = e => { state.sortBy = e.target.value; renderBookshelf(); };
+    host.querySelector('#folder-filter').onchange = e => { state.folderFilter = e.target.value; host.scrollTop = 0; renderBookshelf(); };
+    host.querySelector('#sort-select').onchange = e => { state.sortBy = e.target.value; host.scrollTop = 0; renderBookshelf(); };
     if (focus?.id) document.getElementById(focus.id)?.focus({ preventScroll: true });
     if (focus?.dataset.cat) host.querySelector(`[data-cat="${focus.dataset.cat}"]`)?.focus({ preventScroll: true });
     if (focus?.dataset.shelfAction) host.querySelector(`[data-shelf-action="${focus.dataset.shelfAction}"]`)?.focus({ preventScroll: true });
@@ -1843,8 +1898,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   }
 
   function renderDiscoveryDetail(detail) {
-    if (!detail) return `<div class="discovery-empty discovery-detail-empty">${icon('book', 26)}
-      <p>选择搜索结果查看简介和目录</p></div>`;
+    if (!detail) return '';
     const { book, chapters, loading, error, info } = detail;
     const cover = info?.coverUrl ? { ...book, coverUrl: info.coverUrl, referer: info.referer } : book;
     const intro = info?.intro || book.intro;
@@ -1896,7 +1950,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       ? ['一拳超人', '孤独摇滚', '四叶妹妹', '辉夜大小姐', '飞行魔药']
       : ['剑来', '雪中悍刀行', '异世界', '穿书', '西游记'];
     host.innerHTML = `<div class="discovery-shell">
-      ${renderOnlineReads(reads, expanded)}
+      ${reads.length ? renderOnlineReads(reads, expanded) : ''}
       <div class="discovery-toolbar">
         ${segments([[0, '小说'], [2, '漫画']], ns.type, '发现类型')}
         <form class="novel-search-form">
@@ -1914,10 +1968,10 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           ${keywords.map(word => `<button type="button" class="source-chip" data-keyword="${esc(word)}">${esc(word)}</button>`).join('')}
         </div>
       </div>
-      <div class="discovery-panes ${ns.showDetail ? 'show-detail' : ''}">
+      <div class="discovery-panes ${ns.showDetail ? 'show-detail' : ''} ${!shown.length ? 'no-results' : ''}">
         <section class="discovery-master" aria-labelledby="discovery-results-title">
           <div class="discovery-master-head">
-            <h2 id="discovery-results-title">搜索结果 ${ns.searched ? `<span>${shown.length}</span>` : ''}</h2>
+            <h2 id="discovery-results-title">${ns.searched || ns.searching ? '搜索结果' : '搜索范围'} ${ns.searched ? `<span>${shown.length}</span>` : ''}</h2>
             ${sources.length ? `<select class="text-input discovery-source-select" aria-label="搜索书源">
               <option value="">所有已启用书源</option>
               ${sources.map(s => `<option value="${esc(s.id)}" ${ns.sourceId === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
@@ -1957,7 +2011,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     if (strip) strip.scrollLeft = readsScroll;
     const readsToggle = host.querySelector('.online-reads');
     const type = ns.type;
-    readsToggle.ontoggle = () => {
+    if (readsToggle) readsToggle.ontoggle = () => {
       if (!readsToggle.isConnected) return;
       if (readsToggle.open) ns.readsExpanded.add(type);
       else ns.readsExpanded.delete(type);
@@ -2039,11 +2093,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
             .catch(err => { button.disabled = false; toast(err.message); });
         }
         if (action === 'retry') openDiscoveryBook(ns.detail.book, ns.detail.resume, ns.detail.lang);
-        if (action === 'back') {
-          ns.showDetail = false;
-          renderNovelTab();
-          host.querySelector('.discovery-result[aria-pressed="true"]')?.focus();
-        }
+        if (action === 'back') navigateBack();
       }
     };
   }
@@ -2105,7 +2155,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         if (restore && ns.showDetail) focusSelection();
       }
     }
-    if (ns.detail !== detail || state.tab !== 'novel' || !resume?.lastChapterUrl) return;
+    if (ns.detail !== detail || !ns.showDetail || state.tab !== 'novel' || !resume?.lastChapterUrl) return;
     let chapter = detail.chapters.findIndex(chapter => chapter.url === resume.lastChapterUrl);
     let readerDetail = detail;
     if (chapter === -1) {
@@ -2930,6 +2980,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
               body: JSON.stringify({ items: migrations })
             }).catch(() => {});
           }
+          if (key !== state.vault.key) return;
           state.vault.items = resolvedItems;
           resetVaultIdleTimer();
           const ids = new Set(state.vault.items.map(it => it.id));
@@ -2961,6 +3012,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   function renderVaultTab() {
     const host = $('#tab-vault');
     const { config: cfg, key, items, thumbUrls, isDecoy } = state.vault;
+    host.onclick = null;
     vaultThumbObserver?.disconnect();
     if (!key) {
       const setup = !cfg?.initialized;
@@ -2972,7 +3024,10 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           <form class="vault-form">
             <label>${setup ? '主密码' : '密码'}<input type="password" id="vault-pin" class="text-input"
               placeholder="${setup ? '至少 4 位' : '输入密码'}" autocomplete="${setup ? 'new-password' : 'current-password'}" required ${setup ? 'minlength="4"' : ''} /></label>
-            ${setup ? '<label>诱饵密码 <small>可选</small><input type="password" id="vault-decoy" class="text-input" placeholder="用于解锁独立的空间" autocomplete="new-password" /></label>' : ''}
+            ${setup ? `<label>确认主密码<input type="password" id="vault-confirm" class="text-input" placeholder="再次输入主密码" autocomplete="new-password" required /></label>
+              <details class="vault-extra"><summary>独立空间（可选）</summary>
+                <label>诱饵密码<input type="password" id="vault-decoy" class="text-input" placeholder="至少 4 位，须与主密码不同" autocomplete="new-password" /></label>
+              </details>` : ''}
             <button type="submit" class="btn primary">${icon(setup ? 'lock' : 'unlock', 17)} ${setup ? '创建加密空间' : '解锁'}</button>
             <span class="vault-technology">${icon('shield', 13)} 本机加密 · AES-256-GCM</span>
           </form>
@@ -2994,6 +3049,18 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           let decoyMode = false;
           if (setup) {
             const decoy = form.querySelector('#vault-decoy').value.trim();
+            const confirm = form.querySelector('#vault-confirm');
+            if (pin !== confirm.value.trim()) {
+              toast('两次输入的主密码不一致');
+              confirm.select();
+              return;
+            }
+            if (decoy && (decoy.length < 4 || decoy === pin)) {
+              form.querySelector('details').open = true;
+              toast('诱饵密码至少 4 位，且不能与主密码相同');
+              form.querySelector('#vault-decoy').select();
+              return;
+            }
             const salt = C.randomBytes(16);
             verified = await C.deriveKey(pin, salt);
             const payload = {
@@ -3016,6 +3083,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
               decoyMode = Boolean(verified);
             }
           }
+          if (state.tab !== 'vault' || !form.isConnected) return;
           if (!verified) { toast('密码错误'); pinInput.select(); return; }
           Object.assign(state.vault, { key: verified, isDecoy: decoyMode });
           await loadVaultTab();
@@ -3128,7 +3196,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     }, { root: host, rootMargin: '160px' });
     host.querySelectorAll('[data-index]').forEach(card => {
       const item = items[Number(card.dataset.index)];
-      if (item.hasThumb && !thumbUrls.has(item.id)) vaultThumbObserver.observe(card);
+      if (coverPreferenceReady && !state.settings.hideCovers && item.hasThumb && !thumbUrls.has(item.id)) vaultThumbObserver.observe(card);
     });
 
     host.onclick = e => {
@@ -3155,7 +3223,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       const res = await fetch(`/api/vault/thumb/${encodeURIComponent(item.id)}`);
       if (!res.ok || key !== state.vault.key) return;
       const plain = await window.MyReaderVaultCrypto.decryptArrayBuffer(await res.arrayBuffer(), key, 'image/jpeg');
-      if (key !== state.vault.key || !card.isConnected) return;
+      if (state.settings.hideCovers || key !== state.vault.key || !card.isConnected) return;
       const url = URL.createObjectURL(plain);
       state.vault.thumbUrls.set(item.id, url);
       const img = document.createElement('img');
@@ -3625,8 +3693,6 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       ['compress', 'PDF 高画质压缩', '缩小扫描版和图片型 PDF 的体积', () => openPdfCompressModal(null)],
       ['images', '多图流式拼合 PDF', '从书库选择图片并排列页面', openImageToPdfModal],
       ['bookmark', '书签笔记与 Markdown 导出', '集中查找摘录、书签和阅读笔记', openNotesCenterModal],
-      ['palette', '皮肤与动效工坊', '更换主题、强调色与阅读字号', openSkinStudioModal],
-      ['activity', '后台任务中心', '查看压缩、转换与传输进度', openTasksModal],
       ['book', 'WebDAV 与 OPDS 书库', '浏览远程目录并缓存离线阅读', openRemoteLibrariesModal],
       ['wifi', '局域网主机状态与配对', '连接设备并同步阅读进度', openLanModal]
     ];
@@ -3670,8 +3736,14 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           <span class="feature-icon tone-${i}">${icon(symbol, 21)}</span>
           <span class="tile-copy"><strong>${title}</strong><small>${description}</small></span>
           ${icon('chevron-right', 17)}
-        </button>`).join('')}</div>`;
+        </button>`).join('')}</div>
+      <div class="chip-row studio-shortcuts">
+        <button class="btn sm subtle" data-appearance>${icon('palette', 16)} 皮肤与动效</button>
+        <button class="btn sm subtle" data-tasks>${icon('activity', 16)} 后台任务</button>
+      </div>`;
 
+    host.querySelector('[data-appearance]').onclick = openSkinStudioModal;
+    host.querySelector('[data-tasks]').onclick = openTasksModal;
     host.querySelector('#st-details').onclick = openStorageDetails;
     host.querySelector('#st-location').onclick = openStorageLocation;
     host.querySelector('#st-clean').onclick = async e => {
@@ -3970,7 +4042,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     `, (m) => {
       m.querySelectorAll('[data-skin-pick]').forEach(b => {
         b.onclick = () => {
-          updateSettings({ skinId: b.dataset.skinPick, accentOverride: '' });
+          updateSettings({ skinId: b.dataset.skinPick });
           openSkinStudioModal();
         };
       });
@@ -3978,7 +4050,10 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         b.onclick = () => { updateSettings({ fxMode: b.dataset.fx }); openSkinStudioModal(); };
       });
       m.querySelector('#skin-accent').oninput = (e) => updateSettings({ accentOverride: e.target.value });
-      m.querySelector('#skin-accent-reset').onclick = () => updateSettings({ accentOverride: '' });
+      m.querySelector('#skin-accent-reset').onclick = () => {
+        updateSettings({ accentOverride: '' });
+        m.querySelector('#skin-accent').value = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
+      };
       m.querySelector('#skin-fs').oninput = (e) => {
         const v = Number(e.target.value);
         m.querySelector('#skin-fs-lbl').textContent = `${Math.round(v * 100)}%`;
@@ -4123,13 +4198,13 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   }
 
   function renderShelfLocation(shelf, peer) {
-    $('#shelf-location').classList.toggle('hidden', !shelf);
+    $('#shelf-location').classList.toggle('hidden', !shelf || (!peer && !state.folderFilter && state.category === 'ALL'));
     if (!shelf) return;
     $('#location-local').classList.toggle('hidden', !peer);
     const path = $('#location-path');
     const segments = [['repo', peer ? peer.deviceName || peer.host : TAB_TITLES.bookshelf]];
     if (state.folderFilter) segments.push(['folder', state.folderFilter]);
-    if (state.category !== 'ALL') segments.push(['format', state.category]);
+    if (state.category !== 'ALL') segments.push(['format', CATEGORIES.find(([id]) => id === state.category)?.[1] || state.category]);
     const key = JSON.stringify(segments);
     if (path.dataset.key === key) return;
     path.dataset.key = key;
@@ -4154,10 +4229,8 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       primary.dataset.label = label;
       primary.innerHTML = `${icon(peer ? state.remoteError ? 'refresh' : 'sync' : 'plus', 17)}<span>${label}</span>`;
     }
-    actions.querySelectorAll('[data-view]').forEach(btn => btn.setAttribute('aria-pressed', String(btn.dataset.view === state.view)));
-    const batch = $('#btn-batch-select');
-    batch.setAttribute('aria-pressed', String(state.batch.active));
-    batch.disabled = state.batch.busy;
+    $('#workspace-back').classList.toggle('hidden', shelf && !peer && !state.batch.active &&
+      !state.searchQuery && !state.folderFilter && state.category === 'ALL');
     renderShelfLocation(shelf, peer);
     renderRepositories();
   }
@@ -4165,11 +4238,29 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   function openWorkspaceMenu() {
     const peer = getActivePeer();
     openModal(peer ? peer.deviceName || peer.host : '本机书库操作', `<div class="modal-action-stack">
+      <div class="view-toggle" aria-label="书库视图" role="group">
+        ${[['auto', '自适应', 'laptop'], ['grid', '封面', 'grid'], ['list', '列表', 'list']].map(([view, label, glyph]) =>
+          `<button data-view="${view}" aria-pressed="${state.preferredView === view}">${icon(glyph, 16)} ${label}</button>`).join('')}
+      </div>
+      <button class="btn" id="btn-cover-visibility" aria-pressed="${state.settings.hideCovers}">${icon(state.settings.hideCovers ? 'eye' : 'eye-off')} ${state.settings.hideCovers ? '显示封面' : '隐藏封面'}</button>
+      <button class="btn" id="btn-batch-select" ${state.batch.busy ? 'disabled' : ''}>${icon('select')} ${state.batch.active ? '退出多选' : '批量选择'}</button>
+      ${!peer ? `<button class="btn" id="workspace-folder">${icon('folder-plus')} 新建文件夹</button>` : ''}
       ${!peer && window.pywebview?.api ? `<button class="btn" id="workspace-open-folder">${icon('folder')} 添加文件夹</button>` : ''}
       ${!peer ? `<button class="btn" id="workspace-subscriptions">${icon('star')} 追更书架</button>` : ''}
       <button class="btn" id="workspace-refresh">${icon('refresh')} ${peer ? '刷新目录' : '重新扫描文件'}</button>
       ${peer ? `<button class="btn danger" id="workspace-remove">${icon('x')} 移除仓库</button>` : ''}
     </div>`, m => {
+      m.querySelector('#workspace-folder')?.addEventListener('click', () => { closeModal(); openNewFolderModal(); });
+      m.querySelector('#btn-batch-select').onclick = () => { closeModal(); toggleBatch(); };
+      m.querySelector('#btn-cover-visibility').onclick = () => { closeModal(); toggleCovers(); };
+      m.querySelectorAll('[data-view]').forEach(btn => {
+        btn.onclick = () => {
+          state.preferredView = btn.dataset.view;
+          writeLocal('myreader.shelfView', state.preferredView);
+          closeModal();
+          applyShelfView();
+        };
+      });
       m.querySelector('#workspace-open-folder')?.addEventListener('click', () => { closeModal(); chooseDesktopPaths(true); });
       m.querySelector('#workspace-subscriptions')?.addEventListener('click', () => {
         closeModal();
@@ -4201,6 +4292,11 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   }
 
   function switchTab(tab) {
+    if (state.tab === 'novel' && tab !== 'novel' && state.novel.detail?.loading) {
+      state.novel.detail = null;
+      state.novel.showDetail = false;
+    }
+    if (state.tab === 'vault' && tab !== 'vault') $('#tab-vault form')?.reset();
     state.tab = tab;
     document.querySelectorAll('.nav-btn').forEach(b => {
       const active = b.dataset.tab === tab;
@@ -4385,7 +4481,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       if (request !== catalogRequest) return;
       state.info = info;
       if (handoff === handoffRequest) state.handoff = latest;
-      $('#pc-host-badge').textContent = info.version ? `v${String(info.version).replace(/-pc$/, '')}` : 'Desktop';
+      $('#pc-host-badge').textContent = info.version ? `v${info.version}` : 'Desktop';
       renderRailStorage();
       if (state.tab === 'bookshelf') renderBookshelf();
       else renderRepositories();
@@ -4501,6 +4597,57 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     connect();
   }
 
+  const narrowShelf = matchMedia('(max-width: 1024px)');
+
+  function applyShelfView() {
+    const view = state.preferredView === 'auto' ? (narrowShelf.matches ? 'list' : 'grid') : state.preferredView;
+    if (view === state.view) return;
+    state.view = view;
+    if (state.tab === 'bookshelf' && $('#tab-bookshelf').firstElementChild) renderBookshelf();
+  }
+
+  function toggleCovers() {
+    coverPreferenceChanged = true;
+    coverPreferenceReady = true;
+    const hidden = !state.settings.hideCovers;
+    setCoverPreference(hidden);
+    renderBookshelf();
+    coverSave = coverSave.then(() => api('/api/settings', {
+      method: 'POST', body: JSON.stringify({ hideCovers: hidden })
+    })).catch(() => toast('封面设置暂未同步到 PC'));
+  }
+
+  function toggleBatch() {
+    if (state.batch.busy) return;
+    state.batch.active = !state.batch.active;
+    state.batch.ids.clear();
+    renderBookshelf();
+  }
+
+  function navigateBack() {
+    const ns = state.novel;
+    if (state.tab === 'novel' && ns.showDetail) {
+      const selected = $('.discovery-result[aria-pressed="true"]')?.dataset.result;
+      ns.showDetail = false;
+      ns.detail = null;
+      renderNovelTab();
+      ($('#tab-novel [data-result="' + selected + '"]') || $('#novel-query')).focus({ preventScroll: true });
+    } else if (state.tab === 'novel' && (ns.query || ns.searching || ns.searched || ns.error)) {
+      discoverySearch++;
+      Object.assign(ns, { results: [], query: '', filter: '', searching: false, searched: false, error: '' });
+      renderNovelTab();
+      $('#novel-query').focus();
+    } else if (state.tab !== 'bookshelf') switchTab('bookshelf');
+    else if (state.batch.active) toggleBatch();
+    else if (state.searchQuery || state.category !== 'ALL' || state.folderFilter) {
+      if (state.searchQuery) state.searchQuery = $('#global-search').value = '';
+      else if (state.category !== 'ALL') state.category = 'ALL';
+      else state.folderFilter = '';
+      $('#tab-bookshelf').scrollTop = 0;
+      renderBookshelf();
+    } else if (getActivePeer()) selectRepository('local');
+  }
+
   async function init() {
     document.querySelectorAll('[data-icon]').forEach(el => el.insertAdjacentHTML('afterbegin', icon(el.dataset.icon)));
     document.querySelectorAll('.nav-btn').forEach(btn => {
@@ -4538,37 +4685,18 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       else syncPeer(peer);
     };
     $('#btn-workspace-more').onclick = openWorkspaceMenu;
-    $('#btn-batch-select').onclick = () => {
-      state.batch.active = !state.batch.active;
-      state.batch.ids.clear();
-      renderBookshelf();
-    };
+    $('#workspace-back').onclick = navigateBack;
     fileInput.onchange = () => { uploadFiles(fileInput.files); fileInput.value = ''; };
 
     let hideCovers = false;
     try {
-      if (localStorage.getItem('myreader.shelfView') === 'list') state.view = 'list';
+      const saved = readLocal('myreader.shelfView');
+      if (['list', 'grid'].includes(saved)) state.preferredView = saved;
       hideCovers = localStorage.getItem(COVER_PREFERENCE) === 'true';
     } catch {}
     setCoverPreference(hideCovers);
-    $('#btn-cover-visibility').onclick = () => {
-      coverPreferenceChanged = true;
-      coverPreferenceReady = true;
-      const hidden = !state.settings.hideCovers;
-      setCoverPreference(hidden);
-      renderBookshelf();
-      coverSave = coverSave.then(() => api('/api/settings', {
-        method: 'POST', body: JSON.stringify({ hideCovers: hidden })
-      })).catch(() => toast('封面设置暂未同步到 PC'));
-    };
-    document.querySelectorAll('[data-view]').forEach(btn => {
-      btn.onclick = () => {
-        state.view = btn.dataset.view;
-        try { localStorage.setItem('myreader.shelfView', state.view); } catch {}
-        $('#tab-bookshelf').scrollTop = 0;
-        renderBookshelf();
-      };
-    });
+    applyShelfView();
+    narrowShelf.addEventListener('change', applyShelfView);
     let searchTimer;
     search.oninput = () => {
       if (state.searchQuery === search.value) return;
@@ -4579,10 +4707,10 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         if (state.tab === 'bookshelf') renderBookshelf();
       }, 90);
     };
-    $('#main-stage').addEventListener('error', e => {
+    document.addEventListener('error', e => {
       if (e.target.matches?.('.cover-art img')) e.target.remove();
     }, true);
-    $('#main-stage').addEventListener('load', e => {
+    document.addEventListener('load', e => {
       if (e.target.matches?.('.cover-art img')) e.target.classList.add('cover-loaded');
     }, true);
 
@@ -4644,7 +4772,11 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     window.addEventListener('keydown', e => {
       const modal = $('#modal-overlay');
       if (!modal.classList.contains('hidden')) {
-        if (e.key === 'Escape') { e.preventDefault(); closeModal(); }
+        if (e.key === 'Escape' && !e.isComposing) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          if (!e.repeat) closeModal();
+        }
         if (e.key === 'Tab') {
           const targets = Array.from(modal.querySelectorAll('button, input, select, textarea, a[href], [tabindex="0"]'))
             .filter(el => !el.disabled && el.getClientRects().length);
@@ -4659,6 +4791,11 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         return;
       }
       if ($('#online-reader').open || !$('#reader-overlay').classList.contains('hidden')) return;
+      if (e.key === 'Escape' && !e.isComposing && !e.defaultPrevented) {
+        e.preventDefault();
+        if (!e.repeat) navigateBack();
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         if (state.tab !== 'bookshelf') switchTab('bookshelf');

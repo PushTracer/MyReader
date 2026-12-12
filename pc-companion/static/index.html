@@ -29,8 +29,8 @@
           <h2 id="nav-label" class="rail-label">主导航</h2>
           <button class="nav-btn active" data-tab="bookshelf" data-icon="library" title="书库 (Alt+1)" aria-current="page"><span class="nav-lbl">书库</span></button>
           <button class="nav-btn" data-tab="novel" data-icon="globe" title="发现 (Alt+2)"><span class="nav-lbl">发现</span></button>
-          <button class="nav-btn" data-tab="vault" data-icon="lock" title="私密空间 (Alt+3)"><span class="nav-lbl">私密空间</span></button>
-          <button class="nav-btn" data-tab="tools" data-icon="sliders" title="工坊与洞察 (Alt+4)"><span class="nav-lbl">工坊与洞察</span></button>
+          <button class="nav-btn" data-tab="vault" data-icon="lock" title="私密空间 (Alt+3)"><span class="nav-lbl">私密</span></button>
+          <button class="nav-btn" data-tab="tools" data-icon="sliders" title="工坊与洞察 (Alt+4)"><span class="nav-lbl">工坊</span></button>
         </nav>
 
         <nav class="repo-section" aria-labelledby="repo-label">
@@ -56,6 +56,7 @@
     <main id="main-stage">
       <header id="topbar">
         <div class="topbar-left">
+          <button id="workspace-back" class="btn icon-btn subtle hidden" data-icon="chevron-left" title="返回 (Esc)" aria-label="返回"></button>
           <h1 id="page-title">本机书库</h1>
           <span id="page-subtitle" class="workspace-tag hidden"></span>
         </div>
@@ -64,18 +65,12 @@
             <input id="global-search" type="search" aria-label="搜索书库" aria-keyshortcuts="Control+K Meta+K" placeholder="搜索书库" autocomplete="off" />
             <kbd id="search-shortcut" aria-hidden="true">Ctrl K</kbd>
           </div>
-          <div class="view-toggle" aria-label="书库视图" role="group">
-            <button data-view="grid" data-icon="grid" title="封面视图" aria-label="封面视图" aria-pressed="true"></button>
-            <button data-view="list" data-icon="list" title="列表视图" aria-label="列表视图" aria-pressed="false"></button>
-          </div>
-          <button class="btn" id="btn-cover-visibility" type="button" aria-pressed="false" aria-label="隐藏封面"><span>隐藏封面</span></button>
-          <button class="btn" id="btn-batch-select" type="button" data-icon="select" aria-pressed="false" title="批量选择"><span>批量选择</span></button>
           <button class="btn primary" id="btn-workspace-primary" data-icon="plus"><span>导入</span></button>
           <button class="btn icon-btn" id="btn-workspace-more" data-icon="more" title="书库操作" aria-label="书库操作"></button>
         </div>
         <input id="file-upload-input" type="file" multiple hidden />
       </header>
-      <nav id="shelf-location" class="shelf-location" aria-label="当前位置">
+      <nav id="shelf-location" class="shelf-location hidden" aria-label="当前位置">
         <span class="location-label">当前位置：</span>
         <ol id="location-path"></ol>
         <button type="button" id="location-local" class="location-local hidden" data-icon="chevron-left">返回本机书库</button>

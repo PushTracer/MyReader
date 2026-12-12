@@ -208,7 +208,7 @@ fun TaskCenterModalSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("后台任务中心 (${tasks.size})", style = MaterialTheme.typography.titleLarge)
+                Text("任务中心 (${tasks.size})", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
                 if (tasks.any { it.status != TaskStatus.RUNNING }) {
                     TextButton(onClick = { taskManager.clearFinished() }) {
                         Text("清理已完成")
@@ -218,7 +218,7 @@ fun TaskCenterModalSheet(
             Spacer(Modifier.height(8.dp))
             if (tasks.isEmpty()) {
                 Text(
-                    text = "当前暂无后台任务。大视频导入、加密、PDF 压缩与电脑转存均会在后台持久运行，切页不会中断。",
+                    text = "暂无任务。切换页面不影响正在运行的任务。局域网下载如意外中断，可重新连接设备查看续传选项。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(vertical = 24.dp)

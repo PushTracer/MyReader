@@ -74,7 +74,17 @@ internal class MyReaderNavigation : ViewModel() {
         primary.value = tab
     }
 
+    // Keep the actual parent instead of inferring it from the destination.
+    private val parents = ArrayDeque<SubRoute>()
+
+    fun back() {
+        subRoute.value = parents.removeLastOrNull()
+    }
+
     fun open(route: SubRoute?) {
+        val current = subRoute.value
+        if (route == null) parents.clear()
+        else if (current != null && current !is SubRoute.OpenItem && current != route) parents.addLast(current)
         subRoute.value = route
     }
 }
@@ -104,7 +114,7 @@ internal fun MyReaderTabHost(activeTab: PrimaryTab, screen: @Composable (Primary
     NavHost(
         navController = controller,
         startDestination = PrimaryTab.BOOKSHELF.name,
-        enterTransition = { EnterTransition.None },
+        enterTransition = { androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(145)) },
         exitTransition = { ExitTransition.None }
     ) {
         PrimaryTab.entries.forEach { tab ->

@@ -2345,7 +2345,7 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
             path = urllib.parse.unquote(parsed.path)
 
             if path == "/api/info":
-                self._send_json(200, dict(index.lan_device_info(), port=port or self.server.server_port, version="3.0.0-pc"))
+                self._send_json(200, dict(index.lan_device_info(), port=port or self.server.server_port, version="4.0.0-pc"))
                 return
 
             if path in ("/api/catalog", "/api/handoff/latest") or path.startswith(

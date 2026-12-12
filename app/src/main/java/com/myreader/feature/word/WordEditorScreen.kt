@@ -1,6 +1,22 @@
 package com.myreader.feature.word
 
 import android.graphics.Bitmap
+import androidx.activity.compose.BackHandler
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.key
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.myreader.core.storage.MyReaderDatabase
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import android.widget.Toast
 import com.myreader.core.memory.SafeBitmapDecoder
 import androidx.compose.foundation.BorderStroke
@@ -121,6 +137,23 @@ fun WordEditorScreen(
     onProgress: ((Long, Long, Float) -> Unit)? = null,
     onBack: () -> Unit
 ) {
+    key(item.id, resolvedFile, document, readOnly, item.isPrivate) {
+        WordEditorContent(item, resolvedFile, isExpandedScreen, libraryManager, document, readOnly, onProgress, onBack)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun WordEditorContent(
+    item: LibraryItemEntity,
+    resolvedFile: File,
+    isExpandedScreen: Boolean,
+    libraryManager: LocalLibraryManager,
+    document: ReaderDocument?,
+    readOnly: Boolean,
+    onProgress: ((Long, Long, Float) -> Unit)?,
+    onBack: () -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val skin = LocalSkinConfig.current
@@ -130,7 +163,6 @@ fun WordEditorScreen(
     var blocks by remember { mutableStateOf<List<DocxBlock>>(emptyList()) }
     var isEditing by remember { mutableStateOf(false) }
     var selectedBlockIndex by remember { mutableIntStateOf(0) }
-    var hasUnsavedChanges by remember { mutableStateOf(false) }
     var showHud by remember { mutableStateOf(true) }
     var showNotes by remember { mutableStateOf(false) }
     var showSearch by remember { mutableStateOf(false) }
@@ -147,33 +179,223 @@ fun WordEditorScreen(
     val redoStack = remember { mutableStateListOf<List<DocxBlock>>() }
     val listState = rememberLazyListState()
 
-    fun pushBlocks(newBlocks: List<DocxBlock>) {
-        undoStack.add(blocks)
-        if (undoStack.size > 40) undoStack.removeAt(0)
-        redoStack.clear()
-        blocks = newBlocks
-        hasUnsavedChanges = true
+    val canEdit = !readOnly && !item.isPrivate && document == null
+    val draft = remember(item.id, resolvedFile, canEdit) {
+        if (canEdit) WordDraft(File(context.noBackupFilesDir, "word-drafts"), item.id, resolvedFile.absolutePath) else null
     }
+    var revision by remember { mutableStateOf<String?>(null) }
+    var savedBlocks by remember { mutableStateOf<List<DocxBlock>>(emptyList()) }
+    var busy by remember { mutableStateOf(false) }
+    var confirmExit by remember { mutableStateOf(false) }
+    val hasUnsavedChanges by remember { derivedStateOf { blocks != savedBlocks } }
+    val latestProgress by rememberUpdatedState(onProgress)
+    val latestBack by rememberUpdatedState(onBack)
+    var draftJob by remember { mutableStateOf<Job?>(null) }
+    var draftWarning by remember { mutableStateOf(false) }
 
-    LaunchedEffect(item.id, resolvedFile.absolutePath) {
-        loading = true
-        DocxEngine.parseDocx(resolvedFile, document)
-            .onSuccess {
-                blocks = it
-                errorMsg = null
+    fun notice(message: String) = Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+
+    fun flushDraft(immediate: Boolean) {
+        val version = revision ?: return
+        val store = draft ?: return
+        if (busy) return
+        val snapshot = blocks.takeIf { hasUnsavedChanges }
+        draftJob?.cancel()
+        draftJob = scope.launch {
+            if (!immediate) delay(500)
+            try {
+                if (immediate) {
+                    // Finish the onStop flush even when rotation disposes the composition.
+                    withContext(NonCancellable) { store.store(version, snapshot) }
+                } else store.store(version, snapshot)
+                draftWarning = false
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (!draftWarning) notice("草稿写入失败，请手动保存文档")
+                draftWarning = true
             }
-            .onFailure { errorMsg = it.message }
-        loading = false
-    }
-
-    LaunchedEffect(item.id, blocks, onProgress) {
-        if (blocks.isEmpty() || onProgress == null) return@LaunchedEffect
-        listState.scrollToItem(item.lastPosition.coerceIn(0, blocks.lastIndex.toLong()).toInt())
-        snapshotFlow { listState.firstVisibleItemIndex }.collect { index ->
-            onProgress(index.toLong(), blocks.size.toLong(), (index + 1f) / blocks.size)
         }
     }
 
+    fun changeBlocks(next: List<DocxBlock>) {
+        blocks = next
+        selectedBlockIndex = selectedBlockIndex.coerceIn(0, next.lastIndex)
+        flushDraft(false)
+    }
+
+    fun pushBlocks(newBlocks: List<DocxBlock>) {
+        if (busy || !canEdit || !isEditing || newBlocks == blocks || newBlocks.isEmpty()) return
+        undoStack.add(blocks)
+        if (undoStack.size > 40) undoStack.removeAt(0)
+        redoStack.clear()
+        changeBlocks(newBlocks)
+    }
+
+    LaunchedEffect(item.id, resolvedFile, document) {
+        try {
+            val version = if (canEdit) withContext(Dispatchers.IO) { resolvedFile.wordRevision() } else null
+            val parsed = DocxEngine.parseDocx(resolvedFile, document).getOrThrow()
+            if (version != null) {
+                check(withContext(Dispatchers.IO) { resolvedFile.wordRevision() } == version) { "读取期间原件已更改，请重新打开" }
+            }
+            val restored = try {
+                version?.let { draft?.load(it) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                notice("无法读取草稿，已打开原件")
+                null
+            }
+            revision = version
+            savedBlocks = parsed
+            blocks = restored ?: parsed
+            if (restored != null) {
+                isEditing = true
+                notice("已恢复未保存的草稿，原件未更改")
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            errorMsg = failure.message ?: "文档读取失败"
+        } finally {
+            loading = false
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && (hasUnsavedChanges || draftJob?.isActive == true)) flushDraft(true)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(item.id, loading) {
+        if (loading || blocks.isEmpty()) return@LaunchedEffect
+        val initial = item.lastPosition.coerceIn(0, blocks.lastIndex.toLong()).toInt()
+        selectedBlockIndex = initial
+        listState.scrollToItem(initial)
+        snapshotFlow { listState.firstVisibleItemIndex to blocks.size }.collect { (visible, count) ->
+            if (count == 0) return@collect
+            val index = visible.coerceIn(0, count - 1)
+            val fraction = (index + 1f) / count
+            try {
+                val callback = latestProgress
+                if (callback != null) callback(index.toLong(), count.toLong(), fraction)
+                else if (canEdit || item.isPrivate) withContext(Dispatchers.IO) {
+                    MyReaderDatabase.getInstance(context.applicationContext).libraryDao()
+                        .updateProgress(item.id, index.toLong(), count.toLong(), fraction)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Reading and editing remain available when the progress store is unavailable.
+            }
+        }
+    }
+
+    fun requestBack() {
+        if (busy) return
+        if (hasUnsavedChanges) confirmExit = true
+        else if (draftJob?.isActive == true) {
+            busy = true
+            scope.launch {
+                draftJob?.join()
+                busy = false
+                latestBack()
+            }
+        } else latestBack()
+    }
+
+    fun save(copy: Boolean = false, exit: Boolean = false) {
+        val version = revision ?: return
+        if (busy || !canEdit || blocks.isEmpty()) return
+        busy = true
+        confirmExit = false
+        val snapshot = blocks
+        draftJob?.cancel()
+        scope.launch {
+            try {
+                draftJob?.join()
+                if (hasUnsavedChanges) {
+                    runCatching { draft?.store(version, snapshot) }.onFailure {
+                        if (it is CancellationException) throw it
+                        notice("草稿写入失败，正在尝试保存文档")
+                    }
+                }
+                val id = UUID.randomUUID().toString()
+                val target = if (copy) withContext(Dispatchers.IO) {
+                    File(libraryManager.libraryDir, "$id.docx")
+                } else resolvedFile
+                val saved = DocxEngine.saveVerified(snapshot, resolvedFile, target, version).getOrThrow()
+                if (copy) {
+                    try {
+                        libraryManager.registerLocalFile(
+                            file = target, title = "${item.title}_副本", mediaType = MediaType.WORD,
+                            folderTag = "Word 文档", id = id
+                        )
+                    } catch (failure: Exception) {
+                        if (failure is CancellationException) throw failure
+                        notice("副本已写入，但加入书架失败：${target.absolutePath}")
+                        return@launch
+                    }
+                    notice(if (hasUnsavedChanges) "已另存副本，原件仍有未保存修改" else "已另存副本并加入书架")
+                } else {
+                    revision = saved.revision
+                    blocks = saved.blocks
+                    savedBlocks = saved.blocks
+                    undoStack.clear()
+                    redoStack.clear()
+                    runCatching { draft?.store(version, null) }.onFailure {
+                        if (it is CancellationException) throw it
+                        notice("文档已保存，但未能清除旧草稿")
+                    }
+                    if (exit) latestBack() else notice("已保存 Word 文档")
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                notice("保存失败，修改仍保留在编辑器中：${failure.message ?: "无法写入文件"}")
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    BackHandler { requestBack() }
+    if (confirmExit) {
+        AlertDialog(
+            onDismissRequest = { confirmExit = false },
+            title = { Text("文档有未保存的修改") },
+            text = { Text("是否将修改保存到原件？") },
+            confirmButton = { TextButton(onClick = { save(exit = true) }) { Text("保存并退出") } },
+            dismissButton = {
+                TextButton(onClick = { confirmExit = false; isEditing = true; inkEnabled = false }) { Text("继续编辑") }
+                TextButton(onClick = {
+                    if (busy) return@TextButton
+                    busy = true
+                    confirmExit = false
+                    draftJob?.cancel()
+                    scope.launch {
+                        try {
+                            draftJob?.join()
+                            revision?.let { draft?.store(it, null) }
+                            blocks = savedBlocks
+                            latestBack()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            notice("清除草稿失败，已保留修改")
+                        } finally {
+                            busy = false
+                        }
+                    }
+                }) { Text("放弃修改") }
+            }
+        )
+    }
     val activeParagraph = blocks.getOrNull(selectedBlockIndex) as? DocxBlock.Paragraph
 
     fun addBookmark() {
@@ -198,8 +420,8 @@ fun WordEditorScreen(
             modifier = Modifier.fillMaxSize().focusRequester(focusRequester)
                 .readerKeys { command ->
                     if (isEditing) {
-                        if (command != ReaderCommand.ESCAPE || hasUnsavedChanges) return@readerKeys false
-                        isEditing = false
+                        if (command != ReaderCommand.ESCAPE) return@readerKeys false
+                        if (hasUnsavedChanges || busy) requestBack() else isEditing = false
                         return@readerKeys true
                     }
                     when (command) {
@@ -210,7 +432,7 @@ fun WordEditorScreen(
                         ReaderCommand.ZOOM_OUT -> return@readerKeys zoom(1f / 1.2f)
                         ReaderCommand.BOOKMARK -> addBookmark()
                         ReaderCommand.TOOLBAR -> showHud = !showHud
-                        ReaderCommand.ESCAPE -> if (inkEnabled) inkEnabled = false else onBack()
+                        ReaderCommand.ESCAPE -> if (inkEnabled) inkEnabled = false else requestBack()
                     }
                     true
                 }
@@ -226,7 +448,8 @@ fun WordEditorScreen(
                         )
                         Text(
                             text = when {
-                                readOnly -> "只读"
+                                busy -> "正在处理，请稍候…"
+                                !canEdit -> "只读"
                                 isEditing -> "轻量编辑模式 · 支持标题/样式/表格与保真写回"
                                 else -> "重排阅读模式 · 点击右上角进入编辑"
                             },
@@ -236,60 +459,36 @@ fun WordEditorScreen(
                     }
                 },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(enabled = !busy, onClick = ::requestBack) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回")
                     }
                 },
                 actions = {
                     if (isEditing) {
                         IconButton(
-                            enabled = undoStack.isNotEmpty(),
+                            enabled = !busy && undoStack.isNotEmpty(),
                             onClick = {
-                                if (undoStack.isNotEmpty()) {
+                                if (!busy && undoStack.isNotEmpty()) {
                                     redoStack.add(blocks)
-                                    blocks = undoStack.removeAt(undoStack.lastIndex)
+                                    changeBlocks(undoStack.removeAt(undoStack.lastIndex))
                                 }
                             }
                         ) { Icon(Icons.AutoMirrored.Rounded.Undo, "撤销") }
                         IconButton(
-                            enabled = redoStack.isNotEmpty(),
+                            enabled = !busy && redoStack.isNotEmpty(),
                             onClick = {
-                                if (redoStack.isNotEmpty()) {
+                                if (!busy && redoStack.isNotEmpty()) {
                                     undoStack.add(blocks)
-                                    blocks = redoStack.removeAt(redoStack.lastIndex)
+                                    changeBlocks(redoStack.removeAt(redoStack.lastIndex))
                                 }
                             }
                         ) { Icon(Icons.AutoMirrored.Rounded.Redo, "重做") }
-                        IconButton(onClick = {
-                            scope.launch {
-                                DocxEngine.saveDocx(blocks, resolvedFile, resolvedFile)
-                                    .onSuccess {
-                                        hasUnsavedChanges = false
-                                        Toast.makeText(context, "已保存 Word 文档", Toast.LENGTH_SHORT).show()
-                                    }
-                                    .onFailure {
-                                        Toast.makeText(context, "保存失败：${it.message}", Toast.LENGTH_SHORT).show()
-                                    }
-                            }
-                        }) { Icon(Icons.Rounded.Save, "保存") }
-                        IconButton(onClick = {
-                            scope.launch {
-                                val newId = UUID.randomUUID().toString()
-                                val copyFile = File(libraryManager.libraryDir, "$newId.docx")
-                                DocxEngine.saveDocx(blocks, resolvedFile, copyFile)
-                                    .onSuccess {
-                                        libraryManager.registerLocalFile(
-                                            file = copyFile,
-                                            title = "${item.title}_副本",
-                                            mediaType = MediaType.WORD,
-                                            folderTag = "Word 文档",
-                                            id = newId
-                                        )
-                                        hasUnsavedChanges = false
-                                        Toast.makeText(context, "已另存为副本并加入书架", Toast.LENGTH_SHORT).show()
-                                    }
-                            }
-                        }) { Icon(Icons.Rounded.SaveAs, "另存为") }
+                        IconButton(enabled = !busy && hasUnsavedChanges, onClick = { save() }) {
+                            Icon(Icons.Rounded.Save, "保存")
+                        }
+                        IconButton(enabled = !busy, onClick = { save(copy = true) }) {
+                            Icon(Icons.Rounded.SaveAs, "另存为")
+                        }
                     }
                     if (!isEditing && !loading && errorMsg == null) {
                         ReaderNotesMenu(
@@ -297,7 +496,7 @@ fun WordEditorScreen(
                             { showNotes = true }, sessionOnly = notes.isSessionOnly
                         )
                     }
-                    if (!readOnly) IconButton(onClick = {
+                    if (canEdit && !loading && errorMsg == null) IconButton(enabled = !busy, onClick = {
                         isEditing = !isEditing
                         if (isEditing) inkEnabled = false
                     }) {
@@ -406,6 +605,7 @@ fun WordEditorScreen(
                                     }
                                     if (isEditing) {
                                         BasicTextField(
+                                            readOnly = busy,
                                             value = block.text,
                                             onValueChange = { updated ->
                                                 selectedBlockIndex = idx
@@ -415,9 +615,9 @@ fun WordEditorScreen(
                                             },
                                             textStyle = style,
                                             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                            modifier = Modifier.weight(1f)
+                                            modifier = Modifier.weight(1f).onFocusChanged { if (it.isFocused) selectedBlockIndex = idx }
                                         )
-                                        if (isSelected && blocks.size > 1) {
+                                        if (!busy && isSelected && blocks.size > 1) {
                                             IconButton(
                                                 onClick = {
                                                     pushBlocks(blocks.filterIndexed { i, _ -> i != idx })
@@ -456,7 +656,7 @@ fun WordEditorScreen(
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
                                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f),
-                                modifier = Modifier.fillMaxWidth().then(blockInk)
+                                modifier = Modifier.fillMaxWidth().then(blockInk).clickable(enabled = isEditing && !busy) { selectedBlockIndex = idx }
                             ) {
                                 val bmp = imgBmp
                                 if (bmp != null) {
@@ -503,6 +703,7 @@ fun WordEditorScreen(
                                                 ) {
                                                     if (isEditing) {
                                                         BasicTextField(
+                                                            readOnly = busy,
                                                             value = cellText,
                                                             onValueChange = { newVal ->
                                                                 val updatedRows = block.rows.mapIndexed { ri, r ->
@@ -520,7 +721,7 @@ fun WordEditorScreen(
                                                                 color = MaterialTheme.colorScheme.onSurface
                                                             ),
                                                             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                                            modifier = Modifier.fillMaxWidth()
+                                                            modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) selectedBlockIndex = idx }
                                                         )
                                                     } else {
                                                         Text(
@@ -545,7 +746,7 @@ fun WordEditorScreen(
             }
 
             // Rich Formatting Toolbar when in Edit Mode
-            if (isEditing) {
+            if (isEditing && !busy) {
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
                     border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline),

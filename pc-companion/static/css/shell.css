@@ -1,7 +1,7 @@
 /* Sidebar and repository controls */
 #nav-rail {
   display: flex;
-  flex: 0 0 248px;
+  flex: 0 0 clamp(206px, 17vw, 236px);
   flex-direction: column;
   background: linear-gradient(157deg, var(--bg-elev), transparent 80%), color-mix(in srgb, var(--mica) 77%, transparent);
   backdrop-filter: blur(24px);
@@ -13,7 +13,7 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 23px 20px 27px;
+  padding: 17px 16px 20px;
 }
 .brand-mark {
   display: grid;
@@ -121,7 +121,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px 12px;
-  min-height: 58px;
+  min-height: 52px;
   flex: none;
   padding: 8px clamp(19px, 2.4vw, 34px);
   border-bottom: 1px solid var(--border);
@@ -129,7 +129,7 @@
   backdrop-filter: blur(18px);
 }
 .topbar-left, .topbar-actions { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.topbar-left { flex: 1 1 142px; }
+.topbar-left { flex: 1 1 104px; }
 .topbar-left h1 { margin: 0; font-size: 1.28em; font-weight: 700; letter-spacing: -.035em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .workspace-tag {
   display: flex;
@@ -189,10 +189,12 @@
   background: var(--surface-2);
 }
 .view-toggle button {
-  display: grid;
-  place-items: center;
-  width: 30px;
-  height: 28px;
+  flex: 1;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
   padding: 0;
   border: 1px solid transparent;
   border-radius: 6px;
@@ -233,7 +235,7 @@
   scrollbar-width: thin;
 }
 .tab-panel.active { display: block; }
-#tab-bookshelf { overflow-anchor: none; }
+#tab-bookshelf { overflow-anchor: none; padding-top: 10px; }
 
 /* Controls shared by the workspaces and readers */
 .btn {

@@ -12,6 +12,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -27,6 +28,15 @@ fun MyReaderTheme(
     skin: SkinConfig = BuiltInSkins.InkPaper,
     content: @Composable () -> Unit
 ) {
+    SkinThemeContent(skin, updateSystemBars = true, content = content)
+}
+
+@Composable
+internal fun SkinThemeContent(
+    skin: SkinConfig,
+    updateSystemBars: Boolean,
+    content: @Composable () -> Unit
+) {
     val bg = argb(skin.backgroundColor)
     val surface = argb(skin.surfaceColor).copy(alpha = skin.cardAlpha.coerceIn(0.45f, 1f))
     val surfaceVariant = argb(skin.surfaceVariantColor).copy(alpha = (skin.cardAlpha * 0.96f).coerceIn(0.4f, 1f))
@@ -36,12 +46,14 @@ fun MyReaderTheme(
     val textSecondary = argb(skin.textSecondaryColor)
     val border = argb(skin.borderColor)
 
+    fun foreground(color: Color) = if (color.luminance() > 0.179f) Color.Black else Color.White
+
     val colorScheme = if (skin.isDark) {
         darkColorScheme(
             primary = primary,
-            onPrimary = Color(0xFF0A0D12),
+            onPrimary = foreground(primary),
             secondary = secondary,
-            onSecondary = Color(0xFF0A0D12),
+            onSecondary = foreground(secondary),
             background = bg,
             onBackground = textPrimary,
             surface = surface,
@@ -54,9 +66,9 @@ fun MyReaderTheme(
     } else {
         lightColorScheme(
             primary = primary,
-            onPrimary = Color.White,
+            onPrimary = foreground(primary),
             secondary = secondary,
-            onSecondary = Color.White,
+            onSecondary = foreground(secondary),
             background = bg,
             onBackground = textPrimary,
             surface = surface,
@@ -134,7 +146,7 @@ fun MyReaderTheme(
     )
 
     val view = LocalView.current
-    if (!view.isInEditMode) {
+    if (updateSystemBars && !view.isInEditMode) {
         SideEffect {
             val window = (view.context as? Activity)?.window ?: return@SideEffect
             val insetsController = WindowCompat.getInsetsController(window, view)

@@ -1,6 +1,5 @@
 package com.myreader.core.skin
 
-import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -12,34 +11,37 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Palette
-import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -53,11 +55,13 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -70,7 +74,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.myreader.core.effects.LocalSkinRenderPolicy
 import com.myreader.core.effects.SkinBackgroundScaffold
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 private val CuratedBgSwatches = listOf(
@@ -96,262 +102,210 @@ fun SkinStudioScreen(
     val allSkins by skinRepository.allSkins.collectAsState()
     val activeSkin by skinRepository.activeSkin.collectAsState()
 
+    val recovery by skinRepository.recovery.collectAsState()
+    var previewId by remember { mutableStateOf<String?>(null) }
     var editingSkin by remember { mutableStateOf<SkinConfig?>(null) }
     var pendingExportSkin by remember { mutableStateOf<SkinConfig?>(null) }
+    var pendingDelete by remember { mutableStateOf<SkinConfig?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var reading by remember { mutableStateOf(false) }
+    val selected = allSkins.firstOrNull { it.id == previewId } ?: activeSkin
+    val draft = editingSkin
+    val previewSkin = draft ?: selected
+    val previewing = selected.id != activeSkin.id
 
-    BackHandler(enabled = editingSkin != null) {
-        editingSkin = null
+    val draftPath = draft?.backgroundImagePath
+    DisposableEffect(draftPath, skinRepository) {
+        val temporary = draftPath != null && allSkins.none { it.backgroundImagePath == draftPath }
+        onDispose {
+            if (temporary) skinRepository.discardDraftImage(draftPath)
+        }
     }
 
-    val importSkinLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            scope.launch {
-                skinRepository.importSkinPackage(uri)
-                    .onSuccess { Toast.makeText(context, "已导入并应用皮肤：${it.name}", Toast.LENGTH_SHORT).show() }
-                    .onFailure { Toast.makeText(context, "导入失败：${it.message}", Toast.LENGTH_SHORT).show() }
+    fun leavePreview() {
+        when {
+            editingSkin != null -> editingSkin = null
+            previewing -> previewId = null
+            else -> onBack()
+        }
+    }
+    BackHandler(enabled = draft != null || previewing || busy) {
+        if (!busy) leavePreview()
+    }
+
+    fun perform(action: suspend () -> Unit) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                action()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Toast.makeText(context, failure.message?.take(100) ?: "皮肤操作失败", Toast.LENGTH_SHORT).show()
+            } finally {
+                busy = false
             }
         }
     }
 
+    fun customize(skin: SkinConfig, duplicate: Boolean = false) {
+        if (busy) return
+        editingSkin = if (skin.isBuiltIn || duplicate) {
+            skin.copy(id = "", name = "${skin.name} · 定制".take(60), author = "我的创作", isBuiltIn = false)
+        } else skin
+    }
+
+    val importSkinLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) perform {
+            editingSkin = skinRepository.previewSkinPackage(uri).getOrThrow()
+        }
+    }
     val exportSkinLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
-    ) { uri: Uri? ->
+    ) { uri ->
         val target = pendingExportSkin
-        if (uri != null && target != null) {
-            scope.launch {
-                skinRepository.exportSkinPackage(target, uri)
-                    .onSuccess { Toast.makeText(context, "已导出 .mrskin 皮肤包", Toast.LENGTH_SHORT).show() }
-                    .onFailure { Toast.makeText(context, "导出失败：${it.message}", Toast.LENGTH_SHORT).show() }
-            }
+        pendingExportSkin = null
+        if (uri != null && target != null) perform {
+            skinRepository.exportSkinPackage(target, uri).getOrThrow()
+            Toast.makeText(context, "已导出 .mrskin 皮肤包", Toast.LENGTH_SHORT).show()
         }
     }
+    val pickBgImageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null && editingSkin != null) perform {
+            val path = skinRepository.importBackgroundImage(uri) ?: error("无法读取壁纸，请选择 32 MB 以内的图片")
+            editingSkin = editingSkin?.copy(backgroundImagePath = path)
+        }
+    }
+    fun export(skin: SkinConfig) {
+        if (busy) return
+        pendingExportSkin = skin
+        exportSkinLauncher.launch("${skin.name.replace('/', '_').replace('\\', '_')}.mrskin")
+    }
+    fun applyPreview() = perform {
+        if (draft == null) skinRepository.selectSkin(selected.id) else skinRepository.saveCustomSkin(draft)
+        previewId = null
+        editingSkin = null
+        Toast.makeText(context, "已启用「${skinRepository.activeSkin.value.name}」", Toast.LENGTH_SHORT).show()
+    }
 
-    val pickBgImageLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.GetContent()
-    ) { uri: Uri? ->
-        if (uri != null && editingSkin != null) {
-            scope.launch {
-                val path = skinRepository.importBackgroundImage(uri)
-                if (path != null) {
-                    editingSkin = editingSkin?.copy(backgroundImagePath = path)
+    pendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("删除「${target.name}」？") },
+            text = { Text(if (target.id == activeSkin.id) "删除后将恢复宣纸雅韵。" else "此操作无法撤销。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDelete = null
+                    perform {
+                        skinRepository.deleteCustomSkin(target.id)
+                        if (previewId == target.id) previewId = null
+                    }
+                }) { Text("删除") }
+            },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消") } }
+        )
+    }
+
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).imePadding()) {
+        TopAppBar(
+            title = { Text(if (draft == null) "皮肤与氛围特效" else "自制皮肤", style = MaterialTheme.typography.titleLarge) },
+            navigationIcon = {
+                if (!isPrimaryTab || draft != null || previewing) {
+                    IconButton(enabled = !busy, onClick = { leavePreview() }) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
+                    }
+                }
+            },
+            actions = {
+                if (draft != null || previewing) {
+                    TextButton(enabled = !busy, onClick = { applyPreview() }) {
+                        Text(if (draft == null) "应用" else "保存并启用")
+                    }
+                }
+                if (draft == null && !previewing) {
+                    IconButton(enabled = !busy, onClick = { importSkinLauncher.launch(arrayOf("*/*")) }) {
+                        Icon(Icons.Rounded.FileUpload, contentDescription = "导入预览")
+                    }
+                    IconButton(enabled = !busy, onClick = { customize(selected, duplicate = true) }) {
+                        Icon(Icons.Rounded.Add, contentDescription = "新建自制皮肤")
+                    }
                 }
             }
-        }
-    }
+        )
 
-    val previewSkin = editingSkin ?: activeSkin
-
-    SkinBackgroundScaffold(skin = previewSkin) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            text = if (editingSkin != null) "自制皮肤工坊" else "皮肤与氛围特效",
-                            style = MaterialTheme.typography.titleLarge
-                        )
-                        Text(
-                            text = if (editingSkin != null) "实时预览 · 支持导出 .mrskin 皮肤包"
-                            else "精选主题 · 支持自制背景、配色与动态特效",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                },
-                navigationIcon = {
-                    if (!isPrimaryTab || editingSkin != null) {
-                        IconButton(onClick = {
-                            if (editingSkin != null) editingSkin = null else onBack()
-                        }) {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
-                        }
-                    }
-                },
-                actions = {
-                    if (editingSkin == null) {
-                        IconButton(onClick = {
-                            importSkinLauncher.launch(arrayOf("*/*"))
-                        }) {
-                            Icon(Icons.Rounded.FileUpload, contentDescription = "导入皮肤包")
-                        }
-                        IconButton(onClick = {
-                            editingSkin = activeSkin.copy(
-                                id = "",
-                                name = "${activeSkin.name} · 定制",
-                                author = "我的创作",
-                                isBuiltIn = false
-                            )
-                        }) {
-                            Icon(Icons.Rounded.Add, contentDescription = "新建自制皮肤")
-                        }
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color.Transparent,
-                    scrolledContainerColor = Color.Transparent
+        BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+            val wide = maxWidth >= 720.dp || (isExpandedScreen && maxWidth >= 640.dp)
+            val short = maxHeight < 360.dp
+            val previewHeight = (maxHeight * 0.34f).coerceIn(148.dp, 218.dp)
+            val preview: @Composable (Modifier) -> Unit = { modifier ->
+                LiveSkinPreview(
+                    skin = previewSkin,
+                    modifier = modifier,
+                    reading = reading,
+                    onReadingChange = { reading = it },
+                    expanded = wide && !short,
+                    isPreview = draft != null || previewing
                 )
-            )
-
-            if (isExpandedScreen) {
-                // Tablet Split Studio: pinned live preview on the left + scrollable gallery/editor on the right
-                Row(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 24.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(22.dp)
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .width(340.dp)
-                            .padding(top = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        LiveSkinPreviewCard(
-                            skin = previewSkin,
-                            onExport = {
-                                pendingExportSkin = previewSkin
-                                exportSkinLauncher.launch("${previewSkin.name}.mrskin")
-                            },
-                            onCustomize = {
-                                editingSkin = previewSkin.copy(
-                                    id = if (previewSkin.isBuiltIn) "" else previewSkin.id,
-                                    name = if (previewSkin.isBuiltIn) "${previewSkin.name} · 自制" else previewSkin.name,
-                                    isBuiltIn = false
-                                )
-                            },
-                            isEditing = editingSkin != null
-                        )
-                    }
-
+            }
+            val controls: @Composable (Modifier) -> Unit = { modifier ->
+                key(draft != null) {
                     LazyColumn(
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(top = 6.dp, bottom = 48.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                        modifier = modifier,
+                        contentPadding = PaddingValues(bottom = if (isPrimaryTab) 112.dp else 48.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        if (editingSkin == null) {
+                        if (short && !wide) item { preview(Modifier.fillMaxWidth().height(168.dp)) }
+                        if (recovery != null) item { Text(recovery.orEmpty(), style = MaterialTheme.typography.bodyMedium) }
+                        if (draft != null) {
+                            item {
+                                SkinEditorPanel(
+                                    draft = draft,
+                                    onChange = { if (!busy) editingSkin = it },
+                                    onPickBackground = { if (!busy) pickBgImageLauncher.launch("image/*") },
+                                    onClearBackground = { if (!busy) editingSkin = draft.copy(backgroundImagePath = null) },
+                                    onSave = { applyPreview() }
+                                )
+                            }
+                        } else {
                             item {
                                 Text(
-                                    text = "全部皮肤 (${allSkins.size})",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold
+                                    "全部皮肤 (${allSkins.size}) · 点选预览",
+                                    style = MaterialTheme.typography.titleMedium
                                 )
                             }
                             items(allSkins, key = { it.id }) { skin ->
                                 SkinPresetCard(
                                     skin = skin,
-                                    isSelected = skin.id == activeSkin.id,
-                                    onSelect = { scope.launch { skinRepository.selectSkin(skin.id) } },
-                                    onEdit = {
-                                        editingSkin = if (skin.isBuiltIn) {
-                                            skin.copy(id = "", name = "${skin.name} · 自制", isBuiltIn = false)
-                                        } else skin
-                                    },
-                                    onExport = {
-                                        pendingExportSkin = skin
-                                        exportSkinLauncher.launch("${skin.name}.mrskin")
-                                    },
-                                    onDelete = if (!skin.isBuiltIn) {
-                                        { scope.launch { skinRepository.deleteCustomSkin(skin.id) } }
-                                    } else null
-                                )
-                            }
-                        } else {
-                            item {
-                                val draft = editingSkin!!
-                                SkinEditorPanel(
-                                    draft = draft,
-                                    onChange = { editingSkin = it },
-                                    onPickBackground = { pickBgImageLauncher.launch("image/*") },
-                                    onClearBackground = { editingSkin = draft.copy(backgroundImagePath = null) },
-                                    onSave = {
-                                        scope.launch {
-                                            val saved = skinRepository.saveCustomSkin(draft)
-                                            editingSkin = null
-                                            Toast.makeText(context, "已保存并启用「${saved.name}」", Toast.LENGTH_SHORT).show()
-                                        }
+                                    isSelected = skin.id == selected.id,
+                                    isActive = skin.id == activeSkin.id,
+                                    onSelect = { if (!busy) previewId = skin.id },
+                                    onEdit = { customize(skin) },
+                                    onExport = { export(skin) },
+                                    onDelete = if (skin.isBuiltIn) null else {
+                                        { if (!busy) pendingDelete = skin }
                                     }
                                 )
                             }
                         }
                     }
                 }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(18.dp)
+            }
+            if (wide) {
+                Row(
+                    Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(20.dp)
                 ) {
-                // Live Aesthetic Preview Banner
-                item {
-                    LiveSkinPreviewCard(
-                        skin = previewSkin,
-                        onExport = {
-                            pendingExportSkin = previewSkin
-                            exportSkinLauncher.launch("${previewSkin.name}.mrskin")
-                        },
-                        onCustomize = {
-                            editingSkin = previewSkin.copy(
-                                id = if (previewSkin.isBuiltIn) "" else previewSkin.id,
-                                name = if (previewSkin.isBuiltIn) "${previewSkin.name} · 自制" else previewSkin.name,
-                                isBuiltIn = false
-                            )
-                        },
-                        isEditing = editingSkin != null
-                    )
+                    preview(Modifier.weight(0.43f).fillMaxHeight())
+                    controls(Modifier.weight(0.57f).fillMaxHeight())
                 }
-
-                if (editingSkin == null) {
-                    // Built-in & Custom Skins Gallery
-                    item {
-                        Text(
-                            text = "全部皮肤 (${allSkins.size})",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-
-                    items(allSkins, key = { it.id }) { skin ->
-                        SkinPresetCard(
-                            skin = skin,
-                            isSelected = skin.id == activeSkin.id,
-                            onSelect = { scope.launch { skinRepository.selectSkin(skin.id) } },
-                            onEdit = {
-                                editingSkin = if (skin.isBuiltIn) {
-                                    skin.copy(id = "", name = "${skin.name} · 自制", isBuiltIn = false)
-                                } else skin
-                            },
-                            onExport = {
-                                pendingExportSkin = skin
-                                exportSkinLauncher.launch("${skin.name}.mrskin")
-                            },
-                            onDelete = if (!skin.isBuiltIn) {
-                                { scope.launch { skinRepository.deleteCustomSkin(skin.id) } }
-                            } else null
-                        )
-                    }
-                } else {
-                    // Interactive Skin Studio Editor
-                    item {
-                        val draft = editingSkin!!
-                        SkinEditorPanel(
-                            draft = draft,
-                            onChange = { editingSkin = it },
-                            onPickBackground = { pickBgImageLauncher.launch("image/*") },
-                            onClearBackground = { editingSkin = draft.copy(backgroundImagePath = null) },
-                            onSave = {
-                                scope.launch {
-                                    val saved = skinRepository.saveCustomSkin(draft)
-                                    editingSkin = null
-                                    Toast.makeText(context, "已保存并启用「${saved.name}」", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        )
-                    }
-                }
-
-                item { Spacer(modifier = Modifier.height(if (isPrimaryTab) 112.dp else 36.dp)) }
+            } else {
+                Column(
+                    Modifier.fillMaxSize().padding(horizontal = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    if (!short) preview(Modifier.fillMaxWidth().height(previewHeight))
+                    controls(Modifier.fillMaxWidth().weight(1f))
                 }
             }
         }
@@ -359,81 +313,74 @@ fun SkinStudioScreen(
 }
 
 @Composable
-private fun LiveSkinPreviewCard(
+private fun LiveSkinPreview(
     skin: SkinConfig,
-    isEditing: Boolean,
-    onExport: () -> Unit,
-    onCustomize: () -> Unit
+    modifier: Modifier,
+    reading: Boolean,
+    onReadingChange: (Boolean) -> Unit,
+    expanded: Boolean,
+    isPreview: Boolean
 ) {
-    Surface(
-        shape = RoundedCornerShape(skin.cardCornerRadiusDp.dp),
-        color = argb(skin.surfaceColor).copy(alpha = skin.cardAlpha),
-        border = BorderStroke(1.dp, argb(skin.borderColor)),
-        tonalElevation = 2.dp,
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(20.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = skin.name,
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = argb(skin.textPrimaryColor)
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "特效：${skin.effectType.displayName} · 圆角 ${skin.cardCornerRadiusDp.toInt()}dp · 质感 ${(skin.cardAlpha * 100).toInt()}%",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = argb(skin.textSecondaryColor)
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(argb(skin.primaryColor)),
-                    contentAlignment = Alignment.Center
+    val frame = RoundedCornerShape(20.dp)
+    Box(modifier.clip(frame).border(1.dp, MaterialTheme.colorScheme.outline, frame)) {
+        SkinThemeContent(skin, updateSystemBars = false) {
+            SkinBackgroundScaffold(skin, isReadingSurface = reading) {
+                val policy = LocalSkinRenderPolicy.current
+                Column(
+                    Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically)
                 ) {
-                    Icon(
-                        Icons.Rounded.AutoAwesome,
-                        contentDescription = null,
-                        tint = if (skin.isDark) Color(0xFF0A0D12) else Color.White,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(14.dp))
-            Text(
-                text = "“好书如挚友，光影随墨香。”—— 实时预览当前皮肤的字色、材质层次与动态氛围特效。",
-                style = MaterialTheme.typography.bodyMedium,
-                color = argb(skin.textPrimaryColor).copy(alpha = 0.88f)
-            )
-
-            if (!isEditing) {
-                Spacer(modifier = Modifier.height(16.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(
-                        onClick = onCustomize,
-                        colors = ButtonDefaults.buttonColors(containerColor = argb(skin.primaryColor)),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("基于此自制皮肤")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                (if (isPreview) "预览 · " else "已启用 · ") + skin.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                when {
+                                    skin.effectType == EffectType.NONE || skin.effectIntensity == 0f -> "无特效"
+                                    skin.effectType == EffectType.PAPER_GRAIN -> "宣纸肌理 · 静态"
+                                    reading && skin.pauseEffectInReader -> "阅读时暂停特效"
+                                    else -> "${skin.effectType.displayName} · ${policy.label}"
+                                },
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                        FilterChip(
+                            selected = reading, onClick = { onReadingChange(!reading) },
+                            label = { Text("阅读") }
+                        )
                     }
-                    OutlinedButton(
-                        onClick = onExport,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, argb(skin.borderColor))
+                    Surface(
+                        Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                     ) {
-                        Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("导出 .mrskin")
+                        Column(Modifier.padding(if (expanded) 20.dp else 10.dp)) {
+                            Text(
+                                if (reading) "第一章  山中来信" else "继续阅读",
+                                color = MaterialTheme.colorScheme.primary,
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                            if (expanded) Spacer(Modifier.height(12.dp))
+                            Text(
+                                if (reading) "推开窗，远山还留着薄雾。" else "山中来信   ·   已读 36%",
+                                style = if (reading) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.titleMedium
+                            )
+                            if (expanded) {
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    if (reading) "昨夜的雨停了。檐下一滴水落在石阶上，惊起两只灰雀。"
+                                    else "第一章  ·  雨后的清晨",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -445,6 +392,7 @@ private fun LiveSkinPreviewCard(
 private fun SkinPresetCard(
     skin: SkinConfig,
     isSelected: Boolean,
+    isActive: Boolean,
     onSelect: () -> Unit,
     onEdit: () -> Unit,
     onExport: () -> Unit,
@@ -461,7 +409,7 @@ private fun SkinPresetCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             // Color palette badge preview
@@ -495,6 +443,7 @@ private fun SkinPresetCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = skin.name,
+                        modifier = Modifier.weight(1f, fill = false),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -525,7 +474,7 @@ private fun SkinPresetCard(
                 )
             }
 
-            if (isSelected) {
+            if (isActive) {
                 Icon(
                     Icons.Rounded.Check,
                     contentDescription = "已启用",
@@ -533,6 +482,17 @@ private fun SkinPresetCard(
                     modifier = Modifier.padding(end = 4.dp)
                 )
             }
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                skin.effectType.displayName,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f).padding(start = 6.dp)
+            )
             IconButton(onClick = onEdit) {
                 Icon(Icons.Rounded.Palette, contentDescription = "定制", modifier = Modifier.size(20.dp))
             }
@@ -568,10 +528,26 @@ private fun SkinEditorPanel(
         ) {
             OutlinedTextField(
                 value = draft.name,
-                onValueChange = { onChange(draft.copy(name = it)) },
+                onValueChange = { onChange(draft.copy(name = it.take(60))) },
                 label = { Text("皮肤名称") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
+            )
+
+            Text("特效性能", style = MaterialTheme.typography.titleMedium)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(SkinPerformance.entries) { mode ->
+                    FilterChip(
+                        selected = draft.performance == mode,
+                        onClick = { onChange(draft.copy(performance = mode)) },
+                        label = { Text(mode.displayName) }
+                    )
+                }
+            }
+            Text(
+                "轻量模式停用动画与模糊。省电、低内存或设备性能受限时会自动降级。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
             // Dark/Light Mode switch
@@ -580,7 +556,7 @@ private fun SkinEditorPanel(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column {
+                Column(Modifier.weight(1f)) {
                     Text("暗色基底模式", style = MaterialTheme.typography.titleMedium)
                     Text("自动适配文字对比度与状态栏图标", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -690,8 +666,8 @@ private fun SkinEditorPanel(
 
             // Font style
             Text("全局字体风格", style = MaterialTheme.typography.titleMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SkinFontStyle.entries.forEach { style ->
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(SkinFontStyle.entries) { style ->
                     FilterChip(
                         selected = draft.fontStyle == style,
                         onClick = { onChange(draft.copy(fontStyle = style)) },
@@ -717,7 +693,7 @@ private fun SkinEditorPanel(
                     LabeledSlider(
                         label = "特效密度与光强",
                         value = draft.effectIntensity,
-                        range = 0.1f..1.0f,
+                        range = 0f..1.0f,
                         valueText = "${(draft.effectIntensity * 100).toInt()}%",
                         onValueChange = { onChange(draft.copy(effectIntensity = it)) }
                     )
@@ -733,7 +709,7 @@ private fun SkinEditorPanel(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column {
+                        Column(Modifier.weight(1f)) {
                             Text("进入阅读正文时静默特效", style = MaterialTheme.typography.bodyMedium)
                             Text("保护阅读专注力并降低电量消耗", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }

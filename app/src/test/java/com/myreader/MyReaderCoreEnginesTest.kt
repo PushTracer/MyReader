@@ -998,7 +998,7 @@ class MyReaderCoreEnginesTest {
         val older = LibraryItemEntity(
             id = "b_old",
             title = "旧书",
-            filePath = "/tmp/old.pdf",
+            filePath = tempFolder.newFile("old.pdf").absolutePath,
             mediaType = MediaType.PDF.name,
             fileSizeBytes = 1024L,
             lastOpenedAt = 1000L
@@ -1006,7 +1006,7 @@ class MyReaderCoreEnginesTest {
         val newer = LibraryItemEntity(
             id = "b_new",
             title = "新视频",
-            filePath = "/tmp/new.mp4",
+            filePath = tempFolder.newFile("new.mp4").absolutePath,
             mediaType = MediaType.VIDEO.name,
             fileSizeBytes = 2048L,
             lastPosition = 45_000L,

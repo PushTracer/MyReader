@@ -1,13 +1,9 @@
 package com.myreader.core.effects
 
-import android.content.BroadcastReceiver
-import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
-import android.graphics.BitmapFactory
+import android.graphics.Bitmap
 import android.graphics.RuntimeShader
 import android.os.Build
-import android.os.PowerManager
+import androidx.annotation.RequiresApi
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -15,19 +11,18 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -41,22 +36,27 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
+import com.myreader.core.memory.SafeBitmapDecoder
 import com.myreader.core.skin.EffectType
 import com.myreader.core.skin.SkinConfig
+import com.myreader.core.skin.SkinPerformance
 import com.myreader.core.skin.argb
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import java.io.File
+import com.myreader.core.skin.skinImageFile
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.random.Random
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+
+internal val LocalSkinRenderPolicy = staticCompositionLocalOf { SkinRenderPolicy.STATIC }
 
 /**
  * Wraps any screen with the active Skin's background color, optional custom image (with blur & dim scrim),
- * and the zero-allocation visual effects overlay.
+ * and the performance-aware visual effects overlay.
  */
 @Composable
 fun SkinBackgroundScaffold(
@@ -65,34 +65,21 @@ fun SkinBackgroundScaffold(
     modifier: Modifier = Modifier,
     content: @Composable BoxScope.() -> Unit
 ) {
-    val bgBitmap by produceState<ImageBitmap?>(initialValue = null, skin.backgroundImagePath) {
-        val path = skin.backgroundImagePath?.takeIf { it.isNotBlank() }
-        if (path == null) {
-            value = null
-            return@produceState
-        }
-        value = withContext(Dispatchers.IO) {
+    val policy = rememberSkinRenderPolicy(skin.performance)
+    val context = LocalContext.current.applicationContext
+    val path = skin.backgroundImagePath
+    val side = policy.imageSide
+    var bgBitmap by remember(path, side) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(path, side) {
+        if (path == null) return@LaunchedEffect
+        bgBitmap = withContext(Dispatchers.IO) {
             runCatching {
-                val file = File(path)
-                if (file.exists() && file.isFile) {
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeFile(path, bounds)
-                    if (bounds.outWidth > 0 && bounds.outHeight > 0) {
-                        var sample = 1
-                        val maxSide = 1600
-                        while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) {
-                            sample *= 2
-                        }
-                        val opts = BitmapFactory.Options().apply {
-                            inSampleSize = sample
-                            inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
-                        }
-                        BitmapFactory.decodeFile(path, opts)?.asImageBitmap()
-                    } else null
-                } else null
+                val file = skinImageFile(context, path) ?: return@runCatching null
+                SafeBitmapDecoder.decodeFile(file.path, side, config = Bitmap.Config.RGB_565)?.asImageBitmap()
             }.getOrNull()
         }
     }
+    val blur = if (Build.VERSION.SDK_INT >= 31) skin.backgroundBlurDp.coerceIn(0f, policy.blurLimit) else 0f
 
     Box(
         modifier = modifier
@@ -107,7 +94,7 @@ fun SkinBackgroundScaffold(
                 modifier = Modifier
                     .fillMaxSize()
                     .then(
-                        if (skin.backgroundBlurDp > 0.5f) Modifier.blur(skin.backgroundBlurDp.dp)
+                        if (blur > 0.5f) Modifier.blur(blur.dp)
                         else Modifier
                     )
             )
@@ -122,7 +109,8 @@ fun SkinBackgroundScaffold(
             (!isReadingSurface || !skin.pauseEffectInReader || skin.effectType == EffectType.PAPER_GRAIN)
 
         if (showEffect) {
-            SkinEffectsLayer(
+            RenderSkinEffects(
+                policy = policy,
                 effectType = skin.effectType,
                 intensity = if (isReadingSurface) skin.effectIntensity * 0.45f else skin.effectIntensity,
                 speed = skin.effectSpeed,
@@ -133,7 +121,7 @@ fun SkinBackgroundScaffold(
             )
         }
 
-        content()
+        CompositionLocalProvider(LocalSkinRenderPolicy provides policy) { content() }
     }
 }
 
@@ -165,9 +153,9 @@ private class ParticlePool(seed: Int = 42) {
         }
     }
 
-    fun step(dtSec: Float, speedScale: Float, upward: Boolean) {
+    fun step(dtSec: Float, speedScale: Float, upward: Boolean, count: Int) {
         val step = dtSec * (0.35f + speedScale * 1.4f)
-        for (i in 0 until MAX_PARTICLES) {
+        for (i in 0 until count) {
             phase[i] += step * 1.6f
             angle[i] = (angle[i] + spin[i] * step) % 360f
             val sway = sin(phase[i]) * 0.015f * step
@@ -193,9 +181,11 @@ private const val AURORA_AGSL_SHADER = """
     half4 main(float2 fragCoord) {
         float2 uv = fragCoord / max(uResolution, float2(1.0, 1.0));
         float wave1 = sin(uv.x * 3.8 + uTime * 0.65) * 0.14 + cos(uv.x * 2.1 - uTime * 0.4) * 0.08;
-        float band1 = exp(-pow((uv.y - (0.24 + wave1)) * 4.2, 2.0));
+        float dist1 = (uv.y - (0.24 + wave1)) * 4.2;
+        float band1 = exp(-dist1 * dist1);
         float wave2 = cos(uv.x * 4.5 - uTime * 0.52) * 0.12 + sin(uv.x * 1.7 + uTime * 0.35) * 0.09;
-        float band2 = exp(-pow((uv.y - (0.48 + wave2)) * 3.6, 2.0));
+        float dist2 = (uv.y - (0.48 + wave2)) * 3.6;
+        float band2 = exp(-dist2 * dist2);
 
         float a1 = band1 * 0.42 * uIntensity;
         float a2 = band2 * 0.35 * uIntensity;
@@ -215,95 +205,71 @@ fun SkinEffectsLayer(
     secondaryColor: Color,
     modifier: Modifier = Modifier
 ) {
-    val clampedIntensity = intensity.coerceIn(0.05f, 1f)
-    val clampedSpeed = speed.coerceIn(0.1f, 1.5f)
+    RenderSkinEffects(
+        effectType, intensity, speed, isDark, accentColor, secondaryColor, modifier,
+        rememberSkinRenderPolicy(SkinPerformance.AUTO)
+    )
+}
+
+@Composable
+private fun RenderSkinEffects(
+    effectType: EffectType,
+    intensity: Float,
+    speed: Float,
+    isDark: Boolean,
+    accentColor: Color,
+    secondaryColor: Color,
+    modifier: Modifier,
+    policy: SkinRenderPolicy
+) {
+    if (effectType == EffectType.NONE || !intensity.isFinite() || intensity <= 0f) return
+    val grain = effectType == EffectType.PAPER_GRAIN
+    if (!grain && policy == SkinRenderPolicy.STATIC) return
+    val clampedIntensity = intensity.coerceAtMost(1f)
+    val clampedSpeed = if (speed.isFinite()) speed.coerceIn(0.1f, 1.5f) else 0.6f
     val pool = remember(effectType) { ParticlePool(effectType.ordinal * 97 + 13) }
     val grainDots = remember {
         val rng = Random(2026)
         FloatArray(360) { rng.nextFloat() }
     }
     var elapsedSec by remember(effectType) { mutableFloatStateOf(0f) }
-
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var isPowerSaveMode by remember {
-        mutableStateOf(
-            runCatching {
-                (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isPowerSaveMode == true
-            }.getOrDefault(false)
-        )
+    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val animated = policy.fps > 0 && !grain && lifecycleState.isAtLeast(Lifecycle.State.STARTED)
+    val activeCount = when (effectType) {
+        EffectType.AURORA, EffectType.PAPER_GRAIN -> 0
+        EffectType.INK_MIST -> (4 + clampedIntensity * 8).toInt()
+        else -> (6 + (policy.particles - 6) * clampedIntensity).toInt()
     }
-    var isLifecycleStarted by remember(lifecycleOwner) {
-        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
-    }
-
-    DisposableEffect(context) {
-        val powerManager = runCatching { context.getSystemService(Context.POWER_SERVICE) as? PowerManager }.getOrNull()
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(ctx: Context?, intent: Intent?) {
-                isPowerSaveMode = runCatching { powerManager?.isPowerSaveMode == true }.getOrDefault(false)
-            }
-        }
-        val registered = runCatching {
-            val filter = IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                @Suppress("DEPRECATION")
-                context.registerReceiver(receiver, filter)
-            }
-            true
-        }.getOrDefault(false)
-        onDispose {
-            if (registered) {
-                runCatching { context.unregisterReceiver(receiver) }
-            }
-        }
-    }
-
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, _ ->
-            isLifecycleStarted = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-        }
-    }
-
-    val animated = effectType != EffectType.NONE &&
-        effectType != EffectType.PAPER_GRAIN &&
-        !isPowerSaveMode &&
-        isLifecycleStarted
-    LaunchedEffect(effectType, clampedSpeed, animated) {
+    LaunchedEffect(effectType, clampedSpeed, animated, policy, activeCount) {
         if (!animated) return@LaunchedEffect
-        var lastNanos = 0L
+        val upward = effectType == EffectType.FIREFLIES || effectType == EffectType.STARLIGHT
+        val interval = 1_000_000_000L / policy.fps
+        var lastNanos = withFrameNanos { it }
         while (true) {
-            withFrameNanos { frameNanos ->
-                if (lastNanos != 0L) {
-                    val dt = ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+            if (policy.fps == 30) delay(18)
+            withFrameNanos { now ->
+                val delta = now - lastNanos
+                if (delta >= interval - 1_000_000L) {
+                    val dt = (delta / 1_000_000_000f).coerceAtMost(0.1f)
                     elapsedSec += dt
-                    val upward = effectType == EffectType.FIREFLIES || effectType == EffectType.STARLIGHT
-                    pool.step(dt, clampedSpeed, upward)
+                    pool.step(dt, clampedSpeed, upward, activeCount)
+                    lastNanos = now
                 }
-                lastNanos = frameNanos
             }
         }
     }
 
-    val auroraShader = remember {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            runCatching { RuntimeShader(AURORA_AGSL_SHADER) }.getOrNull()
-        } else null
+    val auroraShader = remember(effectType, policy) {
+        if (effectType == EffectType.AURORA && policy == SkinRenderPolicy.HIGH &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        ) runCatching { AuroraApi33.create() }.getOrNull() else null
     }
-
     val petalPath = remember { Path() }
 
     Canvas(modifier = modifier.graphicsLayer { }) {
         // Read elapsedSec inside DrawScope so ONLY draw phase invalidates (zero recomposition!)
         val tick = elapsedSec
         if (size.width < 1f || size.height < 1f) return@Canvas
-        val activeCount = (10 + (MAX_PARTICLES - 10) * clampedIntensity).toInt().coerceIn(8, MAX_PARTICLES)
         runCatching {
             when (effectType) {
                 EffectType.NONE -> Unit
@@ -394,7 +360,7 @@ private fun DrawScope.drawSnow(pool: ParticlePool, count: Int, isDark: Boolean, 
 
 private fun DrawScope.drawFireflies(pool: ParticlePool, count: Int, accent: Color, intensity: Float) {
     val glow = Color(0xFFFFDE7A)
-    // Zero-allocation triple-halo glow for silky 120fps rendering
+    // Triple halo reuses particle positions.
     for (i in 0 until count) {
         val cx = pool.x[i] * size.width
         val cy = pool.y[i] * size.height
@@ -438,26 +404,43 @@ private fun DrawScope.drawStarlight(
     }
 }
 
+// Keep RuntimeShader out of signatures loaded by Android 8–12.
+private fun interface AuroraRenderer {
+    fun draw(scope: DrawScope, time: Float, intensity: Float, accent: Color, secondary: Color): Boolean
+}
+
+@RequiresApi(33)
+private object AuroraApi33 {
+    fun create(): AuroraRenderer {
+        val shader = RuntimeShader(AURORA_AGSL_SHADER)
+        val brush = ShaderBrush(shader)
+        var failed = false
+        return AuroraRenderer { scope, time, intensity, accent, secondary ->
+            !failed && runCatching {
+                shader.setFloatUniform("uResolution", scope.size.width, scope.size.height)
+                shader.setFloatUniform("uTime", time)
+                shader.setFloatUniform("uIntensity", intensity)
+                shader.setFloatUniform("uColorA", accent.red, accent.green, accent.blue, 1f)
+                shader.setFloatUniform("uColorB", secondary.red, secondary.green, secondary.blue, 1f)
+                scope.drawRect(brush = brush)
+                true
+            }.getOrElse {
+                failed = true
+                false
+            }
+        }
+    }
+}
+
 private fun DrawScope.drawAurora(
-    shader: RuntimeShader?,
+    shader: AuroraRenderer?,
     elapsedSec: Float,
     speed: Float,
     intensity: Float,
     accent: Color,
     secondary: Color
 ) {
-    val shaderDrawn = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shader != null && size.width > 1f && size.height > 1f) {
-        runCatching {
-            shader.setFloatUniform("uResolution", size.width, size.height)
-            shader.setFloatUniform("uTime", elapsedSec * (0.5f + speed))
-            shader.setFloatUniform("uIntensity", intensity)
-            shader.setFloatUniform("uColorA", accent.red, accent.green, accent.blue, 1f)
-            shader.setFloatUniform("uColorB", secondary.red, secondary.green, secondary.blue, 1f)
-            drawRect(brush = ShaderBrush(shader), size = Size(size.width, size.height))
-            true
-        }.getOrDefault(false)
-    } else false
-
+    val shaderDrawn = shader?.draw(this, elapsedSec * (0.5f + speed), intensity, accent, secondary) == true
     if (!shaderDrawn) {
         val t = elapsedSec * (0.4f + speed * 0.6f)
         val c1 = Offset(size.width * (0.3f + 0.22f * sin(t)), size.height * (0.22f + 0.08f * cos(t * 0.8f)))

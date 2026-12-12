@@ -24,6 +24,8 @@ junit = "4.13.2"
 sqliteJdbc = "3.41.2.2"
 
 [libraries]
+zxing = { module = "com.google.zxing:core", version = "3.5.3" }
+rhino = { module = "org.mozilla:rhino", version = "1.7.15.1" }
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 androidx-lifecycle-runtime-ktx = { group = "androidx.lifecycle", name = "lifecycle-runtime-ktx", version.ref = "lifecycleRuntimeKtx" }
 androidx-lifecycle-process = { group = "androidx.lifecycle", name = "lifecycle-process", version.ref = "lifecycleRuntimeKtx" }

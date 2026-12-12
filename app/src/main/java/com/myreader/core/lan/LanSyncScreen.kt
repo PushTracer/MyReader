@@ -24,6 +24,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.material3.TextButton
+import kotlinx.coroutines.flow.catch
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -92,9 +99,31 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+internal class LanBrowserState {
+    val address = mutableStateOf("")
+    val url = mutableStateOf<String?>(null)
+    val device = mutableStateOf<SavedLanRepository?>(null)
+    val catalog = mutableStateOf<List<LanCatalogItem>>(emptyList())
+    val filter = mutableStateOf<MediaType?>(null)
+    val status = mutableStateOf("同一网络下，点击设备进行配对。也可以扫描二维码或输入地址。")
+    val expanded = mutableStateOf(true)
+    var scroll = LazyListState()
+    fun reset() {
+        address.value = ""
+        url.value = null
+        device.value = null
+        catalog.value = emptyList()
+        filter.value = null
+        status.value = "选择设备，或输入对端地址"
+        expanded.value = true
+        scroll = LazyListState()
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LanSyncScreen(
+internal fun LanSyncScreen(
+    browser: LanBrowserState,
     server: LanSyncServer,
     client: LanSyncClient,
     database: MyReaderDatabase,
@@ -113,8 +142,13 @@ fun LanSyncScreen(
     val serverPort by server.listeningPort.collectAsState()
     val localIps by server.localAddresses.collectAsState()
     val discoveredPeers by client.discoveredPeers.collectAsState()
-    val localBooks by database.libraryDao().observePublicItems().collectAsState(initial = emptyList())
+    val localBooks by remember(database) { database.libraryDao().observePublicItems().catch { emit(emptyList()) } }
+        .collectAsState(initial = emptyList())
 
+    val hideCovers = remember(context) {
+        runCatching { context.getSharedPreferences("myreader_bookshelf_ui", Context.MODE_PRIVATE)
+            .getBoolean("hide_covers", false) }.getOrDefault(true)
+    }
     var hostVaultPassphrase by remember { mutableStateOf("") }
     var peerVaultPassphrase by remember { mutableStateOf("") }
     var viewingRemoteVault by remember { mutableStateOf(false) }
@@ -125,53 +159,61 @@ fun LanSyncScreen(
         client.startDiscovery()
     }
 
-    var manualAddress by remember { mutableStateOf("") }
+    var manualAddress by browser.address
     var peerPairingCode by remember { mutableStateOf("") }
-    var connectedBaseUrl by remember { mutableStateOf<String?>(null) }
-    var connectedDeviceInfo by remember { mutableStateOf<LanDeviceInfo?>(null) }
-    var connectedDeviceName by remember { mutableStateOf("") }
-    var remoteCatalog by remember { mutableStateOf<List<LanCatalogItem>>(emptyList()) }
-    var filterType by remember { mutableStateOf<MediaType?>(null) }
+    var connectedBaseUrl by browser.url
+    var connectedDeviceInfo by browser.device
+    val connectedDeviceName = connectedDeviceInfo?.deviceName.orEmpty()
+    var remoteCatalog by browser.catalog
+    var filterType by browser.filter
+    var interrupted by remember { mutableStateOf<List<LanCatalogItem>>(emptyList()) }
+    LaunchedEffect(connectedDeviceInfo, remoteCatalog) {
+        val id = connectedDeviceInfo?.deviceId.orEmpty()
+        val snapshot = remoteCatalog
+        interrupted = withContext(Dispatchers.IO) { client.interruptedDownloads(id, snapshot) }
+    }
     var connecting by remember { mutableStateOf(false) }
+    var switching by remember { mutableStateOf(false) }
     var showOffloadSheet by remember { mutableStateOf(false) }
-    var statusText by remember { mutableStateOf("支持手机/平板/电脑（PC Companion）同 Wi-Fi 自动发现：实时预览不占手机空间，也可把大文件转存至电脑释放存储") }
-
+    var statusText by browser.status
+    var expanded by browser.expanded
     var transferLabel by remember { mutableStateOf<String?>(null) }
 
     fun connectToPeer(rawUrl: String, code: String = peerPairingCode) {
-        val qrPayload = rawUrl.trim().takeIf { it.startsWith("{") }
-        val baseUrl = if (qrPayload == null) client.normalizeBaseUrl(rawUrl) else ""
+        if (connecting) return
         connecting = true
         statusText = "正在连接并验证配对…"
         scope.launch {
-            val connectRes = if (qrPayload != null) client.connectWithPairingCode(qrPayload, serverPort)
-                else client.connectAndSaveRepository(baseUrl, serverPort, code)
-            if (connectRes.isFailure) {
-                val err = connectRes.exceptionOrNull()?.message ?: "连接失败"
-                statusText = "连接失败：$err"
-                Toast.makeText(context, statusText, Toast.LENGTH_SHORT).show()
-                connecting = false
-                return@launch
-            }
-            val saved = connectRes.getOrThrow()
-            val infoRes = client.fetchDeviceInfo(saved.baseUrl)
-            val catRes = client.fetchCatalog(saved.baseUrl)
-            if (infoRes.isSuccess && catRes.isSuccess) {
-                val info = infoRes.getOrThrow()
+            try {
+                val raw = rawUrl.trim()
+                val saved = if (raw.startsWith("{")) client.connectWithPairingCode(raw, serverPort).getOrThrow()
+                    else client.connectAndSaveRepository(raw, serverPort, code).getOrThrow()
+                val items = client.fetchCatalog(saved.baseUrl).getOrThrow()
+                val changed = connectedDeviceInfo?.deviceId != saved.deviceId || connectedBaseUrl != saved.baseUrl
+                if (changed) {
+                    filterType = null
+                    peerVaultPassphrase = ""
+                    remoteVaultCatalog = emptyList()
+                    viewingRemoteVault = false
+                }
                 connectedBaseUrl = saved.baseUrl
-                connectedDeviceInfo = info
-                connectedDeviceName = info.deviceName
-                remoteCatalog = catRes.getOrThrow()
+                connectedDeviceInfo = saved.copy(authToken = "")
+                remoteCatalog = items
+                if (items.none { MediaType.fromWireName(it.mediaType) == filterType }) filterType = null
                 manualAddress = saved.baseUrl.removePrefix("http://")
-                val spaceNote = if (info.isPcHost && info.freeSpaceBytes > 0L) {
-                    " · 电脑剩余 ${LocalLibraryManager.formatBytes(info.freeSpaceBytes)}"
-                } else ""
-                statusText = "已配对连接「${info.deviceName}」$spaceNote，共 ${remoteCatalog.size} 项内容"
-            } else {
-                val err = infoRes.exceptionOrNull()?.message ?: catRes.exceptionOrNull()?.message ?: "连接超时"
-                statusText = "连接失败：$err"
+                peerPairingCode = ""
+                expanded = false
+                statusText = if (items.isEmpty()) "已连接，暂无可用文件。请检查对端原件是否可读。"
+                    else "已连接 · ${items.size} 项可用内容"
+                if (changed) browser.scroll.scrollToItem(0)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                statusText = lanFailure(e) + if (connectedBaseUrl != null) "。仍显示上次成功获取的目录" else ""
+                Toast.makeText(context, statusText, Toast.LENGTH_SHORT).show()
+            } finally {
+                connecting = false
             }
-            connecting = false
         }
     }
 
@@ -199,7 +241,7 @@ fun LanSyncScreen(
 
     val displayedCatalog = remember(remoteCatalog, filterType) {
         if (filterType == null) remoteCatalog
-        else remoteCatalog.filter { runCatching { MediaType.valueOf(it.mediaType) }.getOrNull() == filterType }
+        else remoteCatalog.filter { MediaType.fromWireName(it.mediaType) == filterType }
     }
 
     SkinBackgroundScaffold(skin = skin) {
@@ -209,7 +251,7 @@ fun LanSyncScreen(
                     Column {
                         Text("局域网同步与实时预览")
                         Text(
-                            text = "直连零落盘预览 · 进度/书签/分类全量同步",
+                            text = "媒体直连 · 文档临时缓存 · 可保存进度与书签",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -223,11 +265,7 @@ fun LanSyncScreen(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
             )
 
-            LazyColumn(
-                contentPadding = PaddingValues(18.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-                modifier = Modifier.fillMaxSize()
-            ) {
+            val devices: LazyListScope.() -> Unit = {
                 // 1. Local Host Sharing Service Card
                 item {
                     Surface(
@@ -249,7 +287,7 @@ fun LanSyncScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                                     Box(
                                         modifier = Modifier
                                             .size(40.dp)
@@ -279,13 +317,17 @@ fun LanSyncScreen(
                                 }
                                 Switch(
                                     checked = serverRunning,
+                                    enabled = !switching,
                                     onCheckedChange = { enable ->
-                                        if (enable) {
-                                            server.start().onFailure {
-                                                Toast.makeText(context, "启动失败：${it.message}", Toast.LENGTH_SHORT).show()
-                                            }
-                                        } else {
-                                            server.stop()
+                                        switching = true
+                                        scope.launch {
+                                            try {
+                                                withContext(Dispatchers.IO) {
+                                                    if (enable) server.start().getOrThrow() else server.stop()
+                                                }
+                                            } catch (e: Exception) {
+                                                Toast.makeText(context, lanFailure(e), Toast.LENGTH_SHORT).show()
+                                            } finally { switching = false }
                                         }
                                     }
                                 )
@@ -436,7 +478,11 @@ fun LanSyncScreen(
                                         val selected = connectedBaseUrl == peer.baseUrl
                                         FilterChip(
                                             selected = selected,
-                                            onClick = { connectToPeer(peer.baseUrl) },
+                                            enabled = !connecting,
+                                            onClick = {
+                                                manualAddress = peer.baseUrl.removePrefix("http://")
+                                                connectToPeer(peer.baseUrl)
+                                            },
                                             leadingIcon = { Icon(Icons.Rounded.Devices, null, Modifier.size(16.dp)) },
                                             label = { Text("${peer.deviceName} (${peer.itemCount})") }
                                         )
@@ -452,8 +498,8 @@ fun LanSyncScreen(
 
                             OutlinedTextField(
                                 value = peerPairingCode,
-                                onValueChange = { if (it.length <= 6) peerPairingCode = it },
-                                label = { Text("对端 6 位配对码（首次配对必填，已配对可留空）") },
+                                onValueChange = { peerPairingCode = it.filter(Char::isDigit).take(6) },
+                                label = { Text("首次连接输入 6 位配对码") },
                                 singleLine = true,
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.fillMaxWidth()
@@ -521,7 +567,8 @@ fun LanSyncScreen(
                     }
                 }
 
-                // 3. Connected Peer Catalog (Live Preview vs Save-to-Local with Progress)
+            }
+            val catalog: LazyListScope.() -> Unit = {
                 val activeUrl = connectedBaseUrl
                 if (activeUrl != null) {
                     item {
@@ -539,11 +586,34 @@ fun LanSyncScreen(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
                                 )
-                                IconButton(onClick = { connectToPeer(activeUrl) }) {
+                                IconButton(enabled = !connecting, onClick = { connectToPeer(activeUrl, "") }) {
                                     Icon(Icons.Rounded.Refresh, "刷新对端目录")
                                 }
                             }
 
+                            Text(statusText, style = MaterialTheme.typography.bodySmall)
+                            if (interrupted.isNotEmpty()) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("未完成 ${interrupted.size} 项", Modifier.weight(1f))
+                                    TextButton(onClick = {
+                                        client.dismissInterrupted(connectedDeviceInfo?.deviceId.orEmpty(), interrupted)
+                                        interrupted = emptyList()
+                                    }) { Text("忽略") }
+                                    Button(onClick = {
+                                        val missing = interrupted
+                                        interrupted = emptyList()
+                                        taskManager.enqueue("恢复下载", TaskKind.LAN_DOWNLOAD) { reporter ->
+                                            missing.forEachIndexed { index, item ->
+                                                client.saveItemToLocalWithProgress(activeUrl, item) { done, total ->
+                                                    val part = done.toFloat() / total.coerceAtLeast(1)
+                                                    reporter.update((index + part) / missing.size, item.title)
+                                                }.getOrThrow()
+                                            }
+                                            "已恢复 ${missing.size} 项"
+                                        }
+                                    }) { Text("继续下载") }
+                                }
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                                 OutlinedButton(
                                     enabled = transferLabel == null,
@@ -579,13 +649,16 @@ fun LanSyncScreen(
                                             initialDetail = "后台保存中（切页不中断）"
                                         ) { reporter ->
                                             var saved = 0
+                                            var failure = ""
                                             snap.forEachIndexed { idx, item ->
                                                 reporter.update(
                                                     idx.toFloat() / snap.size.coerceAtLeast(1),
                                                     "(${idx + 1}/${snap.size}) ${item.title}"
                                                 )
                                                 client.saveItemToLocalWithProgress(activeUrl, item).onSuccess { saved++ }
+                                                    .onFailure { failure = lanFailure(it) }
                                             }
+                                            check(saved == snap.size) { "已保存 $saved/${snap.size} 项。$failure" }
                                             "已批量保存 $saved/${snap.size} 项到本地（含进度与书签）"
                                         }
                                         Toast.makeText(context, "已加入后台下载任务中心", Toast.LENGTH_SHORT).show()
@@ -640,7 +713,7 @@ fun LanSyncScreen(
                                     selected = viewingRemoteVault,
                                     onClick = { viewingRemoteVault = true },
                                     leadingIcon = { Icon(Icons.Rounded.Shield, null, Modifier.size(15.dp)) },
-                                    label = { Text("加密内容查看 (${remoteVaultCatalog.size})") }
+                                    label = { Text("加密 (${remoteVaultCatalog.size})") }
                                 )
                             }
 
@@ -691,7 +764,7 @@ fun LanSyncScreen(
                                     )
                                 }
                                 items(MediaType.entries) { type ->
-                                    val c = remoteCatalog.count { it.mediaType == type.name }
+                                    val c = remoteCatalog.count { MediaType.fromWireName(it.mediaType) == type }
                                     if (c > 0) {
                                         FilterChip(
                                             selected = filterType == type,
@@ -740,11 +813,14 @@ fun LanSyncScreen(
                             }
                         }
                     } else {
+                        if (displayedCatalog.isEmpty()) item {
+                            Text("暂无匹配文件，请切换筛选或刷新目录", Modifier.padding(vertical = 20.dp))
+                        }
                         items(displayedCatalog, key = { it.id }) { remoteItem ->
                             val peerAuthHeaders = remember(activeUrl, remoteItem.id) { client.authHeadersFor(activeUrl) }
                             RemoteLanBookCard(
                                 remote = remoteItem,
-                                coverUrl = if (remoteItem.hasCover) client.buildCoverUrl(activeUrl, remoteItem.id) else null,
+                                coverUrl = if (!hideCovers && remoteItem.hasCover) client.buildCoverUrl(activeUrl, remoteItem.id) else null,
                                 authHeaders = peerAuthHeaders,
                                 busy = transferLabel != null,
                                 onLivePreview = { onLivePreviewRemoteItem(activeUrl, remoteItem) },
@@ -767,6 +843,29 @@ fun LanSyncScreen(
                                 }
                             )
                         }
+                    }
+                }
+            }
+            BoxWithConstraints(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
+                val split = maxWidth >= 840.dp && connectedBaseUrl != null
+                val gap = Arrangement.spacedBy(14.dp)
+                if (split) {
+                    Row(Modifier.fillMaxSize()) {
+                        LazyColumn(Modifier.width(364.dp), contentPadding = PaddingValues(14.dp),
+                            verticalArrangement = gap, content = devices)
+                        LazyColumn(Modifier.weight(1f), state = browser.scroll, verticalArrangement = gap,
+                            contentPadding = PaddingValues(18.dp), content = catalog)
+                    }
+                } else {
+                    LazyColumn(Modifier.fillMaxSize(), state = browser.scroll,
+                        contentPadding = PaddingValues(14.dp), verticalArrangement = gap) {
+                        if (connectedBaseUrl != null) item {
+                            TextButton(onClick = { expanded = !expanded }) {
+                                Text(if (expanded) "收起共享与连接设置" else "切换设备与共享设置")
+                            }
+                        }
+                        if (expanded || connectedBaseUrl == null) devices()
+                        catalog()
                     }
                 }
             }
@@ -869,7 +968,7 @@ private fun RemoteLanBookCard(
     onSaveLocal: () -> Unit
 ) {
     val context = LocalContext.current
-    val type = runCatching { MediaType.valueOf(remote.mediaType) }.getOrDefault(MediaType.PDF)
+    val type = MediaType.fromWireName(remote.mediaType)
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surface,

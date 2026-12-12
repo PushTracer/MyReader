@@ -11,6 +11,20 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Call
+import okhttp3.Response
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+
+/** A coroutine cancellation must also wake a blocking connect/read on a stalled peer. */
+internal suspend fun <T> Call.useTransfer(block: (Response) -> T): T = coroutineScope {
+    val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
+        try { awaitCancellation() } finally { this@useTransfer.cancel() }
+    }
+    try { execute().use(block) } finally { watcher.cancel() }
+}
 
 internal class LanDownloadTransfer(
     private val client: OkHttpClient,
@@ -24,17 +38,19 @@ internal class LanDownloadTransfer(
         destFile: File,
         expectedTotal: Long,
         onProgress: (Long, Long) -> Unit,
-        expectedFingerprint: String = ""
+        expectedFingerprint: String = "",
+        allowResume: Boolean = true
     ) {
         val transferContext = currentCoroutineContext()
         val destination = destFile.absoluteFile
         val lock = transferLocks[(destination.path.hashCode() and Int.MAX_VALUE) % transferLocks.size]
         lock.withLock {
             val stagingDir = File(destination.parentFile, ".transfers").apply { mkdirs() }
+            val source = if (expectedFingerprint.isNotBlank()) url.substringAfterLast("/api/file/") else url
             val key = MessageDigest.getInstance("SHA-256")
-                .digest("$url|${destination.name}|$expectedTotal|$expectedFingerprint".toByteArray())
+                .digest("$source|${destination.name}|$expectedTotal|$expectedFingerprint".toByteArray())
                 .joinToString("") { "%02x".format(it) }
-            val resumable = expectedFingerprint.isNotEmpty() && expectedTotal > 0
+            val resumable = allowResume && expectedFingerprint.isNotEmpty() && expectedTotal > 0
             val tempFile = if (resumable) File(stagingDir, "$key.part")
                 else File.createTempFile("lan-", ".part", stagingDir)
             try {
@@ -46,7 +62,9 @@ internal class LanDownloadTransfer(
                 ).header("Accept-Encoding", "identity")
                 if (offset > 0) request.header("Range", "bytes=$offset-")
                 val req = request.get().build()
-                client.newCall(req).execute().use { resp ->
+                client.newCall(req).useTransfer { resp ->
+                    if (resp.code == 404) error("对端文件已移动或不可用，请刷新目录")
+                    if (resp.code == 401) error("配对已失效，请重新连接设备")
                     if (!resp.isSuccessful) error("下载失败 HTTP ${resp.code}")
                     val body = resp.body ?: error("空响应体")
                     val append = resp.code == 206 && offset > 0

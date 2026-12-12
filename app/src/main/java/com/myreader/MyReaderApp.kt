@@ -49,6 +49,12 @@ import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import com.myreader.core.lan.LanBrowserState
+import com.myreader.core.lan.PreviewBar
+import com.myreader.core.lan.PreviewController
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.Lifecycle
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -171,6 +177,19 @@ fun MyReaderApp(
     var gitHubEncryptedTabActive by remember { mutableStateOf(false) }
     val vaultUnlockState by container.privacyVaultManager.unlockState.collectAsState()
     // Hoisted above reader/tool sub-routes so exiting a remote PC video restores exact repository, filter & scroll!
+    val lanBrowser = remember { LanBrowserState() }
+    val preview = remember(activeTab, activeSubRoute) { PreviewController(scope) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(preview, lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) preview.cancel()
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            preview.cancel()
+        }
+    }
     val bookshelfNavState = remember(context) { BookshelfViewState(context) }
     val externalStore = remember(context) { ExternalSourceStore(context) }
     val externalBrowserState = remember { ExternalBrowserState() }
@@ -256,25 +275,14 @@ fun MyReaderApp(
                 remoteStreamHeaders = authHeaders
             )
         } else {
-            // Non-HTTP-native readers (PDF / Word .docx / TXT / EPUB / PPTX / Comic) stream into ephemeral cache and wipe on exit!
-            scope.launch {
-                Toast.makeText(context, "正在流式加载「${remote.title}」（实时预览不占本地存储）…", Toast.LENGTH_SHORT).show()
-                container.lanSyncClient.prepareEphemeralPreviewFile(baseUrl, remote)
-                    .onSuccess { previewFile ->
-                        activeSubRoute = SubRoute.OpenItem(
-                            item = ephemeralEntity.copy(filePath = previewFile.absolutePath),
-                            resolvedFile = previewFile,
-                            returnToLanSync = returnToLanSync,
-                            isEphemeralLanPreview = true,
-                            remoteBaseUrl = baseUrl,
-                            remoteDeviceId = matchedDeviceId,
-                            remoteOriginalItemId = remote.id,
-                            remoteStreamUrl = null
-                        )
-                    }
-                    .onFailure {
-                        Toast.makeText(context, "实时预览失败：${it.message}", Toast.LENGTH_LONG).show()
-                    }
+            preview.start(remote.title, remote.fileSizeBytes, { allocated, report ->
+                container.lanSyncClient.prepareEphemeralPreviewFile(baseUrl, remote, allocated, report)
+            }) { file ->
+                activeSubRoute = SubRoute.OpenItem(
+                    item = ephemeralEntity.copy(filePath = file.absolutePath),
+                    resolvedFile = file, returnToLanSync = returnToLanSync, isEphemeralLanPreview = true,
+                    remoteBaseUrl = baseUrl, remoteDeviceId = matchedDeviceId, remoteOriginalItemId = remote.id
+                )
             }
         }
     }
@@ -379,17 +387,13 @@ fun MyReaderApp(
                 remoteEncryptedStreamSpec = spec
             )
         } else {
-            scope.launch {
-                Toast.makeText(context, "正在拉取局域网加密预览…", Toast.LENGTH_SHORT).show()
-                container.lanSyncClient.prepareEphemeralVaultPreviewFile(baseUrl, remote, vaultPassphrase)
-                    .onSuccess { tempFile ->
-                        activeSubRoute = SubRoute.OpenItem(
-                            item = ephemeralEntity.copy(filePath = tempFile.absolutePath),
-                            resolvedFile = tempFile,
-                            returnToLanSync = true
-                        )
-                    }
-                    .onFailure { Toast.makeText(context, "预览失败：${it.message}", Toast.LENGTH_SHORT).show() }
+            preview.start("加密文档", remote.fileSizeBytes, { allocated, report ->
+                container.lanSyncClient.prepareEphemeralVaultPreviewFile(baseUrl, remote, vaultPassphrase, allocated, report)
+            }) { file ->
+                activeSubRoute = SubRoute.OpenItem(
+                    item = ephemeralEntity.copy(filePath = file.absolutePath),
+                    resolvedFile = file, returnToLanSync = true, isEphemeralLanPreview = true
+                )
             }
         }
     }
@@ -406,41 +410,23 @@ fun MyReaderApp(
                         durationSeconds = durationSec
                     )
                 }
-                if (current.item.isPrivate && current.item.resolvedType() != MediaType.VIDEO) {
+                if (current.isEphemeralLanPreview && current.resolvedFile.path.isNotEmpty()) {
+                    val owned = current.resolvedFile
+                    scope.launch(Dispatchers.IO) { owned.delete() }
+                } else if (current.item.isPrivate && !current.returnToLanSync) {
                     container.privacyVaultManager.wipeEphemeralCache()
                 }
-                if (current.returnToLanSync || current.isEphemeralLanPreview) {
-                    container.lanSyncClient.wipePreviewCache()
-                }
-                if (current.returnToCloudVault) {
-                    container.privacyVaultManager.wipeEphemeralCache()
-                }
-                activeSubRoute = when {
-                    current.returnToVault -> if (activeTab == PrimaryTab.VAULT) null else SubRoute.PrivacyVault
-                    current.returnToLanSync -> SubRoute.LanSync
-                    current.returnToCloudVault -> SubRoute.GitHubSync(startEncryptedTab = true)
-                    current.returnToExternalSources -> SubRoute.ExternalSources
-                    else -> null
-                }
             }
-            SubRoute.PrivacyVault -> {
-                container.privacyVaultManager.lockVault()
-                activeSubRoute = null
-            }
-            SubRoute.LanSync -> {
-                container.lanSyncClient.wipePreviewCache()
-                activeSubRoute = null
-            }
+            SubRoute.PrivacyVault -> container.privacyVaultManager.lockVault()
+            SubRoute.LanSync -> lanBrowser.reset()
             is SubRoute.GitHubSync -> {
                 gitHubEncryptedTabActive = false
                 container.gitHubSyncManager.clearCloudThumbCache()
                 container.privacyVaultManager.wipeEphemeralCache()
-                activeSubRoute = null
             }
-            else -> {
-                activeSubRoute = null
-            }
+            else -> Unit
         }
+        navigation.back()
     }
 
     LaunchedEffect(vaultUnlockState, activeSubRoute) {
@@ -494,7 +480,8 @@ fun MyReaderApp(
     }
 
     MyReaderTheme(skin = activeSkin) {
-        Box(modifier = Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize()) {
+        Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
             when (val sub = activeSubRoute) {
             is SubRoute.OpenItem -> ReaderDestination(
                 sub, container, useReaderSidebar, isExpanded, publicImages, externalStore,
@@ -568,6 +555,7 @@ fun MyReaderApp(
             )
 
             SubRoute.LanSync -> LanSyncScreen(
+                browser = lanBrowser,
                 server = container.lanSyncServer,
                 client = container.lanSyncClient,
                 database = container.database,
@@ -744,6 +732,8 @@ fun MyReaderApp(
                 modifier = Modifier.align(if (compactNavigation) Alignment.BottomCenter else Alignment.BottomEnd)
             )
 
+        }
+        PreviewBar(preview)
             // Copyable crash diagnostic report if previous run crashed unexpectedly
             pendingCrashReport?.let { report ->
                 AlertDialog(

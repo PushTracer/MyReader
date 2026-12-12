@@ -333,7 +333,7 @@ class TtsReadAloudManager(
             appContext,
             AudioNotificationState(
                 title = currentTitle,
-                subtitle = "TTS 有声朗读 (${String.format("%.1fx", _speechRate.value)})",
+                subtitle = "TTS 有声朗读 (${String.format(java.util.Locale.ROOT, "%.1fx", _speechRate.value)})",
                 isPlaying = speaking
             ),
             object : AudioPlaybackCallbacks {

@@ -25,6 +25,13 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.rememberUpdatedState
+import com.myreader.feature.reader.TrackPageList
+import com.myreader.feature.reader.PageNavigator
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -538,6 +545,41 @@ internal fun DiscoveryEmptyCard(
     }
 }
 
+@Composable
+private fun OnlineComicPage(
+    loader: ImageLoader,
+    url: String,
+    referer: String,
+    index: Int,
+    scale: ContentScale,
+    modifier: Modifier
+) {
+    val context = LocalContext.current
+    var failed by remember(url, referer) { mutableStateOf(false) }
+    Box(modifier, contentAlignment = Alignment.Center) {
+        if (failed) {
+            Button(onClick = { failed = false }) { Text("第 ${index + 1} 页加载失败，重试") }
+        } else {
+            val request = remember(context, url, referer) {
+                ImageRequest.Builder(context)
+                    .data(url)
+                    .addHeader("Referer", referer)
+                    .addHeader("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36")
+                    .crossfade(false)
+                    .build()
+            }
+            AsyncImage(
+                imageLoader = loader,
+                model = request,
+                contentDescription = "第 ${index + 1} 页",
+                contentScale = scale,
+                onError = { failed = true },
+                modifier = if (scale == ContentScale.FillWidth) Modifier.fillMaxWidth() else Modifier.fillMaxSize()
+            )
+        }
+    }
+}
+
 /**
  * Full-screen Online Manga / Comic Chapter Viewer supporting:
  * - Webtoon vertical scroll mode (条漫竖滑)
@@ -568,26 +610,32 @@ internal fun OnlineComicChapterViewer(
     val scope = rememberCoroutineScope()
     var webtoonMode by remember { mutableStateOf(true) }
     var rtlManga by remember { mutableStateOf(true) }
-    var pageIdx by remember(chapterTitle, imageUrls.size) {
+    var pageIdx by remember(bookTitle, chapterIndex, chapterTitle, imageUrls) {
         mutableIntStateOf(initialPageOffset.coerceIn(0, (imageUrls.size - 1).coerceAtLeast(0)))
     }
-    val webtoonListState = rememberLazyListState(
-        initialFirstVisibleItemIndex = initialPageOffset.coerceIn(0, (imageUrls.size - 1).coerceAtLeast(0))
-    )
+    val webtoonListState = androidx.compose.runtime.key(bookTitle, chapterIndex, imageUrls) {
+        rememberLazyListState(initialFirstVisibleItemIndex = pageIdx)
+    }
     var showHud by remember { mutableStateOf(true) }
     var scale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
     val swipeAnimX = remember { Animatable(0f) }
 
-    // Preload next 2 pages in Coil cache for instant page turns
-    LaunchedEffect(pageIdx, webtoonListState.firstVisibleItemIndex, imageUrls) {
-        if (imageUrls.isEmpty()) return@LaunchedEffect
-        val current = if (webtoonMode) webtoonListState.firstVisibleItemIndex else pageIdx
-        val clamped = current.coerceIn(0, imageUrls.lastIndex)
-        if (clamped != pageIdx && webtoonMode) pageIdx = clamped
-        onPageChanged(clamped)
+    val notifyPage by rememberUpdatedState(onPageChanged)
+    LaunchedEffect(bookTitle, chapterIndex, imageUrls, loading) {
+        scale = 1f
+        panOffset = Offset.Zero
+        swipeAnimX.snapTo(0f)
+        if (loading || imageUrls.isEmpty()) return@LaunchedEffect
+        snapshotFlow { pageIdx }.collect { notifyPage(it) }
+    }
+
+    // Do not queue requests for every page crossed during a fling.
+    LaunchedEffect(loader, imageUrls, referer, pageIdx, loading) {
+        if (loading || imageUrls.isEmpty()) return@LaunchedEffect
+        delay(180)
         for (ahead in 1..2) {
-            val nextUrl = imageUrls.getOrNull(clamped + ahead) ?: break
+            val nextUrl = imageUrls.getOrNull(pageIdx + ahead) ?: break
             loader.enqueue(
                 ImageRequest.Builder(context)
                     .data(nextUrl)
@@ -611,6 +659,7 @@ internal fun OnlineComicChapterViewer(
                 }
             }
             webtoonMode -> {
+                TrackPageList(webtoonListState, imageUrls.size, pageIdx) { pageIdx = it }
                 LazyColumn(
                     state = webtoonListState,
                     modifier = Modifier
@@ -619,17 +668,9 @@ internal fun OnlineComicChapterViewer(
                     contentPadding = PaddingValues(top = 64.dp, bottom = 84.dp)
                 ) {
                     itemsIndexed(imageUrls) { idx, url ->
-                        AsyncImage(
-                            imageLoader = loader,
-                            model = ImageRequest.Builder(context)
-                                .data(url)
-                                .addHeader("Referer", referer)
-                                .addHeader("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36")
-                                .crossfade(false)
-                                .build(),
-                            contentDescription = "第 ${idx + 1} 页",
-                            contentScale = ContentScale.FillWidth,
-                            modifier = Modifier.fillMaxWidth()
+                        OnlineComicPage(
+                            loader, url, referer, idx, ContentScale.FillWidth,
+                            Modifier.fillMaxWidth().heightIn(min = 96.dp)
                         )
                     }
                     item {
@@ -695,18 +736,9 @@ internal fun OnlineComicChapterViewer(
                         ),
                     contentAlignment = Alignment.Center
                 ) {
-                    AsyncImage(
-                        imageLoader = loader,
-                        model = ImageRequest.Builder(context)
-                            .data(imageUrls[safeIdx])
-                            .addHeader("Referer", referer)
-                            .addHeader("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36")
-                            .crossfade(false)
-                            .build(),
-                        contentDescription = "第 ${safeIdx + 1} 页",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .fillMaxSize()
+                    OnlineComicPage(
+                        loader, imageUrls[safeIdx], referer, safeIdx, ContentScale.Fit,
+                        Modifier.fillMaxSize()
                             .graphicsLayer {
                                 scaleX = scale
                                 scaleY = scale
@@ -714,6 +746,22 @@ internal fun OnlineComicChapterViewer(
                                 translationY = panOffset.y
                             }
                     )
+                }
+            }
+        }
+
+        if (showHud && !loading && imageUrls.size > 1) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+            ) {
+                Box(Modifier.navigationBarsPadding().padding(horizontal = 12.dp)) {
+                    PageNavigator(pageIdx, imageUrls.size) { target ->
+                        pageIdx = target
+                        scale = 1f
+                        panOffset = Offset.Zero
+                        if (webtoonMode) scope.launch { webtoonListState.scrollToItem(target) }
+                    }
                 }
             }
         }
@@ -744,7 +792,11 @@ internal fun OnlineComicChapterViewer(
                     }
                     FilterChip(
                         selected = !webtoonMode,
-                        onClick = { webtoonMode = !webtoonMode },
+                        onClick = {
+                            webtoonMode = !webtoonMode
+                            scale = 1f
+                            panOffset = Offset.Zero
+                        },
                         leadingIcon = { Icon(if (webtoonMode) Icons.Rounded.ViewAgenda else Icons.Rounded.SwapHoriz, null, Modifier.size(16.dp)) },
                         label = { Text(if (webtoonMode) "条漫" else "左右滑") }
                     )

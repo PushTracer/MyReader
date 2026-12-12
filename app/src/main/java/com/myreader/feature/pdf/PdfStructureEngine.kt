@@ -482,7 +482,7 @@ object PdfStructureEngine {
                 for (i in 1..maxObj) {
                     val off = offsets[i]
                     if (off != null) {
-                        out.write(String.format("%010d 00000 n \n", off).toByteArray(Charsets.US_ASCII))
+                        out.write(String.format(java.util.Locale.ROOT, "%010d 00000 n \n", off).toByteArray(Charsets.US_ASCII))
                     } else {
                         out.write("0000000000 65535 f \n".toByteArray(Charsets.US_ASCII))
                     }

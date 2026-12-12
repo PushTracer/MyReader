@@ -81,6 +81,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import com.myreader.feature.reader.trackReaderPosition
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -122,6 +123,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
@@ -193,6 +195,7 @@ fun WebNovelScreen(
     // Inline chapter viewer state (supports both Novel text & Online Comic images!)
     var activeChapterIdx by remember { mutableIntStateOf(-1) }
     var activeInitialPageOffset by remember { mutableIntStateOf(0) }
+    var comicPage by remember { mutableIntStateOf(0) }
     var chapterMedia by remember { mutableStateOf<ScrapedChapterMedia?>(null) }
     var chapterLoading by remember { mutableStateOf(false) }
     var chapterJob by remember { mutableStateOf<Job?>(null) }
@@ -228,6 +231,7 @@ fun WebNovelScreen(
     BackHandler(enabled = activeChapterIdx >= 0 || (!isExpandedScreen && activeBook != null)) {
         when {
             activeChapterIdx >= 0 -> {
+                chapterJob?.cancel()
                 activeChapterIdx = -1
                 chapterMedia = null
             }
@@ -253,6 +257,7 @@ fun WebNovelScreen(
         val quality = overrideQuality ?: mangaDexQuality
         activeChapterIdx = index
         activeInitialPageOffset = initialOffset.coerceAtLeast(0)
+        comicPage = activeInitialPageOffset
         chapterLoading = true
         chapterMedia = null
         readingStore.saveProgress(
@@ -266,8 +271,11 @@ fun WebNovelScreen(
         chapterJob?.cancel()
         chapterJob = scope.launch {
             val cached = chapterCache.cached(book, chap.url, quality)
-            (cached?.let { Result.success(it) } ?: scraper.fetchChapterMedia(chap.url, book.sourceRule, mangaDexQuality = quality))
-                .onSuccess { media -> chapterMedia = media }
+            val result = cached?.let { Result.success(it) }
+                ?: scraper.fetchChapterMedia(chap.url, book.sourceRule, mangaDexQuality = quality)
+            ensureActive()
+            if (activeChapterIdx != index || activeBook?.bookUrl != book.bookUrl) return@launch
+            result.onSuccess { media -> chapterMedia = media }
                 .onFailure { Toast.makeText(context, "加载失败：${it.message}", Toast.LENGTH_SHORT).show() }
             chapterLoading = false
         }
@@ -287,6 +295,7 @@ fun WebNovelScreen(
         catalogJob?.cancel()
         catalogJob = scope.launch {
             val fetched = scraper.fetchCatalog(resolvedBook.bookUrl, resolvedBook.sourceRule, mangaDexLang = chosenLang)
+            ensureActive()
             val fallback = if (fetched.isFailure) chapterCache.savedCatalog(
                 autoResumeRecord?.key ?: OnlineReadingStore.buildKey(resolvedBook.sourceId, resolvedBook.bookUrl),
                 chosenLang
@@ -461,6 +470,20 @@ fun WebNovelScreen(
         if (book.isComic || chapterMedia?.isComic == true) {
             val loader = remember(book.sourceRule) { scraper.comicImageLoader(context, book.sourceRule) }
             DisposableEffect(loader) { onDispose { loader.shutdown() } }
+            val readingChapter = activeChapterIdx
+            LaunchedEffect(book.bookUrl, readingChapter, currentChap?.url, activeInitialPageOffset) {
+                if (currentChap == null) return@LaunchedEffect
+                // openChapter has already written the starting offset. Never overwrite a newer chapter.
+                var stored = activeInitialPageOffset
+                trackReaderPosition({ comicPage }) { page ->
+                    if (page != stored && (activeChapterIdx == readingChapter || activeChapterIdx < 0)) {
+                        readingStore.saveProgress(
+                            book, readingChapter, currentChap.title, currentChap.url, catalog.size, page
+                        )
+                        stored = page
+                    }
+                }
+            }
             OnlineComicChapterViewer(
                 loader = loader,
                 bookTitle = book.title,
@@ -477,25 +500,13 @@ fun WebNovelScreen(
                     val nextQ = if (mangaDexQuality == "data") "data-saver" else "data"
                     mangaDexQuality = nextQ
                     runCatching { discoveryPrefs.edit().putString("mangadex_quality", nextQ).apply() }
-                    openChapter(activeChapterIdx, initialOffset = activeInitialPageOffset, overrideQuality = nextQ)
+                    openChapter(activeChapterIdx, initialOffset = comicPage, overrideQuality = nextQ)
                 },
-                onPageChanged = { page ->
-                    activeInitialPageOffset = page
-                    if (currentChap != null) {
-                        readingStore.saveProgress(
-                            book = book,
-                            chapterIndex = activeChapterIdx,
-                            chapterTitle = currentChap.title,
-                            chapterUrl = currentChap.url,
-                            totalChapters = catalog.size,
-                            offset = page
-                        )
-                    }
-                },
+                onPageChanged = { page -> if (activeChapterIdx == readingChapter) comicPage = page },
                 onOpenToc = { showReaderTocSheet = true },
                 onPrevChapter = { if (activeChapterIdx > 0) openChapter(activeChapterIdx - 1) else Toast.makeText(context, "已是第一话", Toast.LENGTH_SHORT).show() },
                 onNextChapter = { if (activeChapterIdx + 1 < catalog.size) openChapter(activeChapterIdx + 1) else Toast.makeText(context, "已是最新一话", Toast.LENGTH_SHORT).show() },
-                onBack = { activeChapterIdx = -1; chapterMedia = null; showReaderTocSheet = false }
+                onBack = { chapterJob?.cancel(); activeChapterIdx = -1; chapterMedia = null; showReaderTocSheet = false }
             )
         } else {
             val novelScrollState = rememberScrollState()
@@ -504,12 +515,67 @@ fun WebNovelScreen(
                 novelScrollState.scrollTo(0)
             }
             SkinBackgroundScaffold(skin = skin, isReadingSurface = true) {
-                Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+                androidx.compose.foundation.layout.BoxWithConstraints(
+                    Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()
+                ) {
+                    val showCatalog = maxWidth >= 780.dp
+                    val showResults = maxWidth >= 1050.dp && filteredResults.isNotEmpty()
+                    Row(Modifier.fillMaxSize()) {
+                        if (showResults) {
+                            LazyColumn(Modifier.width(248.dp).fillMaxHeight(),
+                                contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                item { Text("搜索结果 · ${filteredResults.size}", style = MaterialTheme.typography.titleSmall) }
+                                items(filteredResults) { result ->
+                                    Surface(
+                                        onClick = {
+                                            if (result.bookUrl != book.bookUrl || result.sourceId != book.sourceId) {
+                                                chapterJob?.cancel()
+                                                activeChapterIdx = -1
+                                                chapterMedia = null
+                                                showReaderTocSheet = false
+                                                openBookDetail(result)
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = if (result.bookUrl == book.bookUrl && result.sourceId == book.sourceId)
+                                            MaterialTheme.colorScheme.surfaceVariant else Color.Transparent
+                                    ) {
+                                        Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                                            Text(result.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                            Text(result.sourceName, style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (showCatalog) {
+                            val toc = rememberLazyListState(activeChapterIdx.coerceAtLeast(0))
+                            LaunchedEffect(activeChapterIdx) {
+                                if (toc.layoutInfo.visibleItemsInfo.none { it.index == activeChapterIdx })
+                                    toc.scrollToItem(activeChapterIdx.coerceAtLeast(0))
+                            }
+                            Column(Modifier.width(218.dp).fillMaxHeight().padding(horizontal = 10.dp)) {
+                                Text("目录 · ${catalog.size} 章", Modifier.padding(12.dp), style = MaterialTheme.typography.titleSmall)
+                                LazyColumn(state = toc) {
+                                    itemsIndexed(catalog) { idx, chapter ->
+                                        Surface(
+                                            onClick = { openChapter(idx) }, shape = RoundedCornerShape(10.dp),
+                                            color = if (idx == activeChapterIdx) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
+                                        ) {
+                                            Text(chapter.title, Modifier.fillMaxWidth().padding(12.dp),
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Column(Modifier.weight(1f).fillMaxHeight()) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        IconButton(onClick = { activeChapterIdx = -1; chapterMedia = null; showReaderTocSheet = false }) {
+                        IconButton(onClick = { chapterJob?.cancel(); activeChapterIdx = -1; chapterMedia = null; showReaderTocSheet = false }) {
                             Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回目录")
                         }
                         Column(modifier = Modifier.weight(1f)) {
@@ -519,7 +585,7 @@ fun WebNovelScreen(
                         IconButton(onClick = { showNovelTypoBar = !showNovelTypoBar }) {
                             Icon(Icons.Rounded.TextFields, "字号与行距")
                         }
-                        IconButton(onClick = { showReaderTocSheet = true }) {
+                        if (!showCatalog) IconButton(onClick = { showReaderTocSheet = true }) {
                             Icon(Icons.AutoMirrored.Rounded.FormatListBulleted, "目录")
                         }
                     }
@@ -598,7 +664,7 @@ fun WebNovelScreen(
                                 )
                                 .graphicsLayer { translationX = novelSwipeAnimX.value }
                                 .verticalScroll(novelScrollState)
-                                .padding(horizontal = if (isExpandedScreen) 72.dp else 22.dp, vertical = 20.dp)
+                                .padding(horizontal = if (showCatalog) 28.dp else if (isExpandedScreen) 52.dp else 22.dp, vertical = 20.dp)
                         ) {
                             Text(
                                 text = chapterMedia?.text.orEmpty().ifBlank { "（本章正文为空，可切换书源重试）" },
@@ -609,13 +675,15 @@ fun WebNovelScreen(
                             Spacer(Modifier.height(28.dp))
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 OutlinedButton(enabled = activeChapterIdx > 0, onClick = { openChapter(activeChapterIdx - 1) }) { Text("← 上一章") }
-                                TextButton(onClick = { showReaderTocSheet = true }) { Text("目录 (${activeChapterIdx + 1}/${catalog.size})") }
+                                if (!showCatalog) TextButton(onClick = { showReaderTocSheet = true }) { Text("目录 (${activeChapterIdx + 1}/${catalog.size})") }
                                 Button(enabled = activeChapterIdx + 1 < catalog.size, onClick = { openChapter(activeChapterIdx + 1) }) { Text("下一章 →") }
                             }
                         }
                     }
                 }
             }
+                    }
+                }
         }
         if (showReaderTocSheet) {
             ModalBottomSheet(onDismissRequest = { showReaderTocSheet = false }) {
@@ -742,7 +810,7 @@ fun WebNovelScreen(
                 ) {
                     // Left Master Pane (Search + Results)
                     Column(
-                        modifier = Modifier.width(376.dp).fillMaxHeight(),
+                        modifier = Modifier.fillMaxWidth(0.4f).fillMaxHeight(),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         DiscoverySearchBox(

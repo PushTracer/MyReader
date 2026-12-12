@@ -13,7 +13,6 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
@@ -69,7 +68,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
+import com.myreader.feature.reader.PageNavigator
+import com.myreader.feature.reader.PagePlaceholder
+import com.myreader.feature.reader.PageProgressEffect
+import com.myreader.feature.reader.TrackPageList
+import com.myreader.feature.reader.rememberPageRender
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
@@ -342,11 +345,6 @@ fun PdfReaderScreen(
     var searchQuery by remember { mutableStateOf("") }
     var showTextCopySheet by remember { mutableStateOf(false) }
     val verticalListState = rememberLazyListState(initialFirstVisibleItemIndex = currentPage.coerceAtLeast(0))
-    LaunchedEffect(viewMode, totalPages) {
-        if (viewMode == PdfViewMode.VERTICAL_SCROLL && totalPages > 0) {
-            verticalListState.scrollToItem(currentPage.coerceIn(0, totalPages - 1))
-        }
-    }
     val notes = rememberTabletNotes(item.id, sessionOnly = passwordProtected && !item.isPrivate)
     val bookmarks = notes.entries
     var inkEnabled by remember { mutableStateOf(false) }
@@ -364,19 +362,7 @@ fun PdfReaderScreen(
     var panOffset by remember { mutableStateOf(Offset.Zero) }
 
     // Persist reading progress automatically only after the engine is ready
-    LaunchedEffect(engine, currentPage, totalPages) {
-        if (engine != null && totalPages > 0) {
-            val safePage = currentPage.coerceIn(0, totalPages - 1)
-            val progress = ((safePage + 1).toFloat() / totalPages.toFloat()).coerceIn(0f, 1f)
-            if (persistLocalProgress) database.libraryDao().updateProgress(
-                id = item.id,
-                position = safePage.toLong(),
-                total = totalPages.toLong(),
-                progress = progress
-            )
-            onRemoteProgressUpdate?.invoke(safePage.toLong(), totalPages.toLong(), progress)
-        }
-    }
+    PageProgressEffect(item.id, totalPages, database, persistLocalProgress, onRemoteProgressUpdate) { currentPage }
 
     fun jumpToPage(pageIdx: Int) {
         if (totalPages <= 0) return
@@ -500,6 +486,15 @@ fun PdfReaderScreen(
             return@SkinBackgroundScaffold
         }
 
+        val thumbnails = isExpandedScreen && showTabletSidebar && config.screenWidthDp >= 1100
+        fun leaveReaderLayer() {
+            when {
+                inkEnabled -> inkEnabled = false
+                showTabletSidebar -> showTabletSidebar = false
+                else -> onBack()
+            }
+        }
+        androidx.activity.compose.BackHandler(enabled = inkEnabled || showTabletSidebar) { leaveReaderLayer() }
         Row(
             modifier = Modifier
                 .fillMaxSize()
@@ -518,17 +513,42 @@ fun PdfReaderScreen(
                         ReaderCommand.ZOOM_OUT -> return@readerKeys zoom(1f / 1.2f)
                         ReaderCommand.BOOKMARK -> addBookmark()
                         ReaderCommand.TOOLBAR -> showHud = !showHud
-                        ReaderCommand.ESCAPE -> when {
-                            showTabletSidebar -> showTabletSidebar = false
-                            inkEnabled -> inkEnabled = false
-                            else -> onBack()
-                        }
+                        ReaderCommand.ESCAPE -> leaveReaderLayer()
                     }
                     true
                 }
                 .focusable()
         ) {
-            if (isExpandedScreen && showTabletSidebar) {
+            if (thumbnails) {
+                val thumbnailState = rememberLazyListState(initialFirstVisibleItemIndex = currentPage)
+                LaunchedEffect(currentPage) {
+                    if (thumbnailState.layoutInfo.visibleItemsInfo.none { it.index == currentPage })
+                        thumbnailState.scrollToItem(currentPage)
+                }
+                LazyColumn(
+                    modifier = Modifier.width(120.dp).fillMaxHeight().statusBarsPadding().navigationBarsPadding(),
+                    state = thumbnailState, contentPadding = PaddingValues(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(totalPages) { index ->
+                        val preview = rememberPageRender(activeEngine, index, 200, false, activeEngine::renderPage)
+                        val bitmap = preview.bitmap
+                        Surface(
+                            onClick = { jumpToPage(index) },
+                            border = if (index == currentPage) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Column(Modifier.fillMaxWidth().padding(6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                if (bitmap != null) Image(bitmap.asImageBitmap(), "第 ${index + 1} 页缩略图",
+                                    modifier = Modifier.fillMaxWidth().height(106.dp), contentScale = ContentScale.Fit)
+                                else Spacer(Modifier.height(106.dp))
+                                Text("${index + 1}", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            }
+            if (isExpandedScreen && showTabletSidebar && !thumbnails) {
                 Surface(
                     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
                     border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outline),
@@ -573,7 +593,7 @@ fun PdfReaderScreen(
                                 .padding(horizontal = 8.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            IconButton(onClick = onBack) {
+                            IconButton(onClick = ::leaveReaderLayer) {
                                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
                             }
                             Column(modifier = Modifier.weight(1f)) {
@@ -584,7 +604,7 @@ fun PdfReaderScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "第 ${currentPage + 1} / $totalPages 页 · 点击右侧翻页 · 中间隐显菜单",
+                                    text = "第 ${currentPage + 1} / $totalPages 页 · ${if (viewMode == PdfViewMode.VERTICAL_SCROLL) "上下滚动" else if (rtlMangaMode) "点左侧翻页" else "点右侧翻页"}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -614,32 +634,32 @@ fun PdfReaderScreen(
                     when (viewMode) {
                         PdfViewMode.SINGLE_PAGE, PdfViewMode.DUAL_SPREAD -> {
                             val isDual = viewMode == PdfViewMode.DUAL_SPREAD
-                            val renderW = if (isDual) (screenWidthPx / 2).coerceAtLeast(600) else (screenWidthPx * 1.15f).toInt()
+                            val paired = isDual && PdfSpreadLogic.hasSecondPage(currentPage, totalPages, coverAlone)
+                            val renderW = if (paired) (screenWidthPx / 2).coerceAtLeast(600) else (screenWidthPx * 1.15f).toInt()
                             val useFullPage = inkEnabled || showSpreadInk
                             val cropPages = autoCropMargins && !useFullPage
-                            var primaryBitmap by remember(activeEngine, currentPage, cropPages, renderW) { mutableStateOf<Bitmap?>(null) }
-                            var secondaryBitmap by remember(activeEngine, currentPage, isDual, coverAlone, cropPages, renderW) {
-                                mutableStateOf<Bitmap?>(null)
-                            }
-                            var tileBitmap by remember(activeEngine, currentPage, useFullPage) { mutableStateOf<Bitmap?>(null) }
+                            val primary = rememberPageRender(activeEngine, currentPage, renderW, cropPages, activeEngine::renderPage)
+                            val secondary = if (paired) {
+                                rememberPageRender(activeEngine, currentPage + 1, renderW, cropPages, activeEngine::renderPage)
+                            } else null
+                            var tileBitmap by remember(primary, useFullPage, isDual) { mutableStateOf<Bitmap?>(null) }
                             var viewportSize by remember { mutableStateOf(IntSize.Zero) }
 
                             val swipeAnimX = remember { Animatable(0f) }
 
-                            LaunchedEffect(activeEngine, currentPage, isDual, coverAlone, cropPages, renderW) {
-                                primaryBitmap = activeEngine.renderPage(currentPage, renderW, cropPages)
-                                secondaryBitmap = if (isDual && PdfSpreadLogic.hasSecondPage(currentPage, totalPages, coverAlone)) {
-                                    activeEngine.renderPage(currentPage + 1, renderW, cropPages)
-                                } else null
-                                activeEngine.prefetchAround(currentPage, renderW, cropPages)
+                            val ready = primary.bitmap != null && (!paired || secondary?.bitmap != null)
+                            LaunchedEffect(primary, secondary, ready) {
+                                if (!ready) return@LaunchedEffect
+                                delay(160)
+                                activeEngine.prefetchAround(primary.index, renderW, cropPages)
                             }
 
-                            LaunchedEffect(activeEngine, currentPage, isDual, scale, panOffset, viewportSize, useFullPage) {
+                            LaunchedEffect(primary, ready, isDual, scale, panOffset, viewportSize, useFullPage) {
                                 tileBitmap = null
-                                if (!useFullPage && !isDual && scale > 1.35f && viewportSize.width > 0 && viewportSize.height > 0) {
+                                if (ready && !cropPages && !useFullPage && !isDual && scale > 1.35f && viewportSize.width > 0 && viewportSize.height > 0) {
                                     delay(80)
                                     tileBitmap = activeEngine.renderViewportTile(
-                                        pageIndex = currentPage,
+                                        pageIndex = primary.index,
                                         zoom = scale,
                                         panX = panOffset.x,
                                         panY = panOffset.y,
@@ -679,7 +699,7 @@ fun PdfReaderScreen(
                                     .then(
                                         if (inkEnabled) Modifier else
                                         Modifier.zoomPanAndHorizontalSwipe(
-                                            rtlMangaMode, viewMode, currentPage, totalPages,
+                                            rtlMangaMode, viewMode, coverAlone, currentPage, totalPages,
                                             swipeEnabled = { totalPages > 1 },
                                             rtl = { rtlMangaMode },
                                             getScale = { scale },
@@ -722,9 +742,7 @@ fun PdfReaderScreen(
                                     ),
                                 contentAlignment = Alignment.Center
                             ) {
-                                if (primaryBitmap == null) {
-                                    CircularProgressIndicator()
-                                } else if (!useFullPage && !isDual && scale > 1.35f && tileBitmap != null) {
+                                if (ready && !cropPages && !useFullPage && !isDual && scale > 1.35f && tileBitmap != null) {
                                     Image(
                                         bitmap = tileBitmap!!.asImageBitmap(),
                                         contentDescription = "PDF 第 ${currentPage + 1} 页高清局部",
@@ -745,35 +763,26 @@ fun PdfReaderScreen(
                                         horizontalArrangement = Arrangement.Center,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        val firstBmp = if (isDual && rtlMangaMode && secondaryBitmap != null) secondaryBitmap else primaryBitmap
-                                        val secondBmp = if (isDual && rtlMangaMode && secondaryBitmap != null) primaryBitmap else secondaryBitmap
-                                        val firstPage = if (isDual && rtlMangaMode && secondaryBitmap != null) currentPage + 1 else currentPage
-                                        val secondPage = if (firstPage == currentPage) currentPage + 1 else currentPage
-
-                                        firstBmp?.let { bmp ->
-                                            Image(
-                                                bitmap = bmp.asImageBitmap(),
-                                                contentDescription = "PDF 第 ${firstPage + 1} 页",
-                                                contentScale = ContentScale.Fit,
-                                                colorFilter = if (nightInvert) InvertColorFilter else null,
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .fillMaxHeight()
-                                                    .readerInk(notes, firstPage.toLong(), inkEnabled, bmp.width.toFloat() / bmp.height)
-                                            )
+                                        val pages = when {
+                                            secondary == null -> listOf(primary)
+                                            rtlMangaMode -> listOf(secondary, primary)
+                                            else -> listOf(primary, secondary)
                                         }
-                                        if (isDual && secondBmp != null) {
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Image(
-                                                bitmap = secondBmp.asImageBitmap(),
-                                                contentDescription = "PDF 第 ${secondPage + 1} 页",
-                                                contentScale = ContentScale.Fit,
-                                                colorFilter = if (nightInvert) InvertColorFilter else null,
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .fillMaxHeight()
-                                                    .readerInk(notes, secondPage.toLong(), inkEnabled, secondBmp.width.toFloat() / secondBmp.height)
-                                            )
+                                        pages.forEachIndexed { slot, page ->
+                                            if (slot > 0) Spacer(Modifier.width(4.dp))
+                                            val area = Modifier.weight(1f).fillMaxHeight()
+                                            val bmp = page.bitmap
+                                            if (bmp == null) {
+                                                PagePlaceholder(page, area)
+                                            } else {
+                                                Image(
+                                                    bitmap = bmp.asImageBitmap(),
+                                                    contentDescription = "PDF 第 ${page.index + 1} 页",
+                                                    contentScale = ContentScale.Fit,
+                                                    colorFilter = if (nightInvert) InvertColorFilter else null,
+                                                    modifier = area.readerInk(notes, page.index.toLong(), inkEnabled, bmp.width.toFloat() / bmp.height)
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -799,12 +808,7 @@ fun PdfReaderScreen(
                         }
 
                         PdfViewMode.VERTICAL_SCROLL -> {
-                            LaunchedEffect(verticalListState.firstVisibleItemIndex, verticalListState.isScrollInProgress) {
-                                if (verticalListState.isScrollInProgress) {
-                                    currentPage = verticalListState.firstVisibleItemIndex
-                                }
-                            }
-
+                            TrackPageList(verticalListState, totalPages, currentPage) { currentPage = it }
                             LazyColumn(
                                 state = verticalListState,
                                 contentPadding = PaddingValues(vertical = 12.dp),
@@ -819,27 +823,16 @@ fun PdfReaderScreen(
                             ) {
                                 items(totalPages) { pageIdx ->
                                     val cropPage = autoCropMargins && !inkEnabled && notes.inkAt(pageIdx.toLong()).isEmpty()
-                                    var pageBmp by remember(activeEngine, pageIdx, cropPage, screenWidthPx) { mutableStateOf<Bitmap?>(null) }
-                                    LaunchedEffect(activeEngine, pageIdx, cropPage, screenWidthPx) {
-                                        pageBmp = activeEngine.renderPage(pageIdx, screenWidthPx, cropPage)
-                                    }
+                                    val page = rememberPageRender(activeEngine, pageIdx, screenWidthPx, cropPage, activeEngine::renderPage)
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .padding(horizontal = if (isExpandedScreen) 48.dp else 6.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        val bmp = pageBmp
+                                        val bmp = page.bitmap
                                         if (bmp == null) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(420.dp)
-                                                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                CircularProgressIndicator(modifier = Modifier.size(26.dp), strokeWidth = 2.dp)
-                                            }
+                                            PagePlaceholder(page, Modifier.fillMaxWidth().height(420.dp))
                                         } else {
                                             Image(
                                                 bitmap = bmp.asImageBitmap(),
@@ -872,19 +865,7 @@ fun PdfReaderScreen(
                                 .navigationBarsPadding()
                                 .padding(horizontal = 10.dp, vertical = 4.dp)
                         ) {
-                            if (totalPages > 1) Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Text("${currentPage + 1}", style = MaterialTheme.typography.labelLarge)
-                                Slider(
-                                    value = currentPage.toFloat(),
-                                    onValueChange = { jumpToPage(it.toInt()) },
-                                    valueRange = 0f..(totalPages - 1).coerceAtLeast(1).toFloat(),
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text("$totalPages", style = MaterialTheme.typography.labelLarge)
-                            }
+                            PageNavigator(currentPage, totalPages, onJump = ::jumpToPage)
 
                             Row(
                                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -948,6 +929,33 @@ fun PdfReaderScreen(
                     }
                 }
             }
+            if (thumbnails) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                    border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier
+                        .width(268.dp)
+                        .fillMaxHeight()
+                ) {
+                    PdfStructurePanel(
+                        outlines = outlines,
+                        bookmarks = bookmarks,
+                        pageTexts = pageTexts,
+                        totalPages = totalPages,
+                        currentPage = currentPage,
+                        selectedTab = sidebarTab,
+                        onSelectTab = { sidebarTab = it },
+                        searchQuery = searchQuery,
+                        onSearchQueryChange = { searchQuery = it },
+                        onSearchFocusChanged = { searchFocused = it },
+                        onJumpPage = ::jumpToPage,
+                        onDeleteBookmark = notes::delete,
+                        isIndexingStructure = isIndexingStructure,
+                        modifier = Modifier.statusBarsPadding()
+                    )
+                }
+            }
+
         }
 
         if (showToolsSheet) {
@@ -1046,8 +1054,15 @@ private fun PdfStructurePanel(
     isIndexingStructure: Boolean = false,
     modifier: Modifier = Modifier
 ) {
-    val searchHits = remember(pageTexts, searchQuery) {
-        PdfStructureEngine.searchPages(pageTexts, searchQuery)
+    var searchHits by remember(pageTexts, searchQuery) {
+        mutableStateOf(emptyList<PdfSearchHit>())
+    }
+    var searching by remember(pageTexts, searchQuery) { mutableStateOf(searchQuery.isNotBlank()) }
+    LaunchedEffect(pageTexts, searchQuery, selectedTab) {
+        if (selectedTab != 2 || searchQuery.isBlank()) return@LaunchedEffect
+        delay(180)
+        searchHits = withContext(Dispatchers.Default) { PdfStructureEngine.searchPages(pageTexts, searchQuery) }
+        searching = false
     }
 
     Column(modifier = modifier) {
@@ -1178,6 +1193,8 @@ private fun PdfStructurePanel(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
+                        } else if (searching) {
+                            item { Text("正在搜索…", style = MaterialTheme.typography.bodySmall) }
                         } else if (searchQuery.isNotBlank() && searchHits.isEmpty()) {
                             item {
                                 Text(

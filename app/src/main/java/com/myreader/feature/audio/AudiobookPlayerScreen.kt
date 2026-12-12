@@ -447,5 +447,5 @@ private fun formatAudioTime(ms: Long): String {
     val h = sec / 3600L
     val m = (sec % 3600L) / 60L
     val s = sec % 60L
-    return if (h > 0L) String.format("%d:%02d:%02d", h, m, s) else String.format("%02d:%02d", m, s)
+    return if (h > 0L) String.format(java.util.Locale.ROOT, "%d:%02d:%02d", h, m, s) else String.format(java.util.Locale.ROOT, "%02d:%02d", m, s)
 }

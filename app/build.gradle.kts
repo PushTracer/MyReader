@@ -18,8 +18,8 @@ android {
         applicationId = "com.myreader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 202612079
-        versionName = "3.6.0"
+        versionCode = 202612120
+        versionName = "4.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -127,9 +127,9 @@ dependencies {
     implementation(libs.androidx.media3.common)
 
     implementation(libs.okhttp)
-    implementation("com.google.zxing:core:3.5.3")
+    implementation(libs.zxing)
     implementation(libs.jsoup)
-    implementation("org.mozilla:rhino:1.7.15.1")
+    implementation(libs.rhino)
     implementation(libs.coil.compose)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)

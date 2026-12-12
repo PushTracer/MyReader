@@ -199,7 +199,7 @@ internal fun ReaderDestination(
                         libraryManager = container.libraryManager,
                         document = sub.document,
                         readOnly = sub.returnToExternalSources || sub.isEphemeralLanPreview || sub.item.isPrivate,
-                        onProgress = externalProgress,
+                        onProgress = progressCallback,
                         onBack = onClose
                     )
                     MediaType.PPT -> PptxViewerScreen(

@@ -122,7 +122,9 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.runtime.saveable.rememberSaveable
+import kotlinx.coroutines.flow.catch
 import androidx.compose.ui.platform.LocalContext
 import com.myreader.core.ui.SwipePageTurnLogic
 import com.myreader.core.ui.horizontalSwipeWithoutBlockingVerticalScroll
@@ -241,7 +243,7 @@ fun TextReaderScreen(
     val scope = rememberCoroutineScope()
     val skin = LocalSkinConfig.current
     val prefs = remember(context) { TextReaderPrefs(context) }
-    val initialPrefs = remember { prefs.loadSettings() }
+    val initialPrefs = remember { runCatching { prefs.loadSettings() }.getOrDefault(TextReaderSettingsSnapshot()) }
 
     val engine = remember(item.id, resolvedFile.absolutePath) {
         TextBookEngine(resolvedFile, isEpub = item.resolvedType() == MediaType.EPUB, document = document)
@@ -265,19 +267,26 @@ fun TextReaderScreen(
     var customFontPath by remember { mutableStateOf(initialPrefs.customFontPath) }
     var scriptMode by remember { mutableStateOf(initialPrefs.scriptMode) }
     var manualCharsetIdx by remember { mutableIntStateOf(0) }
-    var customChapterRegex by remember(item.id) { mutableStateOf(prefs.loadChapterRegex(item.id)) }
+    var customChapterRegex by remember(item.id) { mutableStateOf(runCatching { prefs.loadChapterRegex(item.id) }.getOrDefault("")) }
     var autoScrollActive by remember { mutableStateOf(false) }
     var horizontalPaging by remember { mutableStateOf(initialPrefs.horizontalPaging) }
-    val initialIntra = remember(item.id) { prefs.loadIntraChapterPosition(item.id, item.lastPosition.toInt().coerceAtLeast(0)) }
+    val initialIntra = remember(item.id) {
+        runCatching { prefs.loadIntraChapterPosition(item.id, item.lastPosition.toInt().coerceAtLeast(0)) }
+            .getOrDefault(0 to 0)
+    }
     var currentPageInChapter by remember(item.id) { mutableIntStateOf(initialIntra.first) }
-    var pendingScrollY by remember(item.id) { mutableIntStateOf(initialIntra.second) }
+    val pendingScrollY = initialIntra.second
+    var preferTwoColumns by rememberSaveable { mutableStateOf(true) }
+    var loadedChapter by remember(engine) { mutableIntStateOf(-1) }
     var hasRestoredInitialIntra by remember(item.id) { mutableStateOf(false) }
     var landOnLastPageAfterChapterLoad by remember { mutableStateOf(false) }
     val swipeAnimX = remember { Animatable(0f) }
     val textMeasurer = rememberTextMeasurer()
     var bodyAreaSize by remember { mutableStateOf(IntSize.Zero) }
 
-    val bookmarks by database.bookmarkDao().observeForItem(item.id).collectAsState(initial = emptyList())
+    val bookmarks by remember(database, item.id) {
+        database.bookmarkDao().observeForItem(item.id).catch { emit(emptyList()) }
+    }.collectAsState(initial = emptyList())
 
     // HUD & Panels
     var showHud by remember { mutableStateOf(true) }
@@ -331,6 +340,7 @@ fun TextReaderScreen(
             scope.launch {
                 if (currentChapterIndex + 1 < chapters.size) {
                     chapterDirection = 1
+                    currentPageInChapter = 0
                     currentChapterIndex += 1
                 }
             }
@@ -399,13 +409,14 @@ fun TextReaderScreen(
         indexing = false
     }
 
-    LaunchedEffect(currentChapterIndex, chapters, purifyRules) {
+    LaunchedEffect(engine, currentChapterIndex, chapters, purifyRules) {
         if (chapters.isNotEmpty()) {
             try {
-                chapterText = engine.loadChapterContent(currentChapterIndex, purifyRules)
+                val content = engine.loadChapterContent(currentChapterIndex, purifyRules)
                 richBlocks = if (item.resolvedType() == MediaType.EPUB) {
                     engine.loadEpubRichBlocks(currentChapterIndex, purifyRules)
                 } else emptyList()
+                chapterText = content
                 readError = null
             } catch (e: CancellationException) {
                 throw e
@@ -413,21 +424,11 @@ fun TextReaderScreen(
                 readError = e.message ?: "无法读取章节"
                 return@LaunchedEffect
             }
-            if (!hasRestoredInitialIntra && pendingScrollY > 0) {
-                hasRestoredInitialIntra = true
-                scrollState.scrollTo(pendingScrollY)
-            } else {
-                hasRestoredInitialIntra = true
-                scrollState.scrollTo(0)
-            }
-            val progress = ((currentChapterIndex + 1).toFloat() / chapters.size.toFloat()).coerceIn(0f, 1f)
-            if (persistLocalProgress) database.libraryDao().updateProgress(
-                id = item.id,
-                position = currentChapterIndex.toLong(),
-                total = chapters.size.toLong(),
-                progress = progress
-            )
-            onRemoteProgressUpdate?.invoke(currentChapterIndex.toLong(), chapters.size.toLong(), progress)
+            val restoreY = if (hasRestoredInitialIntra) 0 else pendingScrollY
+            if (!horizontalPaging && restoreY > 0) androidx.compose.runtime.withFrameNanos { }
+            scrollState.scrollTo(restoreY)
+            hasRestoredInitialIntra = true
+            loadedChapter = currentChapterIndex
             if (isSpeaking) {
                 val titleForTts = ChineseScriptConverter.convert(
                     chapters.getOrNull(currentChapterIndex)?.title ?: item.title,
@@ -441,19 +442,28 @@ fun TextReaderScreen(
         }
     }
 
-    LaunchedEffect(currentChapterIndex, currentPageInChapter, scrollState.value) {
-        if (hasRestoredInitialIntra) {
-            prefs.saveIntraChapterPosition(item.id, currentChapterIndex, currentPageInChapter, scrollState.value)
+    if (loadedChapter >= 0) {
+        PageProgressEffect(item.id, chapters.size, database, persistLocalProgress, onRemoteProgressUpdate) { loadedChapter }
+    }
+    LaunchedEffect(item.id, scrollState) {
+        trackReaderPosition({
+            if (loadedChapter == currentChapterIndex && hasRestoredInitialIntra) {
+                Triple(currentChapterIndex, currentPageInChapter, scrollState.value)
+            } else null
+        }) { (chapter, page, offset) ->
+            prefs.saveIntraChapterPosition(item.id, chapter, page, offset)
         }
     }
 
     // Smooth auto-scroll coroutine
-    LaunchedEffect(autoScrollActive) {
-        while (autoScrollActive) {
+    LaunchedEffect(autoScrollActive, currentChapterIndex, loadedChapter, readError) {
+        if (loadedChapter != currentChapterIndex || readError != null) return@LaunchedEffect
+        while (autoScrollActive && loadedChapter == currentChapterIndex) {
             if (scrollState.value < scrollState.maxValue) {
                 scrollState.scrollTo(scrollState.value + 2)
             } else if (currentChapterIndex + 1 < chapters.size) {
                 chapterDirection = 1
+                currentPageInChapter = 0
                 currentChapterIndex++
             } else {
                 autoScrollActive = false
@@ -477,24 +487,45 @@ fun TextReaderScreen(
             lineHeight = (fontSizeSp * lineHeightMultiplier).sp
         )
     }
-    val chapterPages = remember(currentTitle, displayChapterText, bodyAreaSize, bodyTextStyle) {
+    val density = LocalDensity.current
+    val columnGap = 28.dp
+    val twoColumns = horizontalPaging && isExpandedScreen && preferTwoColumns &&
+        bodyAreaSize.width >= with(density) { 680.dp.roundToPx() }
+    val pageStep = if (twoColumns) 2 else 1
+    val columnWidth = if (twoColumns) (bodyAreaSize.width - with(density) { columnGap.roundToPx() }) / 2 else bodyAreaSize.width
+    val chapterPages = remember(currentTitle, displayChapterText, columnWidth, bodyAreaSize.height, bodyTextStyle, textMeasurer, horizontalPaging) {
+        if (!horizontalPaging) return@remember listOf(displayChapterText)
         paginateWithTextMeasurer(
             title = currentTitle,
             body = displayChapterText,
             textMeasurer = textMeasurer,
             textStyle = bodyTextStyle,
-            maxWidthPx = bodyAreaSize.width,
+            maxWidthPx = columnWidth,
             maxHeightPx = bodyAreaSize.height
         )
     }
 
-    LaunchedEffect(chapterPages, currentChapterIndex) {
-        currentPageInChapter = if (landOnLastPageAfterChapterLoad) {
-            landOnLastPageAfterChapterLoad = false
-            chapterPages.lastIndex.coerceAtLeast(0)
-        } else {
-            currentPageInChapter.coerceIn(0, chapterPages.lastIndex.coerceAtLeast(0))
+    // Anchor reflow to the first visible character when the rail, font or column count changes.
+    var previousPages by remember(item.id, currentChapterIndex) { mutableStateOf<List<String>>(emptyList()) }
+    LaunchedEffect(chapterPages, currentChapterIndex, loadedChapter, pageStep, horizontalPaging, bodyAreaSize) {
+        if (!horizontalPaging || loadedChapter != currentChapterIndex || bodyAreaSize.width <= 80 || bodyAreaSize.height <= 80) {
+            return@LaunchedEffect
         }
+        val target = when {
+            landOnLastPageAfterChapterLoad -> chapterPages.lastIndex
+            previousPages.isNotEmpty() && previousPages != chapterPages -> {
+                var offset = previousPages.take(currentPageInChapter).sumOf { it.length }
+                var index = 0
+                while (index < chapterPages.lastIndex && offset >= chapterPages[index].length) {
+                    offset -= chapterPages[index++].length
+                }
+                index
+            }
+            else -> currentPageInChapter.coerceIn(0, chapterPages.lastIndex.coerceAtLeast(0))
+        }
+        landOnLastPageAfterChapterLoad = false
+        currentPageInChapter = target / pageStep * pageStep
+        previousPages = chapterPages
     }
 
     fun nextChapter() {
@@ -520,8 +551,8 @@ fun TextReaderScreen(
     }
 
     fun nextPageOrChapter() {
-        if (horizontalPaging && currentPageInChapter + 1 < chapterPages.size) {
-            currentPageInChapter++
+        if (horizontalPaging && currentPageInChapter + pageStep < chapterPages.size) {
+            currentPageInChapter += pageStep
         } else {
             nextChapter()
         }
@@ -529,7 +560,7 @@ fun TextReaderScreen(
 
     fun prevPageOrChapter() {
         if (horizontalPaging && currentPageInChapter > 0) {
-            currentPageInChapter--
+            currentPageInChapter = (currentPageInChapter - pageStep).coerceAtLeast(0)
         } else {
             prevChapter(landOnLastPage = horizontalPaging)
         }
@@ -601,11 +632,13 @@ fun TextReaderScreen(
                 Text(readError.orEmpty(), modifier = Modifier.align(Alignment.Center).padding(16.dp), color = textColor)
             } else if (horizontalPaging) {
                 val safePageIdx = currentPageInChapter.coerceIn(0, chapterPages.lastIndex.coerceAtLeast(0))
-                val pageText = chapterPages.getOrElse(safePageIdx) { "（本章暂无内容）" }
+                val pageLabel = if (twoColumns && safePageIdx < chapterPages.lastIndex) {
+                    "${safePageIdx + 1}–${safePageIdx + 2}"
+                } else "${safePageIdx + 1}"
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(chapters.size, currentChapterIndex, safePageIdx, chapterPages.size) {
+                        .pointerInput(chapters.size, currentChapterIndex, safePageIdx, chapterPages.size, pageStep) {
                             detectTapGestures(
                                 onTap = { tap ->
                                     val fx = tap.x / size.width.coerceAtLeast(1)
@@ -618,7 +651,7 @@ fun TextReaderScreen(
                             )
                         }
                         .horizontalSwipeWithoutBlockingVerticalScroll(
-                            chapters.size, currentChapterIndex, safePageIdx, chapterPages.size,
+                            chapters.size, currentChapterIndex, safePageIdx, chapterPages.size, pageStep,
                             onSwipeDrag = { dx ->
                                 scope.launch { swipeAnimX.snapTo(dx * 0.78f) }
                             },
@@ -627,7 +660,7 @@ fun TextReaderScreen(
                             },
                             onSwipeAction = { direction ->
                                 val canMove = if (direction > 0) {
-                                    safePageIdx + 1 < chapterPages.size || currentChapterIndex + 1 < chapters.size
+                                    safePageIdx + pageStep < chapterPages.size || currentChapterIndex + 1 < chapters.size
                                 } else {
                                     safePageIdx > 0 || currentChapterIndex > 0
                                 }
@@ -648,8 +681,8 @@ fun TextReaderScreen(
                 ) {
                     Column(
                         modifier = Modifier
+                            .widthIn(max = if (isExpandedScreen && preferTwoColumns) 1440.dp else 760.dp)
                             .fillMaxSize()
-                            .widthIn(max = 760.dp)
                             .statusBarsPadding()
                             .navigationBarsPadding()
                             .padding(horizontal = horizontalPaddingDp.dp, vertical = 22.dp)
@@ -666,20 +699,19 @@ fun TextReaderScreen(
                         val chapterBookmarks = remember(bookmarks, currentChapterIndex) {
                             bookmarks.filter { it.position.toInt() == currentChapterIndex }
                         }
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                                .onSizeChanged { bodyAreaSize = it }
+                        Row(
+                            modifier = Modifier.weight(1f).fillMaxWidth().onSizeChanged { bodyAreaSize = it },
+                            horizontalArrangement = Arrangement.spacedBy(columnGap)
                         ) {
-                            Text(
-                                text = buildHighlightedAnnotated(pageText, chapterBookmarks),
-                                fontFamily = activeFontFamily,
-                                fontSize = fontSizeSp.sp,
-                                lineHeight = (fontSizeSp * lineHeightMultiplier).sp,
-                                color = textColor.copy(alpha = 0.93f),
-                                modifier = Modifier.fillMaxSize()
-                            )
+                            repeat(pageStep) { column ->
+                                val pageText = chapterPages.getOrNull(safePageIdx + column).orEmpty()
+                                Text(
+                                    text = buildHighlightedAnnotated(pageText, chapterBookmarks),
+                                    style = bodyTextStyle,
+                                    color = textColor.copy(alpha = 0.93f),
+                                    modifier = Modifier.weight(1f).fillMaxHeight()
+                                )
+                            }
                         }
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
@@ -687,12 +719,12 @@ fun TextReaderScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "左右滑动翻页",
+                                text = if (twoColumns) "双栏 · 左右滑动翻页" else "左右滑动翻页",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = textColor.copy(alpha = 0.48f)
                             )
                             Text(
-                                text = "第 ${safePageIdx + 1} / ${chapterPages.size} 页 · 第 ${currentChapterIndex + 1}/${chapters.size.coerceAtLeast(1)} 章",
+                                text = "第 $pageLabel / ${chapterPages.size} 页 · 第 ${currentChapterIndex + 1}/${chapters.size.coerceAtLeast(1)} 章",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = textColor.copy(alpha = 0.56f)
                             )
@@ -761,8 +793,8 @@ fun TextReaderScreen(
                     ) {
                         Column(
                             modifier = Modifier
-                                .fillMaxWidth()
                                 .widthIn(max = 760.dp)
+                                .fillMaxWidth()
                                 .statusBarsPadding()
                                 .navigationBarsPadding()
                                 .padding(horizontal = horizontalPaddingDp.dp, vertical = 56.dp)
@@ -945,16 +977,11 @@ fun TextReaderScreen(
                             .padding(horizontal = 18.dp, vertical = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        if (chapters.size > 1) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("${currentChapterIndex + 1}", style = MaterialTheme.typography.labelSmall)
-                                Slider(
-                                    value = currentChapterIndex.toFloat(),
-                                    onValueChange = { currentChapterIndex = it.toInt().coerceIn(0, chapters.lastIndex) },
-                                    valueRange = 0f..chapters.lastIndex.toFloat(),
-                                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
-                                )
-                                Text("${chapters.size}", style = MaterialTheme.typography.labelSmall)
+                        PageNavigator(currentChapterIndex, chapters.size, "章") { chapter ->
+                            if (chapter != currentChapterIndex) {
+                                currentPageInChapter = 0
+                                landOnLastPageAfterChapterLoad = false
+                                currentChapterIndex = chapter
                             }
                         }
 
@@ -1095,6 +1122,13 @@ fun TextReaderScreen(
                     )
                 }
 
+                if (isExpandedScreen && horizontalPaging) {
+                    FilterChip(
+                        selected = preferTwoColumns,
+                        onClick = { preferTwoColumns = !preferTwoColumns },
+                        label = { Text("宽屏自动双栏") }
+                    )
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     FilterChip(
                         selected = customFontPath == null && useSerif,
@@ -1185,6 +1219,7 @@ fun TextReaderScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
+                                        currentPageInChapter = 0
                                         currentChapterIndex = hit.chapterIndex
                                         showSearchDialog = false
                                     }

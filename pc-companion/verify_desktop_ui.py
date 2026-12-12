@@ -1,0 +1,156 @@
+"""Optional Edge/Playwright desktop regression check with an isolated loopback library."""
+
+import os
+import tempfile
+import threading
+from pathlib import Path
+from unittest.mock import patch
+
+from playwright.sync_api import sync_playwright
+
+from myreader_pc_server import PcLibraryIndex, ThreadingHTTPServer, make_handler
+
+
+def check_ui(base, index):
+    errors = []
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel="msedge", headless=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 720})
+        page.set_default_timeout(5000)
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        page.route("**/*", lambda r: r.continue_() if r.request.url.startswith(base + "/") else r.abort())
+        page.goto(base, wait_until="domcontentloaded")
+        find = page.locator
+        click = page.click
+
+        def back():
+            page.keyboard.press("Escape")
+
+        shots = Path(__file__).parent / "build" / "ui"
+        shots.mkdir(parents=True, exist_ok=True)
+
+        def capture(name):
+            page.screenshot(path=shots / (name + ".png"))
+            assert page.evaluate("""() => [...document.querySelectorAll(
+                'html, .tab-panel.active, #topbar, #nav-rail'
+            )].every(el => el.scrollWidth <= el.clientWidth + 1)"""), name
+            assert not errors, errors
+
+        find(".type-title").first.wait_for()
+        assert find(".gallery-card .type-title").count() >= 6
+        assert find("#shelf-location").is_hidden()
+        capture("bookshelf-1280")
+        page.set_viewport_size({"width": 900, "height": 600})
+        rows = find(".shelf-row[data-index]")
+        rows.first.wait_for()
+        first_y = rows.first.bounding_box()["y"]
+        visible = rows.evaluate_all("rows => rows.filter(r => r.getBoundingClientRect().bottom <= innerHeight).length")
+        print("900x600", first_y, visible, flush=True)
+        capture("bookshelf-900")
+        assert first_y <= 150 and visible >= 3
+        click('[data-cat="NOVEL"]')
+        find("#shelf-location").wait_for()
+        page.fill("#global-search", "阅读")
+        click("#btn-workspace-more")
+        click("#btn-batch-select")
+        rows.first.locator(".row-book").click()
+        assert find('[data-selected="true"]').count() == 1
+        back()
+        assert find(".shelf-batch").is_hidden()
+        back()
+        assert not find("#global-search").input_value()
+        click("#workspace-back")
+        assert find("#shelf-location").is_hidden()
+
+        for i, item in enumerate(index.catalog_dtos()[:2]):
+            index.update_progress(dict(itemId=item["id"], progress=.5, lastPosition=5,
+                                       totalUnits=10, lastOpenedAt=item["createdAt"] + i + 100))
+        page.reload(wait_until="domcontentloaded")
+        click('[data-shelf-action="history"]')
+        assert find("[data-recent]").count() == 2
+        back()
+        click("#btn-workspace-more")
+        click("#btn-cover-visibility")
+        assert not find(".cover-art img, .type-title").count()
+        assert find(".resume-cover .cover-symbol").is_visible()
+        click("#btn-workspace-more")
+        click('[data-view="grid"]')
+        find(".gallery-card .cover-symbol").first.wait_for()
+        capture("hidden")
+        click("#btn-workspace-more")
+        click("#btn-cover-visibility")
+        find(".poster-open").first.click()
+        find("#reader-overlay").wait_for()
+        click("#txt-typo-btn")
+        find("#modal-overlay").wait_for()
+        back()
+        assert find("#reader-overlay").is_visible()
+        back()
+        find("#reader-overlay").wait_for(state="hidden")
+        click('[data-tab="novel"]')
+        find(".discovery-empty").first.wait_for()
+        assert not find(".discovery-detail").is_visible()
+        capture("novel")
+        page.set_viewport_size({"width": 1280, "height": 720})
+        capture("novel-1280")
+        page.set_viewport_size({"width": 900, "height": 600})
+        click('[data-tab="tools"]')
+        find("#st-clean:enabled").wait_for()
+        capture("tools")
+        click("#btn-open-skin-studio")
+        click('[data-skin-pick="obsidian_dark"]')
+        back()
+        assert find("html").get_attribute("data-skin") == "obsidian_dark"
+        click('[data-tab="vault"]')
+        page.fill("#vault-pin", "1234")
+        page.fill("#vault-confirm", "5678")
+        assert find("#vault-decoy").is_hidden()
+        click(".vault-form button")
+        page.get_by_text("两次输入的主密码不一致").wait_for()
+        assert find("#vault-confirm").is_visible()
+        capture("vault")
+        page.fill("#vault-confirm", "1234")
+        click(".vault-extra summary")
+        page.fill("#vault-decoy", "1234")
+        click(".vault-form button")
+        page.get_by_text("诱饵密码至少 4 位，且不能与主密码相同").wait_for()
+        page.fill("#vault-decoy", "")
+        click(".vault-form button")
+        click("#vault-lock-btn")
+        assert not find("#vault-confirm").count()
+        page.fill("#vault-pin", "1234")
+        click(".vault-form button")
+        click("#vault-lock-btn")
+        back()
+        find("#tab-bookshelf").wait_for()
+        page.reload(wait_until="domcontentloaded")
+        find(".gallery-card .type-title").first.wait_for()
+        assert find("html").get_attribute("data-skin") == "obsidian_dark"
+        capture("recent-900")
+        assert not errors, errors
+        browser.close()
+        print("DESKTOP_UI_OK")
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        config = Path(tmp) / "review.json"
+        library = Path(tmp) / "library"
+        library.mkdir()
+        for name in ("一座城市的记忆", "阅读计划与写作练习 第三卷 校订增补版", "The Art of Reading",
+                     "临窗笔记", "读书手记", "周末计划"):
+            (library / (name + ".txt")).write_text("序言\n" + "审查用例。" * 500, encoding="utf-8")
+        with patch.dict(os.environ, MYREADER_CONFIG_FILE=str(config)):
+            index = PcLibraryIndex(library, [], "MyReader", config_file=config)
+            handler = make_handler(index, 0, static_dir=Path(__file__).resolve().parent / "static")
+            with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                try:
+                    check_ui(f"http://127.0.0.1:{server.server_port}", index)
+                finally:
+                    server.shutdown()
+                    index.close()
+
+
+if __name__ == "__main__":
+    main()

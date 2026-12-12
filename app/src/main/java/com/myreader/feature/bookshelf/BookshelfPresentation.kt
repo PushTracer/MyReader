@@ -1,19 +1,19 @@
+@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+
 package com.myreader.feature.bookshelf
 
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -21,89 +21,50 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyGridState
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
-import androidx.compose.material.icons.automirrored.rounded.ViewList
-import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Checklist
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
-import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Movie
-import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Slideshow
-import androidx.compose.material.icons.rounded.Storage
-import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Upload
-import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
-import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.Stable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -114,55 +75,18 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
-import coil.request.ImageRequest
-import com.myreader.core.cloud.GitHubSyncManager
 import com.myreader.core.lan.LanCatalogItem
-import com.myreader.core.lan.LanDiscoveredPeer
-import com.myreader.core.lan.LanHandoffItem
-import com.myreader.core.lan.LanSyncClient
-import com.myreader.core.lan.LanSyncServer
-import com.myreader.core.lan.SavedLanRepository
 import com.myreader.core.storage.LibraryItemEntity
 import com.myreader.core.storage.LocalLibraryManager
 import com.myreader.core.storage.MediaType
-import com.myreader.core.storage.MyReaderDatabase
-import com.myreader.core.tasks.BackgroundTaskManager
-import com.myreader.core.tasks.TaskKind
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-
-@Composable
-internal fun HeaderIconPill(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    contentDescription: String,
-    active: Boolean,
-    onClick: () -> Unit
-) {
-    Surface(
-        onClick = onClick,
-        shape = CircleShape,
-        color = if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surface,
-        border = BorderStroke(0.75.dp, if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline),
-        modifier = Modifier.size(40.dp)
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(
-                icon,
-                contentDescription = contentDescription,
-                tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.size(19.dp)
-            )
-        }
-    }
-}
 
 @Composable
 internal fun MinimalFilterPill(
@@ -236,94 +160,29 @@ internal fun CurrentLocationBreadcrumbBar(
     onClearFolder: () -> Unit,
     onClearFilter: () -> Unit
 ) {
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
-        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
-        modifier = Modifier.fillMaxWidth()
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(if (isRemoteRepo) Color(0xFF28A765) else MaterialTheme.colorScheme.primary)
-            )
-            Text(
-                text = "当前位置：",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                text = activeRepoName ?: "本机书库",
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = if (isRemoteRepo) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.clickable(enabled = folderName != null || filterBadge != null) {
-                    onClearFolder()
-                    onClearFilter()
-                }
-            )
-            if (!folderName.isNullOrBlank()) {
-                Text("›", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(
-                    text = folderName,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.clickable { onClearFilter() }
-                )
-            }
-            if (!filterBadge.isNullOrBlank()) {
-                Text("›", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Surface(
-                    onClick = onClearFilter,
-                    shape = RoundedCornerShape(6.dp),
-                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-                ) {
-                    Text(
-                        text = "$filterBadge ×",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
-                }
-            }
-            if (hideCovers) {
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f)
-                ) {
-                    Text(
-                        text = "无图防窥",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
-                }
-            }
-            Spacer(Modifier.weight(1f))
-            if (isRemoteRepo) {
-                Text(
-                    text = "返回本机",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.clickable(onClick = onJumpToLocalRoot)
-                )
-            }
+        val primary = MaterialTheme.colorScheme.primary
+        val style = MaterialTheme.typography.labelMedium
+        Text("当前位置", style = style, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (isRemoteRepo) {
+            Text("本机", Modifier.clickable(onClick = onJumpToLocalRoot), color = primary, style = style)
+            Text("›", style = style)
         }
+        Text(activeRepoName ?: "本机书库", Modifier.clickable { onClearFolder(); onClearFilter() },
+            color = primary, style = style)
+        if (!folderName.isNullOrBlank()) {
+            Text("›", style = style)
+            Text(folderName, Modifier.clickable { if (filterBadge != null) onClearFilter() else onClearFolder() },
+                style = style, color = primary)
+        }
+        if (filterBadge != null) {
+            Text("$filterBadge ×", Modifier.clickable(onClick = onClearFilter), color = primary, style = style)
+        }
+        if (hideCovers) Icon(Icons.Rounded.VisibilityOff, "封面已隐藏", Modifier.size(16.dp))
     }
 }
 
@@ -358,7 +217,7 @@ internal fun CompactContinueStrip(
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(
-                    text = "继续上次 · ${type.badge}",
+                    text = "继续阅读 · ${type.badge}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                     fontWeight = FontWeight.SemiBold
@@ -397,11 +256,16 @@ internal fun CompactContinueStrip(
 private fun BookSpineCoverBox(
     type: MediaType,
     imageModel: Any?,
+    title: String? = null,
     hideCover: Boolean = false,
     modifier: Modifier = Modifier
 ) {
-    val gradient = coverGradientFor(type)
-    var imageLoadFailed by remember(imageModel) { mutableStateOf(false) }
+    val generated = !hideCover && imageModel == null && !title.isNullOrBlank()
+    val gradient = if (generated) {
+        val hue = (title.orEmpty().hashCode() and Int.MAX_VALUE) % 360
+        listOf(Color.hsl(hue.toFloat(), .28f, .40f), Color.hsl(hue.toFloat(), .24f, .22f))
+    } else coverGradientFor(type)
+    var imageLoadFailed by remember(imageModel, hideCover) { mutableStateOf(false) }
     val showImage = !hideCover && imageModel != null && !imageLoadFailed
 
     Box(
@@ -409,11 +273,17 @@ private fun BookSpineCoverBox(
             .clip(RoundedCornerShape(12.dp))
             .background(Brush.linearGradient(gradient))
     ) {
-        // Always show clean centered format icon underneath / when hidden or 404!
-        Icon(
+        if (generated) {
+            Text(
+                title.orEmpty(), modifier = Modifier.align(Alignment.Center).padding(horizontal = 14.dp, vertical = 36.dp),
+                style = MaterialTheme.typography.titleMedium, color = Color.White,
+                textAlign = TextAlign.Center, fontWeight = FontWeight.SemiBold, maxLines = 4,
+                overflow = TextOverflow.Ellipsis
+            )
+        } else Icon(
             imageVector = typeIconFor(type),
             contentDescription = null,
-            tint = Color.White.copy(alpha = if (hideCover) 0.42f else 0.30f),
+            tint = Color.White.copy(alpha = if (hideCover) 0.85f else 0.7f),
             modifier = Modifier.size(36.dp).align(Alignment.Center)
         )
         if (showImage) {
@@ -446,6 +316,7 @@ internal fun EditorialLocalPosterCard(
     hideCovers: Boolean = false,
     selectionMode: Boolean = false,
     selected: Boolean = false,
+    onLongClick: () -> Unit,
     onClick: () -> Unit,
     onTransferToPc: () -> Unit,
     onRename: () -> Unit,
@@ -462,7 +333,7 @@ internal fun EditorialLocalPosterCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
+            .combinedClickable(onLongClickLabel = "多选", onLongClick = onLongClick, onClick = onClick),
         verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
         // Full-bleed 2:3 Editorial Cover Poster
@@ -476,7 +347,7 @@ internal fun EditorialLocalPosterCard(
             modifier = Modifier.fillMaxWidth().aspectRatio(0.70f)
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                BookSpineCoverBox(type = type, imageModel = coverFile, hideCover = hideCovers, modifier = Modifier.fillMaxSize())
+                BookSpineCoverBox(type = type, imageModel = coverFile, title = item.title, hideCover = hideCovers, modifier = Modifier.fillMaxSize())
 
                 // Floating Frosted Format Badge
                 Surface(
@@ -568,6 +439,7 @@ internal fun EditorialLocalListRow(
     hideCovers: Boolean = false,
     selectionMode: Boolean = false,
     selected: Boolean = false,
+    onLongClick: () -> Unit,
     onClick: () -> Unit,
     onTransferToPc: () -> Unit,
     onRename: () -> Unit,
@@ -582,17 +454,16 @@ internal fun EditorialLocalListRow(
     var menuOpen by remember { mutableStateOf(false) }
 
     Surface(
-        onClick = onClick,
         shape = RoundedCornerShape(16.dp),
         color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.08f) else MaterialTheme.colorScheme.surface,
         border = BorderStroke(
             if (selected) 1.5.dp else 0.7.dp,
             if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
         ),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+            .combinedClickable(onLongClickLabel = "多选", onLongClick = onLongClick, onClick = onClick)
     ) {
-        Row(
-            modifier = Modifier.padding(10.dp),
+        Row(modifier = Modifier.padding(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             BookSpineCoverBox(type = type, imageModel = coverFile, hideCover = hideCovers, modifier = Modifier.size(width = 48.dp, height = 66.dp))
@@ -600,7 +471,7 @@ internal fun EditorialLocalListRow(
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(item.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
-                    text = "${type.badge} · ${item.folderTag} · ${LocalLibraryManager.formatBytes(item.fileSizeBytes)}",
+                    text = "${type.badge} · ${(item.progress.coerceIn(0f, 1f) * 100).toInt()}% · ${item.folderTag} · ${LocalLibraryManager.formatBytes(item.fileSizeBytes)}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -670,7 +541,7 @@ private fun LocalItemMenu(
         )
         if (onCompressPdf != null) {
             DropdownMenuItem(
-                text = { Text("高画质压缩瘦身") },
+                text = { Text("压缩 PDF") },
                 leadingIcon = { Icon(Icons.Rounded.Compress, null, Modifier.size(18.dp)) },
                 onClick = { onDismiss(); onCompressPdf() }
             )
@@ -681,7 +552,7 @@ private fun LocalItemMenu(
             onClick = { onDismiss(); onShowDetails() }
         )
         DropdownMenuItem(
-            text = { Text("上传到 GitHub 云端") },
+            text = { Text("上传到 GitHub") },
             leadingIcon = { Icon(Icons.Rounded.Upload, null, Modifier.size(18.dp)) },
             onClick = { onDismiss(); onUploadGitHub() }
         )
@@ -700,6 +571,7 @@ internal fun EditorialRemotePosterCard(
     hideCovers: Boolean = false,
     selectionMode: Boolean = false,
     selected: Boolean = false,
+    onLongClick: () -> Unit,
     onLivePreview: () -> Unit,
     onSaveLocal: () -> Unit
 ) {
@@ -709,7 +581,7 @@ internal fun EditorialRemotePosterCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onLivePreview),
+            .combinedClickable(onLongClickLabel = "多选", onLongClick = onLongClick, onClick = onLivePreview),
         verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
         Surface(
@@ -722,14 +594,14 @@ internal fun EditorialRemotePosterCard(
             modifier = Modifier.fillMaxWidth().aspectRatio(0.70f)
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                BookSpineCoverBox(type = type, imageModel = thumbModel, hideCover = hideCovers, modifier = Modifier.fillMaxSize())
+                BookSpineCoverBox(type = type, imageModel = thumbModel, title = remote.title, hideCover = hideCovers, modifier = Modifier.fillMaxSize())
                 Surface(
                     color = Color.Black.copy(alpha = 0.58f),
                     shape = RoundedCornerShape(7.dp),
                     modifier = Modifier.align(Alignment.TopStart).padding(8.dp)
                 ) {
                     Text(
-                        text = "${type.badge} · 实时",
+                        text = "${type.badge}",
                         style = MaterialTheme.typography.labelSmall,
                         color = Color.White,
                         fontWeight = FontWeight.SemiBold,
@@ -763,12 +635,12 @@ internal fun EditorialRemotePosterCard(
                         }
                         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                             DropdownMenuItem(
-                                text = { Text("实时流式预览") },
+                                text = { Text("临时预览") },
                                 leadingIcon = { Icon(Icons.Rounded.PlayArrow, null, Modifier.size(18.dp)) },
                                 onClick = { menuOpen = false; onLivePreview() }
                             )
                             DropdownMenuItem(
-                                text = { Text("下载保存到本机") },
+                                text = { Text("保存到本机") },
                                 leadingIcon = { Icon(Icons.Rounded.CloudDownload, null, Modifier.size(18.dp)) },
                                 onClick = { menuOpen = false; onSaveLocal() }
                             )
@@ -786,7 +658,7 @@ internal fun EditorialRemotePosterCard(
         Column(modifier = Modifier.padding(horizontal = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(remote.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(
-                text = "${LocalLibraryManager.formatBytes(remote.fileSizeBytes)} · ${remote.folderTag}",
+                text = "${(remote.progress.coerceIn(0f, 1f) * 100).toInt()}% · ${LocalLibraryManager.formatBytes(remote.fileSizeBytes)}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -803,19 +675,20 @@ internal fun EditorialRemoteListRow(
     hideCovers: Boolean = false,
     selectionMode: Boolean = false,
     selected: Boolean = false,
+    onLongClick: () -> Unit,
     onLivePreview: () -> Unit,
     onSaveLocal: () -> Unit
 ) {
     val type = MediaType.fromWireName(remote.mediaType)
     Surface(
-        onClick = onLivePreview,
         shape = RoundedCornerShape(16.dp),
         color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.08f) else MaterialTheme.colorScheme.surface,
         border = BorderStroke(
             if (selected) 1.5.dp else 0.7.dp,
             if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
         ),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+            .combinedClickable(onLongClickLabel = "多选", onLongClick = onLongClick, onClick = onLivePreview)
     ) {
         Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
             BookSpineCoverBox(type = type, imageModel = thumbModel, hideCover = hideCovers, modifier = Modifier.size(width = 48.dp, height = 66.dp))
@@ -823,7 +696,7 @@ internal fun EditorialRemoteListRow(
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(remote.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
-                    text = "${type.badge} 实时 · ${remote.folderTag.ifBlank { "默认书架" }} · ${LocalLibraryManager.formatBytes(remote.fileSizeBytes)}",
+                    text = "${type.badge} · ${(remote.progress.coerceIn(0f, 1f) * 100).toInt()}% · ${remote.folderTag.ifBlank { "默认书架" }} · ${LocalLibraryManager.formatBytes(remote.fileSizeBytes)}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,

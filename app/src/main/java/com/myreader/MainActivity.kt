@@ -50,6 +50,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT >= 31) return
         val params = autoPipParamsProvider?.invoke() ?: return
         runCatching { enterPictureInPictureMode(params) }
     }

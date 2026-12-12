@@ -12,7 +12,7 @@ import kotlinx.coroutines.withContext
 import org.w3c.dom.Element
 import org.w3c.dom.Node
 import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
+import com.myreader.core.storage.readBoundedBytes
 import java.io.Closeable
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
@@ -131,7 +131,7 @@ class PptxEngine(private val file: File, private val document: ReaderDocument? =
 
             val presEntry = zip.getEntry("ppt/presentation.xml")
             if (presEntry != null) {
-                val presDoc = parseXml(factory, zip.getInputStream(presEntry).use { it.readBytes() })
+                val presDoc = parseXml(factory, zip.getInputStream(presEntry).use { it.readBoundedBytes(MAX_XML_BYTES) })
                 val sldSz = presDoc.getElementsByTagName("*").asList().firstOrNull { it.localName == "sldSz" }
                 if (sldSz != null) {
                     sldSz.getAttribute("cx").toLongOrNull()?.takeIf { it > 0 }?.let { slideW = it }
@@ -178,17 +178,7 @@ class PptxEngine(private val file: File, private val document: ReaderDocument? =
         val entry = zip.getEntry(mediaEntryName) ?: return@withContext null
         if (entry.isDirectory || entry.size > MAX_IMAGE_BYTES) return@withContext null
         val bytes = runCatching {
-            zip.getInputStream(entry).use { input ->
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(16 * 1024)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    if (out.size() + n > MAX_IMAGE_BYTES) return@use null
-                    out.write(buf, 0, n)
-                }
-                out.toByteArray()
-            }
+            zip.getInputStream(entry).use { it.readBoundedBytes(MAX_IMAGE_BYTES) }
         }.getOrNull() ?: return@withContext null
 
         val bmp = SafeBitmapDecoder.decodeByteArray(
@@ -210,7 +200,7 @@ class PptxEngine(private val file: File, private val document: ReaderDocument? =
         slideH: Long
     ): PptxSlide {
         val entry = zip.getEntry(slidePath) ?: return PptxSlide(index, "第 ${index + 1} 页", null, emptyList(), "")
-        val doc = parseXml(factory, zip.getInputStream(entry).use { it.readBytes() })
+        val doc = parseXml(factory, zip.getInputStream(entry).use { it.readBoundedBytes(MAX_XML_BYTES) })
 
         val slideFileName = slidePath.substringAfterLast('/')
         val relsPath = "ppt/slides/_rels/$slideFileName.rels"
@@ -368,7 +358,7 @@ class PptxEngine(private val file: File, private val document: ReaderDocument? =
     private fun extractNotesText(factory: DocumentBuilderFactory, zip: ReaderArchive, notesPath: String): String {
         val entry = zip.getEntry(notesPath) ?: return ""
         return runCatching {
-            val doc = parseXml(factory, zip.getInputStream(entry).use { it.readBytes() })
+            val doc = parseXml(factory, zip.getInputStream(entry).use { it.readBoundedBytes(MAX_XML_BYTES) })
             doc.getElementsByTagName("*").asList()
                 .filter { it.localName == "t" }
                 .map { it.textContent.trim() }
@@ -384,7 +374,7 @@ class PptxEngine(private val file: File, private val document: ReaderDocument? =
     ): Map<String, String> {
         val entry = zip.getEntry(relsPath) ?: return emptyMap()
         return runCatching {
-            val doc = parseXml(factory, zip.getInputStream(entry).use { it.readBytes() })
+            val doc = parseXml(factory, zip.getInputStream(entry).use { it.readBoundedBytes(MAX_XML_BYTES) })
             val map = mutableMapOf<String, String>()
             doc.getElementsByTagName("*").asList()
                 .filter { it.localName == "Relationship" }
@@ -442,7 +432,8 @@ class PptxEngine(private val file: File, private val document: ReaderDocument? =
     }
 
     companion object {
-        private const val MAX_IMAGE_BYTES = 24L * 1024L * 1024L
+        private const val MAX_XML_BYTES = 4 * 1024 * 1024
+        private const val MAX_IMAGE_BYTES = 24 * 1024 * 1024
         private const val REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     }
 }

@@ -23,6 +23,11 @@ enum class SkinFontStyle(val displayName: String) {
 }
 
 @Serializable
+enum class SkinPerformance(val displayName: String) {
+    AUTO("自动"), LITE("轻量"), BALANCED("均衡"), HIGH("高画质")
+}
+
+@Serializable
 data class SkinConfig(
     val id: String,
     val name: String,
@@ -52,7 +57,8 @@ data class SkinConfig(
     val effectIntensity: Float = 0.65f,
     val effectSpeed: Float = 0.6f,
     val effectColorOverride: Long? = null,
-    val pauseEffectInReader: Boolean = true
+    val pauseEffectInReader: Boolean = true,
+    val performance: SkinPerformance = SkinPerformance.AUTO
 ) {
     fun bgColor(): Color = Color(backgroundColor.toULong() shl 32)
     fun surfColor(): Color = Color(surfaceColor.toULong() shl 32)
@@ -213,12 +219,82 @@ object BuiltInSkins {
         pauseEffectInReader = true
     )
 
+    val Porcelain = InkPaper.copy(
+        id = "builtin_porcelain", name = "雨过天青", description = "青瓷釉色与远山淡墨，留一页清静",
+        backgroundColor = 0xFFE8F1F0, surfaceColor = 0xFFF8FCFA, surfaceVariantColor = 0xFFD6E6E5,
+        primaryColor = 0xFF286264, secondaryColor = 0xFF526F78, textPrimaryColor = 0xFF193538,
+        textSecondaryColor = 0xFF4A6568, borderColor = 0x30245657,
+        effectType = EffectType.INK_MIST, effectIntensity = 0.32f, pauseEffectInReader = true
+    )
+
+    val MoonSnow = ObsidianSilk.copy(
+        id = "builtin_moon_snow", name = "月落松雪", description = "靛蓝暮色里，一场轻雪悄然落下",
+        backgroundColor = 0xFF101D2C, surfaceColor = 0xFF1B2B3C, surfaceVariantColor = 0xFF263A50,
+        primaryColor = 0xFFB1D7EC, secondaryColor = 0xFFD4BE93, textPrimaryColor = 0xFFEAF3FA,
+        textSecondaryColor = 0xFFB2C5D6, borderColor = 0x33B1D7EC,
+        effectType = EffectType.SNOW, effectIntensity = 0.38f, effectSpeed = 0.32f
+    )
+
+    val RoseTea = InkPaper.copy(
+        id = "builtin_rose_tea", name = "胭脂茶笺", description = "素笺微粉，干燥玫瑰与红茶的暖色",
+        backgroundColor = 0xFFF6EBE6, surfaceColor = 0xFFFFF9F6, surfaceVariantColor = 0xFFEEDAD2,
+        primaryColor = 0xFF883F50, secondaryColor = 0xFF785243, textPrimaryColor = 0xFF392627,
+        textSecondaryColor = 0xFF73575A, borderColor = 0x33883F50,
+        cardCornerRadiusDp = 12f, effectIntensity = 0.42f
+    )
+
+    val AmberNight = ObsidianSilk.copy(
+        id = "builtin_amber_night", name = "琥珀书灯", description = "乌木书桌与暖金灯火，适合夜读",
+        backgroundColor = 0xFF201B18, surfaceColor = 0xFF2D2621, surfaceVariantColor = 0xFF40352C,
+        primaryColor = 0xFFEBC087, secondaryColor = 0xFFCCACA1, textPrimaryColor = 0xFFF5E9D7,
+        textSecondaryColor = 0xFFCBB9A4, borderColor = 0x36EBC087,
+        fontStyle = SkinFontStyle.SERIF, effectType = EffectType.FIREFLIES,
+        effectIntensity = 0.34f, effectSpeed = 0.25f
+    )
+
+    val PureBlack = ObsidianSilk.copy(
+        id = "builtin_oled_black", name = "息墨", description = "OLED 纯黑底色，关闭动效与光晕",
+        backgroundColor = 0xFF000000, surfaceColor = 0xFF090909, surfaceVariantColor = 0xFF191919,
+        primaryColor = 0xFFB2DBD3, secondaryColor = 0xFFCABEA5,
+        textPrimaryColor = 0xFFE6E7E4, textSecondaryColor = 0xFFACB3AE,
+        effectType = EffectType.NONE, cardAlpha = 1f
+    )
+
+    val Simple = InkPaper.copy(
+        id = "builtin_simple", name = "留白", description = "清爽素面，纯色卡片与无衬线字体",
+        backgroundColor = 0xFFF9FAFB, surfaceColor = 0xFFFFFFFF, surfaceVariantColor = 0xFFEFF1F4,
+        primaryColor = 0xFF304F77, secondaryColor = 0xFF476173,
+        textPrimaryColor = 0xFF1E2631, textSecondaryColor = 0xFF53606E,
+        cardCornerRadiusDp = 10f, cardAlpha = 1f, effectType = EffectType.NONE, fontStyle = SkinFontStyle.SANS
+    )
+
     val all: List<SkinConfig> = listOf(
         InkPaper,
         ObsidianSilk,
         SageMist,
         SakuraBreeze,
         AuroraGlass,
-        ParchmentGold
+        ParchmentGold,
+        Porcelain,
+        MoonSnow,
+        RoseTea,
+        AmberNight,
+        PureBlack,
+        Simple
     )
 }
+
+internal fun SkinConfig.normalized(): SkinConfig = copy(
+    name = name.trim().take(60).ifBlank { "自制皮肤" },
+    author = author.take(80),
+    description = description.take(240),
+    cardCornerRadiusDp = cardCornerRadiusDp.bounded(6f, 28f, 18f),
+    cardAlpha = cardAlpha.bounded(0.5f, 1f, 0.94f),
+    backgroundDimAlpha = backgroundDimAlpha.bounded(0f, 0.85f, 0.25f),
+    backgroundBlurDp = backgroundBlurDp.bounded(0f, 24f, 0f),
+    effectIntensity = effectIntensity.bounded(0f, 1f, 0.65f),
+    effectSpeed = effectSpeed.bounded(0.15f, 1.4f, 0.6f)
+)
+
+private fun Float.bounded(min: Float, max: Float, fallback: Float) =
+    if (isFinite()) coerceIn(min, max) else fallback

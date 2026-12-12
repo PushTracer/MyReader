@@ -2,6 +2,7 @@ package com.myreader.feature.reader
 
 import com.myreader.core.storage.ReaderArchive
 import com.myreader.core.storage.ReaderDocument
+import com.myreader.core.storage.readBoundedBytes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
@@ -125,7 +126,7 @@ class TextBookEngine(
         runCatching {
             ReaderArchive.open(file, document).use { zip ->
                 val entry = zip.getEntry(entryName) ?: return@use emptyList()
-                val html = zip.getInputStream(entry).bufferedReader().use { it.readText() }
+                val html = zip.getInputStream(entry).use { it.readBoundedBytes(MAX_CHAPTER_BYTES).toString(Charsets.UTF_8) }
                 val baseDir = entryName.substringBeforeLast('/', "")
                 extractEpubRichBlocks(html, baseDir).mapNotNull { block ->
                     when (block) {
@@ -145,8 +146,8 @@ class TextBookEngine(
         runCatching {
             ReaderArchive.open(file, document).use { zip ->
                 val entry = zip.getEntry(entryName) ?: return@use null
-                if (entry.isDirectory || entry.size > 12L * 1024 * 1024) return@use null
-                zip.getInputStream(entry).use { it.readBytes() }
+                if (entry.isDirectory || entry.size > MAX_IMAGE_BYTES) return@use null
+                zip.getInputStream(entry).use { it.readBoundedBytes(MAX_IMAGE_BYTES) }
             }
         }.getOrNull()
     }
@@ -286,7 +287,7 @@ class TextBookEngine(
             ReaderArchive.open(file, document).use { zip ->
                 val containerEntry = zip.getEntry("META-INF/container.xml")
                 val opfPath = if (containerEntry != null) {
-                    val xml = zip.getInputStream(containerEntry).bufferedReader().use { it.readText() }
+                    val xml = zip.getInputStream(containerEntry).use { it.readBoundedBytes(MAX_METADATA_BYTES).toString(Charsets.UTF_8) }
                     val doc = Jsoup.parse(xml, "", org.jsoup.parser.Parser.xmlParser())
                     doc.selectFirst("rootfile")?.attr("full-path")
                 } else null
@@ -296,7 +297,7 @@ class TextBookEngine(
 
                 if (opfEntry != null) {
                     val baseDir = opfEntry.name.substringBeforeLast('/', "")
-                    val opfXml = zip.getInputStream(opfEntry).bufferedReader().use { it.readText() }
+                    val opfXml = zip.getInputStream(opfEntry).use { it.readBoundedBytes(MAX_METADATA_BYTES).toString(Charsets.UTF_8) }
                     val doc = Jsoup.parse(opfXml, "", org.jsoup.parser.Parser.xmlParser())
 
                     val manifestHref = mutableMapOf<String, String>()
@@ -334,7 +335,7 @@ class TextBookEngine(
                             val navEntryPath = navHref?.let { resolveZipPath(baseDir, it.substringBefore('#')) }
                             val navEntry = navEntryPath?.let { zip.getEntry(it) }
                             if (navEntry != null) {
-                                val navHtml = zip.getInputStream(navEntry).bufferedReader().use { it.readText() }
+                                val navHtml = zip.getInputStream(navEntry).use { it.readBoundedBytes(MAX_METADATA_BYTES).toString(Charsets.UTF_8) }
                                 val navBase = navEntry.name.substringBeforeLast('/', "")
                                 addAll(parseNavXhtmlToc(navHtml, navBase, spineIndexByPath))
                             }
@@ -342,7 +343,7 @@ class TextBookEngine(
                                 val ncxEntryPath = resolveZipPath(baseDir, ncxHref!!.substringBefore('#'))
                                 val ncxEntry = zip.getEntry(ncxEntryPath)
                                 if (ncxEntry != null) {
-                                    val ncxXml = zip.getInputStream(ncxEntry).bufferedReader().use { it.readText() }
+                                    val ncxXml = zip.getInputStream(ncxEntry).use { it.readBoundedBytes(MAX_METADATA_BYTES).toString(Charsets.UTF_8) }
                                     val ncxBase = ncxEntry.name.substringBeforeLast('/', "")
                                     addAll(parseNcxToc(ncxXml, ncxBase, spineIndexByPath))
                                 }
@@ -372,18 +373,18 @@ class TextBookEngine(
                 refs to refs.map { TocEntry(it.title, it.index, 0) }
             }
         }.getOrElse { emptyList<BookChapterRef>() to emptyList() }.let { (refs, toc) ->
-            val safeRefs = refs.ifEmpty { listOf(BookChapterRef(0, "EPUB 正文")) }
-            val safeToc = toc.ifEmpty { safeRefs.map { TocEntry(it.title, it.index, 0) } }
-            safeRefs to safeToc
+            if (refs.isEmpty()) throw IOException("无法解析 EPUB，目录为空、损坏或超出读取上限")
+            refs to toc.ifEmpty { refs.map { TocEntry(it.title, it.index, 0) } }
         }
     }
 
     private fun chapterTitle(zip: ReaderArchive, entryName: String, index: Int): String =
-        (if (document == null) extractHtmlTitle(zip, entryName) else null) ?: "第 ${index + 1} 章"
+        (if (document == null) runCatching { extractHtmlTitle(zip, entryName) }.getOrNull() else null) ?: "第 ${index + 1} 章"
 
     private fun extractHtmlTitle(zip: ReaderArchive, entryName: String): String? {
         val entry = zip.getEntry(entryName) ?: return null
-        val html = zip.getInputStream(entry).bufferedReader().use { it.readText() }
+        if (entry.size > MAX_METADATA_BYTES) return null
+        val html = zip.getInputStream(entry).use { it.readBoundedBytes(MAX_METADATA_BYTES).toString(Charsets.UTF_8) }
         val doc = Jsoup.parse(html)
         val heading = doc.selectFirst("h1, h2, h3, title")?.text()?.trim()
         return heading?.takeIf { it.isNotBlank() && it.length <= 60 }
@@ -393,10 +394,12 @@ class TextBookEngine(
         return runCatching {
             ReaderArchive.open(file, document).use { zip ->
                 val entry = zip.getEntry(entryName) ?: return@use ""
-                val html = zip.getInputStream(entry).bufferedReader().use { it.readText() }
+                val html = zip.getInputStream(entry).use { it.readBoundedBytes(MAX_CHAPTER_BYTES).toString(Charsets.UTF_8) }
                 extractEpubParagraphs(html)
             }
-        }.getOrDefault("")
+        }.getOrElse { error ->
+            if (error is IOException) "（本章读取失败，文件损坏或超过 4 MiB 上限）" else ""
+        }
     }
 
     private fun applyPurification(text: String, rules: List<PurificationRule>): String {
@@ -413,6 +416,10 @@ class TextBookEngine(
     }
 
     companion object {
+        private const val MAX_METADATA_BYTES = 2 * 1024 * 1024
+        private const val MAX_CHAPTER_BYTES = 4 * 1024 * 1024
+        private const val MAX_IMAGE_BYTES = 12 * 1024 * 1024
+
         private val EPUB_BLOCK_TAGS = setOf(
             "p", "h1", "h2", "h3", "h4", "h5", "h6",
             "div", "li", "blockquote", "pre", "section", "article", "tr", "dt", "dd"

@@ -57,7 +57,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Slider
+import com.myreader.feature.reader.PageNavigator
+import com.myreader.feature.reader.PageProgressEffect
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -125,7 +126,7 @@ fun PptxViewerScreen(
     val skin = LocalSkinConfig.current
 
     val engine = remember(item.id, resolvedFile.absolutePath) { PptxEngine(resolvedFile, document) }
-    var presentation by remember { mutableStateOf<PptxPresentation?>(null) }
+    var presentation by remember(engine) { mutableStateOf<PptxPresentation?>(null) }
     var loading by remember { mutableStateOf(true) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
@@ -175,17 +176,8 @@ fun PptxViewerScreen(
     LaunchedEffect(currentSlideIndex, slides.size) {
         scale = 1f
         panOffset = Offset.Zero
-        if (slides.isNotEmpty()) {
-            val progress = ((currentSlideIndex + 1).toFloat() / slides.size.toFloat()).coerceIn(0f, 1f)
-            if (persistLocalProgress) database.libraryDao().updateProgress(
-                id = item.id,
-                position = currentSlideIndex.toLong(),
-                total = slides.size.toLong(),
-                progress = progress
-            )
-            onRemoteProgressUpdate?.invoke(currentSlideIndex.toLong(), slides.size.toLong(), progress)
-        }
     }
+    PageProgressEffect(item.id, slides.size, database, persistLocalProgress, onRemoteProgressUpdate) { currentSlideIndex }
 
     fun nextSlide() {
         if (currentSlideIndex + 1 < slides.size) {
@@ -511,14 +503,7 @@ fun PptxViewerScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Text("${currentSlideIndex + 1}", style = MaterialTheme.typography.labelLarge)
-                            Slider(
-                                value = currentSlideIndex.toFloat(),
-                                onValueChange = { currentSlideIndex = it.toInt().coerceIn(0, slides.lastIndex) },
-                                valueRange = 0f..slides.lastIndex.toFloat(),
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text("${slides.size}", style = MaterialTheme.typography.labelLarge)
+                            PageNavigator(currentSlideIndex, slides.size) { currentSlideIndex = it }
                         }
                     }
                 }

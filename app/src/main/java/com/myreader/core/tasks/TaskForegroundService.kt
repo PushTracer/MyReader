@@ -55,7 +55,7 @@ class TaskForegroundService : Service() {
                 this,
                 NOTIFICATION_ID,
                 buildNotification(progress),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                if (android.os.Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
             )
         }.onFailure { Log.w(TAG, "Could not promote the task service", it) }
 

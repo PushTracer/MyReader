@@ -547,7 +547,8 @@ export const readers = (() => {
     });
 
     function onKey(e) {
-      if (e.target.closest('#modal-overlay, input, textarea, select, button') || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.target.closest('#modal-overlay') || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+      if (e.key !== 'Escape' && e.target.closest('input, textarea, select, button')) return;
       if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') { e.preventDefault(); nextPageOrChap(); }
       else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); prevPageOrChap(); }
       else if (e.key === 'Escape') close();

@@ -1,6 +1,9 @@
 package com.myreader.feature.comic
 
-import android.graphics.Bitmap
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.catch
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
@@ -53,7 +56,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Slider
+import com.myreader.feature.reader.PageNavigator
+import com.myreader.feature.reader.PagePlaceholder
+import com.myreader.feature.reader.PageProgressEffect
+import com.myreader.feature.reader.TrackPageList
+import com.myreader.feature.reader.rememberPageRender
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -158,23 +165,13 @@ fun ComicReaderScreen(
     val swipeAnimX = remember { Animatable(0f) }
     val focusRequester = remember { FocusRequester() }
     val webtoonListState = rememberLazyListState(initialFirstVisibleItemIndex = currentPage.coerceAtLeast(0))
-    val bookmarks by database.bookmarkDao().observeForItem(item.id).collectAsState(initial = emptyList())
+    val bookmarks by remember(database, item.id) {
+        database.bookmarkDao().observeForItem(item.id).catch { emit(emptyList()) }
+    }.collectAsState(initial = emptyList())
 
     LaunchedEffect(Unit) { runCatching { focusRequester.requestFocus() } }
 
-    LaunchedEffect(engine, currentPage, totalPages) {
-        if (engine != null && totalPages > 0) {
-            val safePage = currentPage.coerceIn(0, totalPages - 1)
-            val progress = ((safePage + 1).toFloat() / totalPages.toFloat()).coerceIn(0f, 1f)
-            if (persistLocalProgress) database.libraryDao().updateProgress(
-                id = item.id,
-                position = safePage.toLong(),
-                total = totalPages.toLong(),
-                progress = progress
-            )
-            onRemoteProgressUpdate?.invoke(safePage.toLong(), totalPages.toLong(), progress)
-        }
-    }
+    PageProgressEffect(item.id, totalPages, database, persistLocalProgress, onRemoteProgressUpdate) { currentPage }
 
     fun jumpToPage(pageIdx: Int) {
         if (totalPages <= 0) return
@@ -188,7 +185,7 @@ fun ComicReaderScreen(
     }
 
     fun goNext() {
-        if (webtoonMode) return
+        if (webtoonMode) return jumpToPage(currentPage + 1)
         val step = if (dualSpread) PdfSpreadLogic.stepForNext(currentPage, totalPages, coverAlone) else 1
         if (currentPage + step < totalPages) {
             currentPage += step
@@ -200,7 +197,7 @@ fun ComicReaderScreen(
     }
 
     fun goPrev() {
-        if (webtoonMode) return
+        if (webtoonMode) return jumpToPage(currentPage - 1)
         if (currentPage <= 0) {
             Toast.makeText(context, "已是第一页", Toast.LENGTH_SHORT).show()
             return
@@ -219,11 +216,13 @@ fun ComicReaderScreen(
             .onPreviewKeyEvent { evt ->
                 if (evt.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 when (evt.key) {
-                    Key.DirectionRight, Key.PageDown, Key.Spacebar -> {
+                    Key.PageDown, Key.Spacebar, Key.DirectionDown -> { goNext(); true }
+                    Key.PageUp, Key.DirectionUp -> { goPrev(); true }
+                    Key.DirectionRight -> {
                         if (rtlMangaMode) goPrev() else goNext()
                         true
                     }
-                    Key.DirectionLeft, Key.PageUp -> {
+                    Key.DirectionLeft -> {
                         if (rtlMangaMode) goNext() else goPrev()
                         true
                     }
@@ -263,11 +262,7 @@ fun ComicReaderScreen(
         }
 
         if (webtoonMode) {
-            LaunchedEffect(webtoonListState.firstVisibleItemIndex, webtoonListState.isScrollInProgress) {
-                if (webtoonListState.isScrollInProgress) {
-                    currentPage = webtoonListState.firstVisibleItemIndex
-                }
-            }
+            TrackPageList(webtoonListState, totalPages, currentPage) { currentPage = it }
             LazyColumn(
                 state = webtoonListState,
                 contentPadding = PaddingValues(vertical = 8.dp),
@@ -277,18 +272,10 @@ fun ComicReaderScreen(
                     .pointerInput(Unit) { detectTapGestures(onTap = { showHud = !showHud }) }
             ) {
                 items(totalPages) { pageIdx ->
-                    var pageBmp by remember(pageIdx, autoCropMargins) { mutableStateOf<Bitmap?>(null) }
-                    LaunchedEffect(activeEngine, pageIdx, autoCropMargins) {
-                        pageBmp = activeEngine.renderPage(pageIdx, screenWidthPx, autoCropMargins)
-                    }
-                    val bmp = pageBmp
+                    val page = rememberPageRender(activeEngine, pageIdx, screenWidthPx, autoCropMargins, activeEngine::renderPage)
+                    val bmp = page.bitmap
                     if (bmp == null) {
-                        Box(
-                            modifier = Modifier.fillMaxWidth().height(360.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            CircularProgressIndicator(color = Color.White, modifier = Modifier.size(24.dp))
-                        }
+                        PagePlaceholder(page, Modifier.fillMaxWidth().height(360.dp))
                     } else {
                         Image(
                             bitmap = bmp.asImageBitmap(),
@@ -300,16 +287,17 @@ fun ComicReaderScreen(
                 }
             }
         } else {
-            val renderW = if (dualSpread) (screenWidthPx / 2).coerceAtLeast(600) else (screenWidthPx * 1.15f).toInt()
-            var primaryBmp by remember { mutableStateOf<Bitmap?>(null) }
-            var secondaryBmp by remember { mutableStateOf<Bitmap?>(null) }
-
-            LaunchedEffect(activeEngine, currentPage, dualSpread, coverAlone, autoCropMargins, renderW) {
-                primaryBmp = activeEngine.renderPage(currentPage, renderW, autoCropMargins)
-                secondaryBmp = if (dualSpread && PdfSpreadLogic.hasSecondPage(currentPage, totalPages, coverAlone)) {
-                    activeEngine.renderPage(currentPage + 1, renderW, autoCropMargins)
-                } else null
-                activeEngine.prefetchAround(currentPage, renderW, autoCropMargins)
+            val paired = dualSpread && PdfSpreadLogic.hasSecondPage(currentPage, totalPages, coverAlone)
+            val renderW = if (paired) (screenWidthPx / 2).coerceAtLeast(600) else (screenWidthPx * 1.15f).toInt()
+            val primary = rememberPageRender(activeEngine, currentPage, renderW, autoCropMargins, activeEngine::renderPage)
+            val secondary = if (paired) {
+                rememberPageRender(activeEngine, currentPage + 1, renderW, autoCropMargins, activeEngine::renderPage)
+            } else null
+            val ready = primary.bitmap != null && (!paired || secondary?.bitmap != null)
+            LaunchedEffect(primary, secondary, ready) {
+                if (!ready) return@LaunchedEffect
+                delay(160)
+                activeEngine.prefetchAround(primary.index, renderW, autoCropMargins)
             }
 
             Box(
@@ -336,7 +324,7 @@ fun ComicReaderScreen(
                         )
                     }
                     .zoomPanAndHorizontalSwipe(
-                        rtlMangaMode, dualSpread, currentPage, totalPages,
+                        rtlMangaMode, dualSpread, coverAlone, currentPage, totalPages,
                         swipeEnabled = { totalPages > 1 },
                         rtl = { rtlMangaMode },
                         getScale = { scale },
@@ -366,38 +354,32 @@ fun ComicReaderScreen(
                     ),
                 contentAlignment = Alignment.Center
             ) {
-                if (primaryBmp == null) {
-                    CircularProgressIndicator(color = Color.White)
-                } else {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                scaleX = scale
-                                scaleY = scale
-                                translationX = panOffset.x + swipeAnimX.value
-                                translationY = panOffset.y
-                            },
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val first = if (dualSpread && rtlMangaMode && secondaryBmp != null) secondaryBmp else primaryBmp
-                        val second = if (dualSpread && rtlMangaMode && secondaryBmp != null) primaryBmp else secondaryBmp
-                        first?.let { bmp ->
+                Row(
+                    modifier = Modifier.fillMaxSize().graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = panOffset.x + swipeAnimX.value
+                        translationY = panOffset.y
+                    },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val pages = when {
+                        secondary == null -> listOf(primary)
+                        rtlMangaMode -> listOf(secondary, primary)
+                        else -> listOf(primary, secondary)
+                    }
+                    pages.forEachIndexed { slot, page ->
+                        if (slot > 0) Spacer(Modifier.width(3.dp))
+                        val area = Modifier.weight(1f).fillMaxHeight()
+                        val bmp = page.bitmap
+                        if (bmp == null) {
+                            PagePlaceholder(page, area)
+                        } else {
                             Image(
                                 bitmap = bmp.asImageBitmap(),
-                                contentDescription = "漫画第 ${currentPage + 1} 页",
+                                contentDescription = "漫画第 ${page.index + 1} 页",
                                 contentScale = ContentScale.Fit,
-                                modifier = Modifier.weight(1f).fillMaxHeight()
-                            )
-                        }
-                        if (dualSpread && second != null) {
-                            Spacer(Modifier.width(3.dp))
-                            Image(
-                                bitmap = second.asImageBitmap(),
-                                contentDescription = "漫画第 ${currentPage + 2} 页",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.weight(1f).fillMaxHeight()
+                                modifier = area
                             )
                         }
                     }
@@ -442,7 +424,7 @@ fun ComicReaderScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(item.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
-                            text = "第 ${currentPage + 1} / $totalPages 页 · ${if (rtlMangaMode) "日漫右→左" else "常规左→右"} · 左右滑动翻页",
+                            text = "第 ${currentPage + 1} / $totalPages 页 · ${if (webtoonMode) "上下滚动" else if (rtlMangaMode) "日漫右→左" else "常规左→右"}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -486,19 +468,8 @@ fun ComicReaderScreen(
                     modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (totalPages > 1) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("${currentPage + 1}", style = MaterialTheme.typography.labelSmall)
-                            Slider(
-                                value = currentPage.toFloat(),
-                                onValueChange = { jumpToPage(it.toInt()) },
-                                valueRange = 0f..(totalPages - 1).toFloat(),
-                                modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
-                            )
-                            Text("$totalPages", style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PageNavigator(currentPage, totalPages, onJump = ::jumpToPage)
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
                             selected = webtoonMode,
                             onClick = { webtoonMode = !webtoonMode },

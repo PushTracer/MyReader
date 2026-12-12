@@ -341,6 +341,16 @@ class LanSyncServer(
         return MessageDigest.isEqual(providedBytes, expected)
     }
 
+    private fun isAvailable(item: LibraryItemEntity): Boolean =
+        !item.isPrivate && runCatching { File(item.filePath).run { isFile && canRead() } }.getOrDefault(false)
+
+    @Volatile private var availableCount: Pair<Int, Long>? = null
+    private suspend fun availableItems() = catalogProvider().filter(::isAvailable).also {
+        availableCount = it.size to System.nanoTime()
+    }
+    private suspend fun availableItem(id: String) = itemByIdProvider(id)?.takeIf(::isAvailable)
+
+    @Synchronized
     fun start(port: Int = DEFAULT_HTTP_PORT, enableUdpBeacon: Boolean = true): Result<Int> = runCatching {
         if (_isRunning.value && serverSocket != null) return@runCatching _listeningPort.value
 
@@ -382,6 +392,7 @@ class LanSyncServer(
         boundPort
     }
 
+    @Synchronized
     fun stop() {
         _isRunning.value = false
         discovery?.stopAdvertising()
@@ -404,7 +415,8 @@ class LanSyncServer(
         try {
             udp = DatagramSocket().apply { broadcast = true }
             while (scope.isActive && _isRunning.value) {
-                val count = runCatching { itemCountProvider() }.getOrDefault(0)
+                val count = availableCount?.takeIf { System.nanoTime() - it.second < 30_000_000_000L }?.first
+                    ?: runCatching { itemCountProvider() }.getOrDefault(0)
                 val packetJson = json.encodeToString(
                     LanBeaconPacket(
                         deviceName = deviceNameProvider(),
@@ -460,7 +472,7 @@ class LanSyncServer(
 
             when {
                 method == "GET" && path == "/api/info" -> {
-                    val items = catalogProvider()
+                    val items = availableItems()
                     val payload = json.encodeToString(
                         LanDeviceInfo(
                             deviceName = deviceNameProvider(),
@@ -509,7 +521,7 @@ class LanSyncServer(
                     if (authenticatePeer(headers) == null) {
                         writeJsonResponse(output, 401, "Unauthorized", """{"error":"unauthorized"}""")
                     } else {
-                        val items = catalogProvider()
+                        val items = availableItems()
                         val bmCounts = bookmarkCountsProvider?.let { runCatching { it() }.getOrNull() }
                         val dtos = items.map { item ->
                             val bmCount = if (bmCounts != null) {
@@ -521,7 +533,7 @@ class LanSyncServer(
                                 id = item.id,
                                 title = item.title,
                                 mediaType = item.mediaType,
-                                fileSizeBytes = item.fileSizeBytes,
+                                fileSizeBytes = File(item.filePath).length(),
                                 hasCover = !item.coverPath.isNullOrBlank() && File(item.coverPath).exists(),
                                 lastPosition = item.lastPosition,
                                 totalUnits = item.totalUnits,
@@ -542,8 +554,7 @@ class LanSyncServer(
                     if (authenticatePeer(headers) == null) {
                         writeJsonResponse(output, 401, "Unauthorized", """{"error":"unauthorized"}""")
                     } else {
-                        val latest = catalogProvider()
-                            .filter { !it.isPrivate }
+                        val latest = availableItems()
                             .maxByOrNull { it.lastOpenedAt }
                         val handoffItem = latest?.let { item ->
                             LanHandoffItem(
@@ -621,13 +632,13 @@ class LanSyncServer(
                     } else {
                         val id = path.removePrefix("/api/metadata/")
                         if (method == "GET") {
-                            val metadata = store.snapshot(id)
+                            val metadata = availableItem(id)?.let { store.snapshot(id) }
                             if (metadata == null) writeJsonResponse(output, 404, "Not Found", """{"error":"not_found"}""")
                             else writeJsonResponse(output, 200, "OK", Json.encodeToString(metadata))
                         } else {
                             val raw = readBodyBytes(input, headers, 2 * 1024 * 1024).toString(Charsets.UTF_8)
                             val update = runCatching { json.decodeFromString<LanItemMetadata>(raw) }.getOrNull()
-                            val ok = update != null && store.apply(id, update)
+                            val ok = update != null && availableItem(id) != null && store.apply(id, update)
                             writeJsonResponse(output, 200, "OK", """{"updated":$ok}""")
                         }
                     }
@@ -638,7 +649,7 @@ class LanSyncServer(
                         writeJsonResponse(output, 401, "Unauthorized", """{"error":"unauthorized"}""")
                     } else {
                         val id = path.removePrefix("/api/bookmarks/")
-                        val list = bookmarksProvider(id)
+                        val list = if (availableItem(id) != null) bookmarksProvider(id) else emptyList()
                         writeJsonResponse(output, 200, "OK", json.encodeToString(list))
                     }
                 }
@@ -648,7 +659,7 @@ class LanSyncServer(
                         writeJsonResponse(output, 401, "Unauthorized", """{"error":"unauthorized"}""")
                     } else {
                         val id = path.removePrefix("/api/cover/")
-                        val item = itemByIdProvider(id)
+                        val item = availableItem(id)
                         val coverFile = item?.coverPath?.let { File(it) }
                         if (coverFile == null || !coverFile.exists()) {
                             writeSimpleResponse(output, 404, "Not Found", "text/plain", "No cover")
@@ -663,7 +674,7 @@ class LanSyncServer(
                         writeJsonResponse(output, 401, "Unauthorized", """{"error":"unauthorized"}""")
                     } else {
                         val id = path.removePrefix("/api/file/")
-                        val item = itemByIdProvider(id)
+                        val item = availableItem(id)
                         val file = item?.let { File(it.filePath) }
                         if (item == null || file == null || !file.exists()) {
                             writeSimpleResponse(output, 404, "Not Found", "text/plain", "File not found")
@@ -768,7 +779,7 @@ class LanSyncServer(
 
                 method == "GET" && (path == "/" || path == "/index.html") -> {
                     val html = if (isValidPortalSession(headers)) {
-                        val items = catalogProvider()
+                        val items = availableItems()
                         buildWebPortalHtml(deviceNameProvider(), items)
                     } else {
                         buildWebPortalLoginHtml(deviceNameProvider())

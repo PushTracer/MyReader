@@ -110,6 +110,7 @@ class LanSyncClient(
         }
 
     private val client = OkHttpClient.Builder()
+        .proxy(java.net.Proxy.NO_PROXY)
         .followRedirects(false)
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -561,7 +562,7 @@ class LanSyncClient(
                 if (resp.code == 401) error("设备未完成局域网配对授权")
                 if (resp.code == 403) error("对端未开启加密共享或口令错误")
                 if (!resp.isSuccessful) error("获取加密列表失败 HTTP ${resp.code}")
-                json.decodeFromString<List<LanCatalogItem>>(resp.body?.string().orEmpty())
+                json.decodeFromString<List<LanCatalogItem>>(resp.body?.string().orEmpty()).distinctBy { it.id }
             }
         }
     }
@@ -584,7 +585,9 @@ class LanSyncClient(
     suspend fun prepareEphemeralVaultPreviewFile(
         baseUrl: String,
         remote: LanCatalogItem,
-        vaultPassphrase: String
+        vaultPassphrase: String,
+        onAllocated: (File) -> Unit = {},
+        onProgress: (Long, Long) -> Unit = { _, _ -> }
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             require(remote.id.isNotBlank() && '/' !in remote.id && '\\' !in remote.id) {
@@ -592,8 +595,9 @@ class LanSyncClient(
             }
             val type = runCatching { MediaType.valueOf(remote.mediaType) }.getOrDefault(MediaType.PDF)
             val ext = LocalLibraryManager.defaultExtension(type)
-            val dest = File(previewCacheDir, "vault_preview_${remote.id}.$ext")
-            val cipherTemp = File.createTempFile("vault_enc_${remote.id}_", ".mrv", previewCacheDir)
+            val dest = File(previewCacheDir, "vault_${UUID.randomUUID()}.$ext")
+            onAllocated(dest)
+            val cipherTemp = File(previewCacheDir, "${UUID.randomUUID()}.mrv")
             val shareKey = ChunkedAesCrypto.deriveKeyFromPassphrase(vaultPassphrase.trim(), LanSyncServer.LAN_VAULT_SALT)
             val path = "/api/vault/file/${remote.id}"
             try {
@@ -604,17 +608,40 @@ class LanSyncClient(
                 LanSyncServer.computeVaultAuthHeaders(shareKey, "GET", path).forEach { (k, v) ->
                     reqBuilder.header(k, v)
                 }
-                client.newCall(reqBuilder.build()).execute().use { resp ->
+                val job = currentCoroutineContext()
+                client.newCall(reqBuilder.build()).useTransfer { resp ->
                     if (resp.code == 401) error("设备未完成局域网配对授权")
                     if (resp.code == 403) error("加密口令错误")
                     if (!resp.isSuccessful) error("预览拉取失败 HTTP ${resp.code}")
                     resp.body?.byteStream()?.use { input ->
-                        FileOutputStream(cipherTemp).use { out -> input.copyTo(out, 64 * 1024) }
+                        FileOutputStream(cipherTemp).use { out ->
+                            val buffer = ByteArray(64 * 1024)
+                            var copied = 0L
+                            val size = resp.body?.contentLength() ?: -1L
+                            while (true) {
+                                job.ensureActive()
+                                val n = input.read(buffer)
+                                if (n < 0) break
+                                out.write(buffer, 0, n)
+                                copied += n
+                                if (copied == size || copied % 1048576 < n) onProgress(copied, size)
+                            }
+                        }
                     } ?: error("空响应")
                 }
                 FileOutputStream(dest).use { out ->
-                    ChunkedAesCrypto.decryptFileToStream(cipherTemp, out, shareKey)
+                    val checked = object : java.io.FilterOutputStream(out) {
+                        override fun write(bytes: ByteArray, off: Int, len: Int) {
+                            job.ensureActive()
+                            out.write(bytes, off, len)
+                        }
+                    }
+                    ChunkedAesCrypto.decryptFileToStream(cipherTemp, checked, shareKey)
+                    job.ensureActive()
                 }
+            } catch (error: Throwable) {
+                dest.delete()
+                throw error
             } finally {
                 cipherTemp.delete()
             }
@@ -639,7 +666,7 @@ class LanSyncClient(
             val items = client.newCall(req).execute().use { resp ->
                 if (resp.code == 401) error("设备未配对或令牌已失效，请重新输入配对码连接")
                 if (!resp.isSuccessful) error("获取目录失败 HTTP ${resp.code}")
-                json.decodeFromString<List<LanCatalogItem>>(resp.body?.string().orEmpty())
+                json.decodeFromString<List<LanCatalogItem>>(resp.body?.string().orEmpty()).distinctBy { it.id }
             }
             // Best-effort flush any queued offline progress updates for this peer
             val matchedDeviceId = _savedRepositories.value
@@ -684,6 +711,7 @@ class LanSyncClient(
     suspend fun prepareEphemeralPreviewFile(
         baseUrl: String,
         remote: LanCatalogItem,
+        onAllocated: (File) -> Unit = {},
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> }
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
@@ -692,16 +720,19 @@ class LanSyncClient(
             }
             val type = MediaType.fromWireName(remote.mediaType)
             val ext = LocalLibraryManager.defaultExtension(type)
-            val dest = File(previewCacheDir, "preview_${remote.id}.$ext")
+            val dest = File(previewCacheDir, "preview_${UUID.randomUUID()}.$ext")
+            onAllocated(dest)
+            val space = previewCacheDir.usableSpace
+            check(space <= 0 || remote.fileSizeBytes <= space - 8L * 1024 * 1024) { "临时空间不足，请清理缓存后重试" }
             downloads.download(buildFileStreamUrl(baseUrl, remote.id), dest, remote.fileSizeBytes,
-                onProgress, remote.contentFingerprint)
+                onProgress, remote.contentFingerprint, allowResume = false)
             dest
         }
     }
 
     fun wipePreviewCache() {
         runCatching {
-            previewCacheDir.listFiles()?.forEach { it.delete() }
+            previewCacheDir.listFiles()?.forEach { it.deleteRecursively() }
         }
     }
 
@@ -710,7 +741,46 @@ class LanSyncClient(
      * Deduplicates against existing local books; downloads file if absent, preserves folderTag,
      * reading position/progress/timestamp, and merges remote bookmarks.
      */
+    // Persist only a digest of the paired device, item and revision. Never persist
+    // pairing credentials, titles or preview requests in the recovery journal.
+    private val downloadJournal = context.getSharedPreferences("lan_download_recovery", Context.MODE_PRIVATE)
+    private val saveLocks = Array(32) { Mutex() }
+
+    internal fun interruptedDownloads(peerId: String, items: List<LanCatalogItem>): List<LanCatalogItem> {
+        val keys = runCatching { downloadJournal.all.keys }.getOrNull().orEmpty()
+        if (keys.isEmpty()) return emptyList()
+        return items.filter { item -> recoveryKey(peerId, item)?.let { it in keys } == true }
+    }
+
+    internal fun dismissInterrupted(peerId: String, items: List<LanCatalogItem>) {
+        val editor = downloadJournal.edit()
+        items.forEach { item -> recoveryKey(peerId, item)?.let { editor.remove(it) } }
+        editor.apply()
+    }
+
     suspend fun saveItemToLocalWithProgress(
+        baseUrl: String,
+        remote: LanCatalogItem,
+        preloadedBookmarks: List<LanBookmarkDto>? = null,
+        onProgress: (Long, Long) -> Unit = { _, _ -> }
+    ): Result<LibraryItemEntity> = withContext(Dispatchers.IO) {
+        val peerId = savedRepositories.value.firstOrNull { it.baseUrl == baseUrl.trimEnd('/') }?.deviceId.orEmpty()
+        val key = recoveryKey(peerId, remote)
+        saveLocks[(remote.id.hashCode() and Int.MAX_VALUE) % saveLocks.size].withLock {
+            if (key != null) runCatching { downloadJournal.edit().putLong(key, System.currentTimeMillis()).commit() }
+            try {
+                val result = saveRemoteItem(baseUrl, remote, preloadedBookmarks, onProgress)
+                currentCoroutineContext().ensureActive()
+                if (result.isSuccess && key != null) downloadJournal.edit().remove(key).apply()
+                result
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                if (key != null) downloadJournal.edit().remove(key).apply()
+                throw e
+            }
+        }
+    }
+
+    private suspend fun saveRemoteItem(
         baseUrl: String,
         remote: LanCatalogItem,
         preloadedBookmarks: List<LanBookmarkDto>? = null,
@@ -732,9 +802,9 @@ class LanSyncClient(
                     fingerprints.matches(it, remote.contentFingerprint, remote.title, remote.mediaType, remote.fileSizeBytes)
                 }
 
-            val localEntity = if (existing != null && File(existing.filePath).exists()) {
+            val localEntity = if (existing != null && File(existing.filePath).isFile) {
                 // Already local: merge folder & reading progress without re-downloading!
-                if (remote.lastOpenedAt >= existing.lastOpenedAt) {
+                if (compareLanProgress(remote.progress, remote.lastOpenedAt, existing.progress, existing.lastOpenedAt, preferFurthestProgress) > 0) {
                     dao.updateProgress(
                         id = existing.id,
                         position = remote.lastPosition,
@@ -751,7 +821,9 @@ class LanSyncClient(
                 } else existing
             } else {
                 val ext = LocalLibraryManager.defaultExtension(type)
-                val localId = existing?.id ?: if (sameId == null) remote.id else UUID.randomUUID().toString()
+                val localId = existing?.id ?: if (sameId == null && !File(libraryManager.libraryDir, "${remote.id}.$ext").exists()) {
+                    remote.id
+                } else UUID.randomUUID().toString()
                 val destFile = File(libraryManager.libraryDir, "$localId.$ext")
                 downloads.download(buildFileStreamUrl(baseUrl, remote.id), destFile, remote.fileSizeBytes,
                     onProgress, remote.contentFingerprint)
@@ -1117,11 +1189,17 @@ class LanSyncClient(
             while (isActive) {
                 for (repo in savedRepositories.value) {
                     if (repo.authToken.isBlank() || repo.deviceId.isBlank()) continue
-                    val info = fetchDeviceInfo(repo.baseUrl).getOrNull()
-                    if (info?.deviceId != repo.deviceId) continue
-                    flushPendingProgress(repo.baseUrl, repo.deviceId)
-                    syncProgressBidirectional(repo.baseUrl, info.metadataSyncVersion >= 1)
-                    if (info.libraryStateVersion >= 1) exchangeLibraryState(repo)
+                    try {
+                        val info = fetchDeviceInfo(repo.baseUrl).getOrNull()
+                        if (info?.deviceId != repo.deviceId) continue
+                        flushPendingProgress(repo.baseUrl, repo.deviceId)
+                        syncProgressBidirectional(repo.baseUrl, info.metadataSyncVersion >= 1)
+                        if (info.libraryStateVersion >= 1) exchangeLibraryState(repo)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // A failed peer must not terminate synchronization for other devices.
+                    }
                 }
                 delay(45_000L)
             }

@@ -6,15 +6,22 @@
 
 ---
 
+## 4.0 使用提示
+
+- 长按书目进入多选。在「更多选项」切换密度、封面和阅读推荐。平板和 PC 按可用宽度调整布局。
+- 局域网视频、音频与图片通过 URL 打开。PDF、Office、小说等先接收到应用临时缓存，进度条可取消，退出清理。只有主动保存的公开文件支持根据内容指纹恢复下载。
+- Word 写回前检查原件版本并回读临时结果。无法安全处理的复杂结构或不支持原子替换的存储位置会报错并保留原件。
+- [构建验证与真机性能采样](qa/README.md)
+
 ## 核心功能一览
 
 - **高审美皮肤与动态氛围引擎 (`core/skin` & `core/effects`)**
-  - 内置 6 套精选主题：**宣纸雅韵、深邃暗夜、林间雾绿、樱吹雪、极光流影、羊皮古卷**。
+  - Android 版内置 12 套主题，包括雨过天青、月落松雪、胭脂茶笺、琥珀书灯、息墨和留白。支持预览、性能分档和异常启动回退。
   - 可视化自制皮肤工坊：定制底色、主题色、透明度、圆角、本地壁纸与零分配氛围特效（樱花、初雪、流萤、星尘、水墨、AGSL 极光着色器），支持 `.mrskin` 便携皮肤包导入导出。
 - **全格式阅读与平板生产力 (`feature/pdf`, `feature/reader`, `feature/comic`, `feature/word`, `feature/ppt`, `feature/tablet`)**
   - **PDF**：目录大纲、全文检索、文字选区、密码文档、智能切白边、高清瓦片与双页对开/条漫滚动；支持相册/文件夹流式合成 PDF 与高画质压缩瘦身。
   - **TXT / EPUB**：自动编码识别（UTF-8 / GB18030 / GBK）、CSS 排版与插图、繁简切换、自定义字体、划线批注与系统/自定义 TTS 听书。
-  - **漫画与图片**：支持 CBZ / CBR / CB7 与文件夹直读、日漫 RTL 翻页、连续条漫竖滑、自动切白边与 120Hz 滑动控制。
+  - **漫画与图片**：支持 CBZ / CBR / CB7 与文件夹直读、日漫 RTL 翻页、连续条漫竖滑、自动切白边与高刷新率请求。
   - **Office 文档**：原生 OOXML DOCX 轻量阅读与增量保真写回；PPTX 坐标级版式还原与演讲备注查看。
   - **音视频**：Media3 硬解与 PC 端 `ffmpeg` 无感转封装兜底、内嵌音轨/字幕（SRT/VTT/ASS）、AB 复读、画中画（PiP）与本地有声书（MP3/M4B）。
   - **平板外设**：触控笔（Stylus）批注与防掌触、外接键鼠快捷键。
@@ -22,7 +29,7 @@
   - **自定义 / 本地 OpenAI 兼容 AI 伴读**：支持自行配置公网 HTTPS OpenAI 兼容 API 或本机 Ollama / LM Studio（零强绑云服务；Android 使用 `EncryptedSharedPreferences`，Windows 使用 DPAPI `CryptProtectData` 安全存密钥），提供**划词释义、对照翻译、基于已读进度防剧透的前情提要、章节/全书大纲、人物关系梳理与跨书库笔记问答**。
   - **统一笔记中心与 Obsidian / Notion 导出**：将 PDF 批注/手写笔迹、TXT/EPUB 划线摘录与视频时间戳截图笔记统一归集，支持按书籍与标签筛选及全文检索，并一键导出包含 YAML Frontmatter、`[[wikilinks]]` 双向链接与截图/SVG 附件的标准化 Markdown ZIP 文件夹。
 - **零信任加密隐私空间与安全防线 (`core/privacy`, `pc_companion/vault`)**
-  - 分块 AES-256-GCM（`MRV1` 文件头纳入 GCM AAD 认证）、生物识别 + 访客伪装密码、顶层统一 `FLAG_SECURE` 防截屏与切后台自动锁定、隐私索引加密与客户端流式解密（零明文落盘）。
+  - 分块 AES-256-GCM（`MRV1` 文件头纳入 GCM AAD 认证）、生物识别 + 访客伪装密码、顶层统一 `FLAG_SECURE` 防截屏与切后台自动锁定、隐私索引加密与视频流式解密。部分文档使用应用私有临时缓存，退出后清理。
   - 局域网配对令牌鉴权（Bearer / HMAC）、收紧同源 CORS、公网抓取与代理重定向 SSRF 校验（同时兼容 Clash/Mihomo TUN `198.18.0.0/15` Fake-IP 公网域名解析）。
 - **双端无缝协同与外部存储生态 (`core/lan`, `core/external`, `core/cloud`, `pc_companion/{lan,bridge}`) **
   - 二维码配对、UDP/mDNS 局域网发现、内容指纹增量双向同步（进度/书签/书源）、大文件分片断点续传、PC 3-Worker 反向桥接穿透防火墙。
@@ -49,10 +56,10 @@
 ### Android 端
 ```bash
 # 运行全部 JVM 单元测试（含 Room 跨版本迁移、协议、全格式解析、AI/笔记与导航测试）
-./gradlew testDebugUnitTest
+gradle testDebugUnitTest lintDebug
 
 # 构建 Debug 与 Release（R8 + lintVitalRelease）
-./gradlew assembleDebug assembleRelease
+gradle assembleDebug assembleRelease
 ```
 
 ### PC 桌面端

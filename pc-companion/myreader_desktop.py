@@ -100,6 +100,8 @@ def run_smoke_test(storage_dirs=None):
                         body = response.read()
                         if path == "/api/info" and json.loads(body).get("isPcHost") is not True:
                             raise RuntimeError("The server did not identify itself as a MyReader PC host")
+                        if path == "/api/info" and json.loads(body).get("version") != "4.0.0-pc":
+                            raise RuntimeError("Incorrect desktop version")
                         if path == "/api/version" and not {"libraryVersion", "progressVersion"} <= json.loads(body).keys():
                             raise RuntimeError("The server did not expose library and progress versions")
                         if path.endswith(".mjs") and response.headers.get_content_type() not in {"text/javascript", "application/javascript"}:

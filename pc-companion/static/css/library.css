@@ -3,15 +3,15 @@
   display: flex;
   align-items: center;
   gap: 15px;
-  margin-bottom: 19px;
-  padding: 10px 15px 10px 11px;
+  margin-bottom: 10px;
+  padding: 7px 12px;
   border: 1px solid var(--border);
   border-radius: 15px;
   background: radial-gradient(ellipse at 15% 0%, var(--accent-soft), transparent 75%), var(--bg-elev);
   box-shadow: 0 3px 8px color-mix(in srgb, var(--border) 55%, transparent), inset 0 1px var(--surface);
 }
 .resume-cover, .mini-cover { position: relative; display: block; flex: none; overflow: hidden; box-shadow: var(--cover-shadow); }
-.resume-cover { width: 48px; height: 66px; border-radius: 6px; }
+.resume-cover { width: 40px; height: 54px; border-radius: 6px; }
 .resume-copy { display: grid; flex: 1; min-width: 0; gap: 2px; }
 .resume-copy strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 1.15em; letter-spacing: -.02em; }
 .resume-label { color: var(--accent); font-weight: 700; font-size: .75em; }
@@ -39,8 +39,8 @@
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 11px;
-  margin-bottom: 19px;
+  gap: 8px;
+  margin-bottom: 10px;
 }
 .format-filters {
   display: flex;
@@ -93,15 +93,15 @@
 }
 .filter-select > .icon:first-child + select { padding-left: 26px; }
 .filter-select select option { color: var(--text); background: var(--surface); }
-.folder-add { color: var(--accent); }
+
 
 /* Editorial covers shared by the shelf, resume strip and vault */
-.book-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(172px, 1fr)); gap: 23px 17px; }
+.book-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(146px, 1fr)); gap: 16px 14px; }
 .shelf-window .book-grid .book-title { min-block-size: 2.7em; }
 .gallery-card { min-width: 0; }
 .poster {
   position: relative;
-  aspect-ratio: 2 / 3;
+  aspect-ratio: 3 / 4;
   border-radius: 12px;
   isolation: isolate;
   overflow: hidden;
@@ -147,15 +147,47 @@
 .cover-imprint { position: absolute; bottom: 11%; left: 12%; right: 12%; overflow: hidden; font: 700 13cqw/1 Georgia, serif; letter-spacing: -.045em; text-align: left; opacity: .75; }
 .resume-cover .cover-imprint, .mini-cover .cover-imprint { display: none; }
 .resume-cover .cover-symbol .icon, .mini-cover .cover-symbol .icon { width: 47cqw; height: 47cqw; }
-#tab-bookshelf[data-hide-covers] .cover-art {
+[data-hide-covers] .cover-art {
   color: color-mix(in srgb, var(--book-light) 72%, var(--text));
   background: color-mix(in srgb, var(--book-light) 16%, var(--surface-2));
 }
-#tab-bookshelf[data-hide-covers] .cover-design { background: none; }
-#tab-bookshelf[data-hide-covers] .cover-art::after,
-#tab-bookshelf[data-hide-covers] .cover-design::before,
-#tab-bookshelf[data-hide-covers] .cover-orbit { display: none; }
-#tab-bookshelf[data-hide-covers] .cover-symbol { filter: none; }
+[data-hide-covers] .cover-design { background: none; }
+[data-hide-covers] .cover-art::after,
+[data-hide-covers] .cover-design::before { display: none; }
+[data-hide-covers] .cover-symbol { filter: none; margin: 0; }
+.type-cover {
+  --book-light: hsl(var(--hue) 21% 46%);
+  --book-dark: hsl(var(--hue) 31% 23%);
+  --book-ink: #fffaf0;
+}
+.type-title {
+  position: absolute;
+  inset: 24% 12% auto 14%;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  text-align: left;
+  text-wrap: balance;
+  font: 600 13cqw/1.34 Georgia, "Songti SC", SimSun, serif;
+  letter-spacing: .04em;
+}
+.type-title.long { font-size: 10.5cqw; -webkit-line-clamp: 5; }
+.type-mark {
+  position: absolute;
+  inset: auto 12% 9% 14%;
+  display: flex;
+  gap: 8%;
+  align-items: center;
+  color: #fff9;
+}
+.type-mark::before { content: ""; flex: 1; border-top: 1px solid; }
+.mini-cover .type-mark, .resume-cover .type-mark { display: none; }
+.mini-cover .type-title, .resume-cover .type-title { font-size: 21cqw; inset-block-start: 14%; }
+.recent-book { min-width: 0; gap: 12px; }
+.recent-book strong { flex: 1; overflow: hidden; text-overflow: ellipsis; text-align: left; }
+.recent-book span:last-child { color: var(--muted); }
 .format-badge {
   display: inline-flex;
   align-items: center;
@@ -260,3 +292,18 @@
 [data-selected="true"] .shelf-check { border-color: var(--accent); color: var(--accent-contrast); background: var(--accent); }
 [data-selected="true"] .shelf-check > .icon { visibility: visible; }
 
+
+@media (max-width: 1024px) {
+  .shelf-window .shelf-row { min-height: 54px; block-size: 54px; contain-intrinsic-size: auto 54px; }
+  .shelf-row .mini-cover { width: 32px; height: 42px; }
+  .shelf-row .book-title { -webkit-line-clamp: 1; }
+  .list-heading { min-height: 28px; padding-block: 3px; }
+  .resume-strip { gap: 9px; }
+  .resume-copy strong { font-size: 1em; }
+  .resume-open { padding-inline: 9px; }
+}
+@media (max-width: 800px) {
+  .format-filters { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
+  .resume-strip { flex-wrap: wrap; }
+  .resume-copy { min-width: 92px; }
+}

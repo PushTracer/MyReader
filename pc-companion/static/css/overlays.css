@@ -109,14 +109,13 @@
   .filter-select select { max-width: 90px; }
   .topbar-actions { gap: 6px; }
 }
-@media (max-width: 900px) {
-  #nav-rail { flex-basis: 196px; }
-  .brand-lockup { padding-inline: 15px; }
+@media (max-width: 1024px) {
+  #nav-rail { flex-basis: 62px; }
   .search-box kbd { display: none; }
-  .workspace-tag { font-size: .69em; }
-}
-@media (max-width: 680px) {
-  #nav-rail { flex-basis: 57px; }
+  .workspace-tag { font-size: .75em; }
+  .repo-section { margin-top: 12px; padding-top: 12px; }
+  .rail-storage-location { height: 34px; }
+  .nav-mini-btn .icon { width: 18px; height: 18px; }
   .brand-lockup { padding: 11px 8px 18px; }
   .brand-mark { width: 40px; height: 40px; }
   .brand-text, .nav-lbl, .repo-name, .repo-count, .rail-label, .rail-connect > span, .rail-storage, .nav-mini-btn > span:not(.spinner-dot) { display: none; }
@@ -125,13 +124,17 @@
   .rail-storage-location { justify-content: center; margin-inline: 0; }
   .rail-storage-location > span { display: none; }
   .repo-button > .repo-dot { position: absolute; right: 5px; bottom: 6px; width: 4px; height: 4px; }
-  .rail-footer-actions, .studio-highlights, .studio-actions { grid-template-columns: 1fr; }
+  .rail-footer-actions { grid-template-columns: 1fr; }
+  .rail-footer-actions .nav-mini-btn { position: relative; }
+  .rail-footer-actions .spinner-dot { position: absolute; right: 3px; top: 3px; }
+}
+@media (max-width: 680px) {
+  .skin-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .studio-highlights, .studio-actions { grid-template-columns: 1fr; }
   .topbar-left h1 { font-size: 1em; }
   .workspace-tag, .shelf-row .row-folder, .list-heading > span:nth-child(2) { display: none; }
   .shelf-row { grid-template-columns: minmax(0, 2fr) minmax(52px, .5fr) minmax(52px, .5fr) minmax(35px, .5fr) 26px; gap: 4px; padding-inline: 6px; }
   #topbar, .shelf-location, .tab-panel { padding-inline: 11px; }
-  .rail-footer-actions .nav-mini-btn { position: relative; }
-  .rail-footer-actions .spinner-dot { position: absolute; right: 3px; top: 3px; }
 }
 @media (hover: none) {
   .poster .item-more, .shelf-row .item-more { opacity: 1; }
