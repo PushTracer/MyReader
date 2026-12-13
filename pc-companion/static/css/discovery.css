@@ -71,6 +71,56 @@
 .discovery-keywords > span { margin-inline-end: 3px; color: var(--muted); font-size: .84em; }
 .discovery-keywords button { min-height: 29px; border: 1px solid var(--accent-outline); cursor: pointer; }
 .discovery-keywords button:hover { background: var(--accent); color: var(--accent-contrast); }
+.discovery-shelf { padding: 8px 10px 16px; }
+.discovery-shelf-label { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; margin-bottom: 13px; }
+.discovery-shelf-label span, .discovery-pick-label small { font-size: .87em; color: var(--muted); }
+.discovery-picks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.discovery-picks button {
+  --ink: #31665e; display: flex; align-items: center; gap: 16px; text-align: left;
+  background: linear-gradient(105deg, color-mix(in srgb, var(--ink) 10%, var(--surface)),var(--surface));
+  border: 1px solid var(--border); border-radius: 14px; color: inherit; font: inherit; cursor: pointer; padding: 15px;
+}
+.discovery-picks button:nth-child(2) { --ink: #884634; }
+.discovery-picks button:nth-child(3) { --ink: #884c64; }
+.discovery-picks button:nth-child(4) { --ink: #38557d; }
+.discovery-picks button:is(:hover,:focus-visible) { border-color: var(--accent); }
+.discovery-jacket {
+  width: 66px; height: 91px; display: grid; place-items: center; flex: none; writing-mode: vertical-rl;
+  font: 600 16px/1.25 'STKaiti','KaiTi','SimSun',serif; letter-spacing: 2px;
+  border-radius: 3px 7px 7px 3px; color: #fff4d7; box-shadow: 1px 4px 9px #18162825;
+  background: linear-gradient(90deg,#0003,transparent 7%,#fff2 9%,transparent 11%),
+    repeating-radial-gradient(circle at 90% 115%,#fff2 0 1px,transparent 1px 6px,transparent 6px 7px) bottom / 100% 27% no-repeat,
+    linear-gradient(145deg,var(--ink),color-mix(in srgb,var(--ink),#14111f 35%));
+}
+.episodes .discovery-jacket { writing-mode: horizontal-tb; }
+.episodes .discovery-jacket .icon { color: inherit; }
+.discovery-pick-label { flex: 1; display: grid; min-width: 0; gap: 5px; }
+.discovery-pick-label strong { font-size: 1.12em; }
+.discovery-picks button > .icon { color: var(--muted); }
+@media(max-width: 950px), (max-height: 660px) {
+  .discovery-picks button { padding: 10px; gap: 12px; }
+  .discovery-jacket { width: 49px; height: 68px; font-size: 13px; letter-spacing: 1px; }
+  .discovery-shelf { padding: 3px 6px 8px; }
+  .discovery-shelf-label { margin-bottom: 8px; }
+}
+@media(max-width: 610px) { .discovery-picks { grid-template-columns: 1fr; } }
+.discovery-keywords button + span { margin-inline-start: 8px; }
+.discovery-directory, .discovery-range, .discovery-range label {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+}
+.discovery-directory h3 { margin-inline-end: auto; }
+.discovery-directory input { width: min(155px, 100%); }
+.discovery-range input { width: 78px; }
+.discovery-chapter[hidden] { display: none; }
+.discovery-chapter[aria-current] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.discovery-chapter[aria-current]::before { content: "读到 · "; font-weight: 650; }
+.discovery-master-head { min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.discovery-source-select { min-width: 0; text-overflow: ellipsis; }
+.discovery-book-actions, .discovery-book-copy > * { max-width: 100%; overflow-wrap: anywhere; }
+.online-position, .online-page-nav [role="status"] { font-variant-numeric: tabular-nums; font-size: .88em; color: var(--muted); }
+.online-page-nav { flex-wrap: wrap; }
+.online-comic .online-reader-body .discovery-empty { background: var(--surface); }
+.online-comic-scroll .online-page-frame { overflow-anchor: auto; }
 .discovery-panes { display: grid; flex: 1; grid-template-columns: minmax(242px, 35%) minmax(0, 1fr); gap: 13px; min-height: 0; }
 .discovery-master, .discovery-detail { min-width: 0; min-height: 0; border: 1px solid var(--border); border-radius: 17px; background: var(--bg-elev); box-shadow: var(--shadow); }
 .discovery-master { display: flex; flex-direction: column; overflow: hidden; }
@@ -83,6 +133,11 @@
 .discovery-filter-chips button[aria-pressed="true"] { border-color: var(--accent-outline); background: var(--accent); color: var(--accent-contrast); }
 .discovery-results, .discovery-detail { overflow: auto; scrollbar-width: thin; scrollbar-gutter: stable; }
 .discovery-results { flex: 1; padding: 8px; }
+.discovery-panes:not(.show-detail, .no-results) .discovery-results {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(315px, 100%), 1fr)); gap: 6px; align-content: start;
+}
+.discovery-panes:not(.show-detail) .discovery-result { background: var(--surface); border-color: var(--border); margin: 0; }
+.discovery-panes:not(.show-detail) .discovery-result:hover { background: var(--accent-soft); border-color: var(--accent-outline); }
 .discovery-detail { padding: clamp(14px, 2.1vw, 25px); }
 .discovery-empty { display: grid; justify-items: center; align-content: center; gap: 9px; padding: 28px 12px; text-align: center; color: var(--muted); overflow-wrap: anywhere; }
 .discovery-empty .icon { color: var(--accent); }
@@ -90,11 +145,12 @@
 .discovery-panes:not(.show-detail), .discovery-panes.no-results { grid-template-columns: minmax(0, 1fr); }
 .discovery-panes:not(.show-detail) .discovery-detail,
 .discovery-panes.no-results.show-detail .discovery-master { display: none; }
-.discovery-panes.no-results .discovery-master-head {
+.discovery-panes:not(.show-detail) .discovery-master-head {
   grid-template-columns: auto minmax(0, 220px);
   align-items: center;
   justify-content: space-between;
 }
+.discovery-panes:not(.show-detail) .discovery-filter-chips { grid-column: 1 / -1; }
 .discovery-panes.no-results .discovery-empty { min-height: 100%; }
 .discovery-panes.no-results.show-detail .discovery-back { display: inline-flex; }
 .discovery-shell { overflow-y: auto; }
@@ -270,7 +326,7 @@
 .online-comic-scroll .online-page-frame:last-child { min-height: 100%; align-items: start; }
 .online-comic-scroll img { display: block; width: auto; height: auto; max-width: min(100%, 880px); }
 .online-comic-pages { touch-action: pan-y pinch-zoom; overflow: hidden; }
-.online-comic-pages .online-page-frame { display: grid; place-items: center; width: 100%; height: 100%; }
+.online-comic-pages .online-page-frame { display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; width: 100%; height: 100%; }
 .online-comic-pages img { width: 100%; height: 100%; min-height: 0; object-fit: contain; user-select: none; }
 .online-page-nav { display: flex; align-items: center; justify-content: center; gap: 16px; padding: 7px; background: var(--surface); }
 .online-page-nav.online-rtl { flex-direction: row-reverse; }

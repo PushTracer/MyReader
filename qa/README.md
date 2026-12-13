@@ -1,4 +1,17 @@
-# MyReader 4.0 验收
+# MyReader 4.1 验收
+
+## 发现页真实书源测试
+
+常规 JVM 回归和桌面界面测试无需访问外部书源。以下两条命令主动访问公开书源，在临时目录验证后删除测试内容，不使用个人书库。联网波动、请求限流与站点修改可能导致测试失败，应按失败阶段排查。
+
+```sh
+gradle -PliveDiscovery=true testDebugUnitTest --rerun --tests '*LiveDiscoveryTest'
+python pc-companion/verify_discovery_ui.py
+```
+
+- Android 的 LiveDiscoveryTest 运行在构建机 JVM，使用与应用相同的引擎搜索 SF 轻小说和《小辣椒与胡萝卜》、解析目录、下载选中的公开章节并回读 TXT 和 CBZ。APK 不包含测试样本。
+- Windows 测试通过 Edge 操作发现页，使用维基文库和漫画站点，检查上下章、恢复阅读、下载及本地阅读接口。可传入 novel 或 comic 单独执行。
+- 真机还应测试快速切换两次搜索后立即进入章节、网络中断时返回、恢复横竖屏、条漫和 RTL 翻页、离线打开、低存储及升级后保留已导入源。测试账号和私人内容不要写入日志。
 
 ## 构建与回归
 

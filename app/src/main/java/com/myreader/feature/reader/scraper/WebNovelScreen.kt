@@ -10,17 +10,14 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -32,14 +29,11 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -50,18 +44,12 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Collections
 import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.HealthAndSafety
 import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Star
-import androidx.compose.material.icons.rounded.StarOutline
 import androidx.compose.material.icons.rounded.Storage
-import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.TextFields
-import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -81,9 +69,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import com.myreader.feature.reader.trackReaderPosition
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -93,21 +81,15 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.ImageLoader
-import coil.compose.AsyncImage
-import coil.request.ImageRequest
 import com.myreader.core.effects.SkinBackgroundScaffold
 import com.myreader.core.skin.LocalSkinConfig
 import com.myreader.core.storage.BookSourceEntity
@@ -118,18 +100,20 @@ import com.myreader.core.storage.MyReaderDatabase
 import com.myreader.core.tasks.BackgroundTaskManager
 import com.myreader.core.tasks.TaskKind
 import com.myreader.core.ui.horizontalSwipeWithoutBlockingVerticalScroll
-import com.myreader.core.ui.zoomPanAndHorizontalSwipe
-import kotlinx.coroutines.Dispatchers
+import com.myreader.feature.reader.trackReaderPosition
+import java.io.File
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import java.io.File
-import java.util.UUID
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -145,6 +129,9 @@ fun WebNovelScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val skin = LocalSkinConfig.current
+    val focus = LocalFocusManager.current
+    val bottomInset = if (isPrimaryTab && (!isExpandedScreen || LocalConfiguration.current.screenHeightDp < 480)) 84.dp else 0.dp
+    val resultsState = rememberLazyListState()
     val scraper = remember(context) { NovelScraperEngine.shared(context) }
     val chapterCache = remember(context) { OnlineChapterCache.shared(context) }
     val chapterUpdates by chapterCache.updates.collectAsState()
@@ -161,7 +148,7 @@ fun WebNovelScreen(
     val sourcesOfType = remember(savedSources, activeSourceType) {
         savedSources.filter { it.sourceType == activeSourceType }
     }
-    val enabledSourcesOfType = remember(sourcesOfType) { sourcesOfType.filter { it.enabled } }
+    val enabledSourcesOfType = remember(sourcesOfType) { sourcesOfType.filter { it.enabled && it.baseUrl.isNotBlank() } }
     val novelCount = remember(savedSources) { savedSources.count { !it.isComicSource } }
     val comicCount = remember(savedSources) { savedSources.count { it.isComicSource } }
     val trackingRecordsOfType = remember(readingRecords, activeSourceType) {
@@ -170,9 +157,15 @@ fun WebNovelScreen(
 
     var keywordOrUrl by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
-    var statusMsg by remember { mutableStateOf("兼容阅读（Legado 3.0）小说源与漫画源：支持网络链接 / JSON 一键导入、追更记忆与聚合搜书") }
-
-    var searchResults by remember { mutableStateOf<List<ScrapedSearchResult>>(emptyList()) }
+    var searchJob by remember { mutableStateOf<Job?>(null) }
+    var searchQuery by remember { mutableStateOf("") }
+    var searchSourceId by remember { mutableStateOf<String?>(null) }
+    var searchError by remember { mutableStateOf<String?>(null) }
+    var searchReport by remember { mutableStateOf<MultiSourceSearchReport?>(null) }
+    var sourceTotal by remember { mutableIntStateOf(0) }
+    val searchResults = searchReport?.results.orEmpty()
+    var catalogMessage by remember { mutableStateOf<String?>(null) }
+    var chapterError by remember { mutableStateOf<String?>(null) }
     var filterSourceName by remember { mutableStateOf<String?>(null) }
     var activeBook by remember { mutableStateOf<ScrapedSearchResult?>(null) }
     var catalog by remember { mutableStateOf<List<ScrapedChapter>>(emptyList()) }
@@ -228,18 +221,56 @@ fun WebNovelScreen(
         }
     }
 
-    BackHandler(enabled = activeChapterIdx >= 0 || (!isExpandedScreen && activeBook != null)) {
+    fun leaveReader() {
+        chapterJob?.cancel()
+        activeChapterIdx = -1
+        chapterMedia = null
+        chapterLoading = false
+        chapterError = null
+        showReaderTocSheet = false
+        showNovelTypoBar = false
+    }
+
+    fun leaveBook() {
+        leaveReader()
+        catalogJob?.cancel()
+        activeBook = null
+        catalog = emptyList()
+        catalogLoading = false
+        catalogMessage = null
+    }
+
+    fun clearSearch() {
+        searchJob?.cancel()
+        searching = false
+        searchReport = null
+        searchError = null
+        searchQuery = ""
+        searchSourceId = null
+        filterSourceName = null
+    }
+
+    fun changeType(type: Int) {
+        if (type == activeSourceType) return
+        focus.clearFocus()
+        leaveBook()
+        clearSearch()
+        keywordOrUrl = ""
+        activeSourceType = type
+        scope.launch { resultsState.scrollToItem(0) }
+    }
+
+    BackHandler(enabled = activeChapterIdx >= 0 || activeBook != null || searchQuery.isNotEmpty()) {
         when {
-            activeChapterIdx >= 0 -> {
-                chapterJob?.cancel()
-                activeChapterIdx = -1
-                chapterMedia = null
-            }
-            !isExpandedScreen && activeBook != null -> {
-                activeBook = null
-                catalog = emptyList()
-            }
+            activeChapterIdx >= 0 -> leaveReader()
+            activeBook != null -> leaveBook()
+            else -> clearSearch()
         }
+    }
+
+    // Source edits invalidate both a running request and its source filters.
+    LaunchedEffect(savedSources) {
+        if (searchQuery.isNotEmpty()) clearSearch()
     }
 
     val filteredResults = remember(searchResults, filterSourceName) {
@@ -260,24 +291,25 @@ fun WebNovelScreen(
         comicPage = activeInitialPageOffset
         chapterLoading = true
         chapterMedia = null
-        readingStore.saveProgress(
-            book = book,
-            chapterIndex = index,
-            chapterTitle = chap.title,
-            chapterUrl = chap.url,
-            totalChapters = catalog.size,
-            offset = initialOffset.coerceAtLeast(0)
-        )
+        chapterError = null
         chapterJob?.cancel()
         chapterJob = scope.launch {
-            val cached = chapterCache.cached(book, chap.url, quality)
-            val result = cached?.let { Result.success(it) }
-                ?: scraper.fetchChapterMedia(chap.url, book.sourceRule, mangaDexQuality = quality)
-            ensureActive()
-            if (activeChapterIdx != index || activeBook?.bookUrl != book.bookUrl) return@launch
-            result.onSuccess { media -> chapterMedia = media }
-                .onFailure { Toast.makeText(context, "加载失败：${it.message}", Toast.LENGTH_SHORT).show() }
-            chapterLoading = false
+            try {
+                val media = chapterCache.cached(book, chap.url, quality)
+                    ?: scraper.fetchChapterMedia(chap.url, book.sourceRule, mangaDexQuality = quality).getOrThrow()
+                ensureActive()
+                if (book.isComic || media.isComic) {
+                    check(media.imageUrls.isNotEmpty()) { "没有可显示的图片，请尝试其他章节或书源" }
+                } else {
+                    check(media.text.isNotBlank()) { "正文为空，请尝试其他章节或书源" }
+                }
+                chapterMedia = media
+            } catch (e: Exception) {
+                ensureActive()
+                chapterError = e.message?.take(140) ?: "请检查网络或更换书源"
+            } finally {
+                if (isActive) chapterLoading = false
+            }
         }
     }
 
@@ -286,36 +318,41 @@ fun WebNovelScreen(
         autoResumeRecord: OnlineReadingRecord? = null,
         overrideLang: String? = null
     ) {
+        focus.clearFocus()
         val resolvedRule = book.sourceRule ?: savedSources.firstOrNull { it.id == book.sourceId }
+            ?: if (book.isComic) DiscoveryLinks.direct(book.bookUrl, savedSources, book.sourceType)?.sourceRule else null
         val resolvedBook = if (resolvedRule != null && book.sourceRule == null) book.copy(sourceRule = resolvedRule) else book
+        leaveBook()
         activeBook = resolvedBook
-        catalog = emptyList()
         catalogLoading = true
         val chosenLang = overrideLang ?: mangaDexLang
-        catalogJob?.cancel()
         catalogJob = scope.launch {
-            val fetched = scraper.fetchCatalog(resolvedBook.bookUrl, resolvedBook.sourceRule, mangaDexLang = chosenLang)
+            val fetched = try {
+                scraper.fetchCatalog(resolvedBook.bookUrl, resolvedBook.sourceRule, mangaDexLang = chosenLang)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
             ensureActive()
-            val fallback = if (fetched.isFailure) chapterCache.savedCatalog(
-                autoResumeRecord?.key ?: OnlineReadingStore.buildKey(resolvedBook.sourceId, resolvedBook.bookUrl),
-                chosenLang
-            ) else emptyList()
-            (if (fallback.isNotEmpty()) Result.success(fallback) else fetched)
-                .onSuccess { list ->
-                    catalog = list
-                    statusMsg = "已加载《${resolvedBook.title}》目录（${list.size} 话/章）"
-                    if (autoResumeRecord != null && list.isNotEmpty()) {
-                        val matchIdx = list.indexOfFirst { it.url == autoResumeRecord.lastChapterUrl }
-                            .takeIf { it >= 0 }
-                            ?: autoResumeRecord.lastChapterIndex.coerceIn(0, list.lastIndex)
-                        openChapter(matchIdx, initialOffset = autoResumeRecord.lastOffset)
-                    }
-                }
-                .onFailure {
-                    statusMsg = "目录加载失败：${it.message}"
-                    Toast.makeText(context, "目录加载失败：${it.message}", Toast.LENGTH_SHORT).show()
-                }
+            val online = fetched.getOrNull().orEmpty()
+            val chapters = online.ifEmpty {
+                chapterCache.savedCatalog(
+                    autoResumeRecord?.key ?: OnlineReadingStore.buildKey(resolvedBook.sourceId, resolvedBook.bookUrl),
+                    chosenLang
+                )
+            }
+            ensureActive()
+            catalog = chapters
             catalogLoading = false
+            catalogMessage = when {
+                chapters.isEmpty() -> fetched.exceptionOrNull()?.message?.take(160) ?: "没有找到章节，请检查作品链接或切换书源"
+                online.isEmpty() -> "正在使用离线目录，未缓存的章节需要联网"
+                else -> null
+            }
+            if (autoResumeRecord != null && chapters.isNotEmpty() && autoResumeRecord.lastChapterUrl.isNotBlank()) {
+                val index = chapters.indexOfFirst { it.url == autoResumeRecord.lastChapterUrl }
+                if (index >= 0) openChapter(index, autoResumeRecord.lastOffset)
+                else openChapter(autoResumeRecord.lastChapterIndex.coerceIn(0, chapters.lastIndex))
+            }
         }
     }
 
@@ -359,103 +396,102 @@ fun WebNovelScreen(
         }
     }
 
-    fun triggerSearch(overrideQuery: String? = null) {
-        val q = (overrideQuery ?: keywordOrUrl).trim()
-        if (overrideQuery != null) keywordOrUrl = q
-        if (q.isBlank()) return
-        searching = true
-        filterSourceName = null
-        if (!isExpandedScreen) {
-            activeBook = null
-            catalog = emptyList()
+    fun triggerSearch(query: String = keywordOrUrl, sourceId: String? = null) {
+        val q = query.trim()
+        if (q.isEmpty()) return
+        focus.clearFocus()
+        leaveBook()
+        clearSearch()
+        keywordOrUrl = q
+        scope.launch { resultsState.scrollToItem(0) }
+        if (isDiscoveryLink(q)) {
+            val direct = DiscoveryLinks.direct(q, savedSources, activeSourceType)
+            if (direct == null) {
+                searchQuery = q
+                searchError = "无效的作品链接，请粘贴完整的 HTTP 或 HTTPS 地址"
+                return
+            }
+            activeSourceType = direct.sourceType
+            openBookDetail(direct)
+            return
         }
 
-        scope.launch {
-            if (q.startsWith("http://", true) || q.startsWith("https://", true)) {
-                val hostName = q.substringAfter("://").substringBefore('/')
-                val matchingRule = savedSources.firstOrNull {
-                    q.contains(it.baseUrl.removePrefix("https://").removePrefix("http://"), true)
+        searchQuery = q
+        searchSourceId = sourceId
+        val sources = enabledSourcesOfType.filter { sourceId == null || it.id == sourceId }
+        sourceTotal = sources.size
+        if (sources.isEmpty()) {
+            searchError = "没有可用的书源，请在书源管理中启用或导入"
+            return
+        }
+        searching = true
+        searchJob = scope.launch {
+            suspend fun publish(report: MultiSourceSearchReport) {
+                currentCoroutineContext().ensureActive()
+                searchReport = report
+            }
+            try {
+                val finalReport = scraper.searchMultipleSources(sources, q, onProgress = { report -> publish(report) })
+                publish(finalReport)
+                if (sourceId != null && activeBook == null) {
+                    finalReport.results.singleOrNull { it.title == q }?.let { openBookDetail(it) }
                 }
-                val direct = ScrapedSearchResult(
-                    title = hostName,
-                    bookUrl = q,
-                    sourceId = matchingRule?.id.orEmpty(),
-                    sourceName = matchingRule?.name ?: hostName,
-                    sourceType = matchingRule?.sourceType ?: activeSourceType,
-                    sourceRule = matchingRule
-                )
-                searching = false
-                openBookDetail(direct)
-                return@launch
+            } catch (e: Exception) {
+                ensureActive()
+                searchError = e.message?.take(140) ?: "网络异常，请稍后重试"
+            } finally {
+                if (isActive) searching = false
             }
-
-            if (enabledSourcesOfType.isEmpty()) {
-                val label = if (activeSourceType == BookSourceEntity.SOURCE_TYPE_COMIC) "漫画源" else "小说源"
-                statusMsg = "当前没有已启用的$label，请先点击「导入 Legado 书源」"
-                showImportLegadoSheet = true
-                searching = false
-                return@launch
-            }
-
-            val report = scraper.searchMultipleSources(enabledSourcesOfType, q)
-            searchResults = report.results
-            statusMsg = buildString {
-                append("共检索 ${enabledSourcesOfType.size.coerceAtMost(24)} 个源，命中 ${report.results.size} 条结果")
-                if (report.failedSources.isNotEmpty()) append("（${report.failedSources.size} 个超时/跳过）")
-            }
-            if (isExpandedScreen && report.results.isNotEmpty() && activeBook == null) {
-                openBookDetail(report.results.first())
-            }
-            searching = false
         }
     }
 
-    fun enqueueDownloadBook(book: ScrapedSearchResult, chapters: List<ScrapedChapter>) {
-        if (chapters.isEmpty()) return
+    fun enqueueDownloadBook(book: ScrapedSearchResult, chapters: List<ScrapedChapter>, range: IntRange) {
+        if (range.isEmpty() || range.first < 1 || range.last > chapters.size || range.last - range.first >= book.offlineLimit) return
+        val targetChaps = chapters.subList(range.first - 1, range.last).toList()
+        val unit = if (book.isComic) "话" else "章"
+        val title = "${book.title} · 第${range.first}–${range.last}$unit"
         if (book.isComic) {
-            val targetChaps = chapters.take(15)
             taskManager.enqueue(
-                title = "下载漫画《${book.title}》(${targetChaps.size} 话)",
+                title = "下载漫画《$title》(${targetChaps.size} 话)",
                 kind = TaskKind.IMPORT_LIBRARY,
                 initialDetail = "正在抓取漫画图片并打包 .cbz"
             ) { reporter ->
                 val id = UUID.randomUUID().toString()
                 val outFile = File(libraryManager.libraryDir, "$id.cbz")
-                scraper.downloadComicToCbz(book.title, targetChaps, outFile, book.sourceRule) { done, total, detail ->
+                scraper.downloadComicToCbz(title, targetChaps, outFile, book.sourceRule) { done, total, detail ->
                     reporter.update(done.toFloat() / total.coerceAtLeast(1), detail)
                 }.getOrThrow()
                 val entity = libraryManager.registerLocalFile(
                     file = outFile,
-                    title = book.title,
+                    title = title,
                     mediaType = MediaType.COMIC,
                     folderTag = "漫画订阅",
                     id = id
                 )
                 withContext(Dispatchers.Main) { onBookDownloaded(entity) }
-                "已打包漫画《${book.title}》(.cbz) 存入书库"
+                "已打包漫画《$title》(.cbz) 存入书库"
             }
             Toast.makeText(context, "已加入后台漫画打包任务，可自由切页", Toast.LENGTH_SHORT).show()
         } else {
-            val targetChaps = chapters.take(80)
             taskManager.enqueue(
-                title = "缓存小说《${book.title}》(${targetChaps.size} 章)",
+                title = "缓存小说《$title》(${targetChaps.size} 章)",
                 kind = TaskKind.IMPORT_LIBRARY,
                 initialDetail = "正在抓取正文生成本地 TXT"
             ) { reporter ->
                 val id = UUID.randomUUID().toString()
                 val outFile = File(libraryManager.libraryDir, "$id.txt")
-                scraper.downloadBookToTxt(book.title, targetChaps, outFile, book.sourceRule) { done, total, current ->
+                scraper.downloadBookToTxt(title, targetChaps, outFile, book.sourceRule) { done, total, current ->
                     reporter.update(done.toFloat() / total.coerceAtLeast(1), "$done/$total · $current")
                 }.getOrThrow()
                 val entity = libraryManager.registerLocalFile(
                     file = outFile,
-                    title = book.title,
+                    title = title,
                     mediaType = MediaType.TEXT,
                     folderTag = "网文下载",
                     id = id
                 )
                 withContext(Dispatchers.Main) { onBookDownloaded(entity) }
-                "已缓存小说《${book.title}》存入书库"
+                "已缓存小说《$title》存入书库"
             }
             Toast.makeText(context, "已加入后台小说缓存任务，可自由切页", Toast.LENGTH_SHORT).show()
         }
@@ -465,58 +501,76 @@ fun WebNovelScreen(
     if (activeChapterIdx >= 0 && activeBook != null) {
         val currentChap = catalog.getOrNull(activeChapterIdx)
         val book = activeBook!!
-        val isMangaDexBook = book.bookUrl.contains("api.mangadex.org", ignoreCase = true) ||
-            currentChap?.url?.contains("api.mangadex.org", ignoreCase = true) == true
-        if (book.isComic || chapterMedia?.isComic == true) {
-            val loader = remember(book.sourceRule) { scraper.comicImageLoader(context, book.sourceRule) }
-            DisposableEffect(loader) { onDispose { loader.shutdown() } }
-            val readingChapter = activeChapterIdx
-            LaunchedEffect(book.bookUrl, readingChapter, currentChap?.url, activeInitialPageOffset) {
-                if (currentChap == null) return@LaunchedEffect
-                // openChapter has already written the starting offset. Never overwrite a newer chapter.
-                var stored = activeInitialPageOffset
-                trackReaderPosition({ comicPage }) { page ->
-                    if (page != stored && (activeChapterIdx == readingChapter || activeChapterIdx < 0)) {
-                        readingStore.saveProgress(
-                            book, readingChapter, currentChap.title, currentChap.url, catalog.size, page
-                        )
-                        stored = page
+        val request = chapterJob
+        val readingChapter = activeChapterIdx
+        val chapterCount = catalog.size
+        val comic = book.isComic || chapterMedia?.isComic == true
+        val novelScrollState = key(request) { rememberScrollState(activeInitialPageOffset) }
+        val position = remember(request) { mutableIntStateOf(activeInitialPageOffset) }
+        if (chapterMedia != null && currentChap != null) {
+            LaunchedEffect(request) {
+                trackReaderPosition({ if (comic) position.intValue else novelScrollState.value }) { offset ->
+                    withContext(Dispatchers.IO) {
+                        if (chapterJob == request) {
+                            readingStore.saveProgress(book, readingChapter, currentChap.title, currentChap.url, chapterCount, offset)
+                        }
                     }
                 }
             }
-            OnlineComicChapterViewer(
-                loader = loader,
-                bookTitle = book.title,
-                chapterTitle = currentChap?.title ?: "漫画阅读",
-                chapterIndex = activeChapterIdx,
-                totalChapters = catalog.size,
-                initialPageOffset = activeInitialPageOffset,
-                loading = chapterLoading,
-                imageUrls = chapterMedia?.imageUrls.orEmpty(),
-                referer = chapterMedia?.referer ?: currentChap?.url.orEmpty(),
-                isMangaDex = isMangaDexBook,
-                mangaDexQuality = mangaDexQuality,
-                onToggleQuality = {
-                    val nextQ = if (mangaDexQuality == "data") "data-saver" else "data"
-                    mangaDexQuality = nextQ
-                    runCatching { discoveryPrefs.edit().putString("mangadex_quality", nextQ).apply() }
-                    openChapter(activeChapterIdx, initialOffset = comicPage, overrideQuality = nextQ)
-                },
-                onPageChanged = { page -> if (activeChapterIdx == readingChapter) comicPage = page },
-                onOpenToc = { showReaderTocSheet = true },
-                onPrevChapter = { if (activeChapterIdx > 0) openChapter(activeChapterIdx - 1) else Toast.makeText(context, "已是第一话", Toast.LENGTH_SHORT).show() },
-                onNextChapter = { if (activeChapterIdx + 1 < catalog.size) openChapter(activeChapterIdx + 1) else Toast.makeText(context, "已是最新一话", Toast.LENGTH_SHORT).show() },
-                onBack = { chapterJob?.cancel(); activeChapterIdx = -1; chapterMedia = null; showReaderTocSheet = false }
-            )
-        } else {
-            val novelScrollState = rememberScrollState()
-            val novelSwipeAnimX = remember { Animatable(0f) }
-            LaunchedEffect(activeChapterIdx) {
-                novelScrollState.scrollTo(0)
+        }
+        val isMangaDexBook = book.bookUrl.contains("api.mangadex.org", ignoreCase = true) ||
+            currentChap?.url?.contains("api.mangadex.org", ignoreCase = true) == true
+        if (comic) {
+            val loader = remember(book.sourceRule) { scraper.comicImageLoader(context, book.sourceRule) }
+            DisposableEffect(loader) { onDispose { loader.shutdown() } }
+            Box(Modifier.fillMaxSize().navigationBarsPadding().padding(bottom = bottomInset)) {
+                OnlineComicChapterViewer(
+                    loader = loader,
+                    bookTitle = book.title,
+                    chapterTitle = currentChap?.title ?: "漫画阅读",
+                    chapterIndex = activeChapterIdx,
+                    totalChapters = catalog.size,
+                    initialPageOffset = activeInitialPageOffset,
+                    loading = chapterLoading,
+                    error = chapterError,
+                    onRetry = { openChapter(readingChapter, activeInitialPageOffset) },
+                    imageUrls = chapterMedia?.imageUrls.orEmpty(),
+                    referer = chapterMedia?.referer ?: currentChap?.url.orEmpty(),
+                    isMangaDex = isMangaDexBook,
+                    mangaDexQuality = mangaDexQuality,
+                    onToggleQuality = {
+                        val nextQ = if (mangaDexQuality == "data") "data-saver" else "data"
+                        mangaDexQuality = nextQ
+                        runCatching { discoveryPrefs.edit().putString("mangadex_quality", nextQ).apply() }
+                        openChapter(activeChapterIdx, initialOffset = comicPage, overrideQuality = nextQ)
+                    },
+                    onPageChanged = { page ->
+                        if (chapterJob == request) {
+                            position.intValue = page
+                            comicPage = page
+                        }
+                    },
+                    onOpenToc = { showReaderTocSheet = true },
+                    onPrevChapter = {
+                        if (chapterJob == request && activeChapterIdx == readingChapter) {
+                            if (readingChapter > 0) openChapter(readingChapter - 1)
+                            else Toast.makeText(context, "已是第一话", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onNextChapter = {
+                        if (chapterJob == request && activeChapterIdx == readingChapter) {
+                            if (readingChapter < catalog.lastIndex) openChapter(readingChapter + 1)
+                            else Toast.makeText(context, "已是最新一话", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onBack = ::leaveReader
+                )
             }
+        } else {
+            val novelSwipeAnimX = remember(request) { Animatable(0f) }
             SkinBackgroundScaffold(skin = skin, isReadingSurface = true) {
                 androidx.compose.foundation.layout.BoxWithConstraints(
-                    Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()
+                    Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(bottom = bottomInset)
                 ) {
                     val showCatalog = maxWidth >= 780.dp
                     val showResults = maxWidth >= 1050.dp && filteredResults.isNotEmpty()
@@ -559,7 +613,7 @@ fun WebNovelScreen(
                                 LazyColumn(state = toc) {
                                     itemsIndexed(catalog) { idx, chapter ->
                                         Surface(
-                                            onClick = { openChapter(idx) }, shape = RoundedCornerShape(10.dp),
+                                            onClick = { if (idx != activeChapterIdx) openChapter(idx) }, shape = RoundedCornerShape(10.dp),
                                             color = if (idx == activeChapterIdx) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
                                         ) {
                                             Text(chapter.title, Modifier.fillMaxWidth().padding(12.dp),
@@ -571,136 +625,160 @@ fun WebNovelScreen(
                             }
                         }
                         Column(Modifier.weight(1f).fillMaxHeight()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(onClick = { chapterJob?.cancel(); activeChapterIdx = -1; chapterMedia = null; showReaderTocSheet = false }) {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回目录")
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(currentChap?.title ?: book.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${book.title} · 第 ${activeChapterIdx + 1}/${catalog.size.coerceAtLeast(1)} 章 · ${book.sourceName}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        IconButton(onClick = { showNovelTypoBar = !showNovelTypoBar }) {
-                            Icon(Icons.Rounded.TextFields, "字号与行距")
-                        }
-                        if (!showCatalog) IconButton(onClick = { showReaderTocSheet = true }) {
-                            Icon(Icons.AutoMirrored.Rounded.FormatListBulleted, "目录")
-                        }
-                    }
-                    AnimatedVisibility(visible = showNovelTypoBar) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
-                                .padding(horizontal = 16.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text("字号", style = MaterialTheme.typography.labelMedium)
-                            OutlinedButton(
-                                onClick = {
-                                    novelFontSizeSp = (novelFontSizeSp - 1.5f).coerceIn(14f, 28f)
-                                    runCatching { discoveryPrefs.edit().putFloat("online_novel_font_sp", novelFontSizeSp).apply() }
-                                },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                            ) { Text("A-") }
-                            Text("${novelFontSizeSp.toInt()}", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-                            OutlinedButton(
-                                onClick = {
-                                    novelFontSizeSp = (novelFontSizeSp + 1.5f).coerceIn(14f, 28f)
-                                    runCatching { discoveryPrefs.edit().putFloat("online_novel_font_sp", novelFontSizeSp).apply() }
-                                },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                            ) { Text("A+") }
-                            Spacer(Modifier.weight(1f))
-                            val lhLabel = when {
-                                novelLineHeightMult <= 1.55f -> "紧凑"
-                                novelLineHeightMult >= 2.0f -> "舒朗"
-                                else -> "标准"
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                IconButton(onClick = ::leaveReader) {
+                                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回目录")
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(currentChap?.title ?: book.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("${book.title} · 第 ${activeChapterIdx + 1}/${catalog.size.coerceAtLeast(1)} 章 · ${book.sourceName}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                IconButton(onClick = { showNovelTypoBar = !showNovelTypoBar }) {
+                                    Icon(Icons.Rounded.TextFields, "字号与行距")
+                                }
+                                if (!showCatalog) IconButton(onClick = { showReaderTocSheet = true }) {
+                                    Icon(Icons.AutoMirrored.Rounded.FormatListBulleted, "目录")
+                                }
                             }
-                            FilterChip(
-                                selected = true,
-                                onClick = {
-                                    novelLineHeightMult = when {
-                                        novelLineHeightMult <= 1.55f -> 1.75f
-                                        novelLineHeightMult < 2.0f -> 2.05f
-                                        else -> 1.5f
+                            AnimatedVisibility(visible = showNovelTypoBar) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
+                                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text("字号", style = MaterialTheme.typography.labelMedium)
+                                    OutlinedButton(
+                                        onClick = {
+                                            novelFontSizeSp = (novelFontSizeSp - 1.5f).coerceIn(14f, 28f)
+                                            runCatching { discoveryPrefs.edit().putFloat("online_novel_font_sp", novelFontSizeSp).apply() }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                    ) { Text("A-") }
+                                    Text("${novelFontSizeSp.toInt()}", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                                    OutlinedButton(
+                                        onClick = {
+                                            novelFontSizeSp = (novelFontSizeSp + 1.5f).coerceIn(14f, 28f)
+                                            runCatching { discoveryPrefs.edit().putFloat("online_novel_font_sp", novelFontSizeSp).apply() }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                    ) { Text("A+") }
+                                    val lhLabel = when {
+                                        novelLineHeightMult <= 1.55f -> "紧凑"
+                                        novelLineHeightMult >= 2.0f -> "舒朗"
+                                        else -> "标准"
                                     }
-                                    runCatching { discoveryPrefs.edit().putFloat("online_novel_line_height", novelLineHeightMult).apply() }
-                                },
-                                label = { Text("行距：$lhLabel") }
-                            )
-                        }
-                    }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
-                    if (chapterLoading) {
-                        Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator()
-                        }
-                    } else {
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                                .horizontalSwipeWithoutBlockingVerticalScroll(
-                                    activeChapterIdx, catalog.size,
-                                    onSwipeDrag = { dx -> scope.launch { novelSwipeAnimX.snapTo(dx * 0.45f) } },
-                                    onSwipeCancel = { scope.launch { novelSwipeAnimX.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow)) } },
-                                    onSwipeAction = { dir ->
-                                        scope.launch {
-                                            novelSwipeAnimX.animateTo(if (dir > 0) -140f else 140f, tween(80))
-                                            if (dir > 0) {
-                                                if (activeChapterIdx + 1 < catalog.size) openChapter(activeChapterIdx + 1)
-                                                else Toast.makeText(context, "已是最新一章", Toast.LENGTH_SHORT).show()
-                                            } else {
-                                                if (activeChapterIdx > 0) openChapter(activeChapterIdx - 1)
-                                                else Toast.makeText(context, "已是第一章", Toast.LENGTH_SHORT).show()
+                                    FilterChip(
+                                        selected = true,
+                                        onClick = {
+                                            novelLineHeightMult = when {
+                                                novelLineHeightMult <= 1.55f -> 1.75f
+                                                novelLineHeightMult < 2.0f -> 2.05f
+                                                else -> 1.5f
                                             }
-                                            novelSwipeAnimX.snapTo(0f)
-                                        }
-                                    }
-                                )
-                                .graphicsLayer { translationX = novelSwipeAnimX.value }
-                                .verticalScroll(novelScrollState)
-                                .padding(horizontal = if (showCatalog) 28.dp else if (isExpandedScreen) 52.dp else 22.dp, vertical = 20.dp)
-                        ) {
-                            Text(
-                                text = chapterMedia?.text.orEmpty().ifBlank { "（本章正文为空，可切换书源重试）" },
-                                fontSize = novelFontSizeSp.sp,
-                                lineHeight = (novelFontSizeSp * novelLineHeightMult).sp,
-                                color = MaterialTheme.colorScheme.onBackground
-                            )
-                            Spacer(Modifier.height(28.dp))
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                OutlinedButton(enabled = activeChapterIdx > 0, onClick = { openChapter(activeChapterIdx - 1) }) { Text("← 上一章") }
-                                if (!showCatalog) TextButton(onClick = { showReaderTocSheet = true }) { Text("目录 (${activeChapterIdx + 1}/${catalog.size})") }
-                                Button(enabled = activeChapterIdx + 1 < catalog.size, onClick = { openChapter(activeChapterIdx + 1) }) { Text("下一章 →") }
+                                            runCatching { discoveryPrefs.edit().putFloat("online_novel_line_height", novelLineHeightMult).apply() }
+                                        },
+                                        label = { Text("行距：$lhLabel") }
+                                    )
+                                }
                             }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                            if (chapterLoading) {
+                                Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                    CircularProgressIndicator()
+                                }
+                            } else if (chapterError != null) {
+                                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("本章加载失败", style = MaterialTheme.typography.titleMedium)
+                                    Text(chapterError.orEmpty(), color = MaterialTheme.colorScheme.error)
+                                    Button(onClick = { openChapter(readingChapter, activeInitialPageOffset) }) { Text("重试") }
+                                }
+                            } else {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                        .horizontalSwipeWithoutBlockingVerticalScroll(
+                                            activeChapterIdx, catalog.size,
+                                            onSwipeDrag = { dx -> scope.launch { novelSwipeAnimX.snapTo(dx * 0.45f) } },
+                                            onSwipeCancel = { scope.launch { novelSwipeAnimX.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow)) } },
+                                            onSwipeAction = { dir ->
+                                                scope.launch {
+                                                    novelSwipeAnimX.animateTo(if (dir > 0) -140f else 140f, tween(80))
+                                                    if (chapterJob != request || activeChapterIdx != readingChapter) return@launch
+                                                    if (dir > 0) {
+                                                        if (activeChapterIdx + 1 < catalog.size) openChapter(activeChapterIdx + 1)
+                                                        else Toast.makeText(context, "已是最新一章", Toast.LENGTH_SHORT).show()
+                                                    } else {
+                                                        if (activeChapterIdx > 0) openChapter(activeChapterIdx - 1)
+                                                        else Toast.makeText(context, "已是第一章", Toast.LENGTH_SHORT).show()
+                                                    }
+                                                    novelSwipeAnimX.snapTo(0f)
+                                                }
+                                            }
+                                        )
+                                        .graphicsLayer { translationX = novelSwipeAnimX.value }
+                                        .verticalScroll(novelScrollState)
+                                        .padding(horizontal = if (showCatalog) 28.dp else if (isExpandedScreen) 52.dp else 22.dp, vertical = 20.dp)
+                                ) {
+                                    Text(
+                                        text = chapterMedia?.text.orEmpty().ifBlank { "（本章正文为空，可切换书源重试）" },
+                                        fontSize = novelFontSizeSp.sp,
+                                        lineHeight = (novelFontSizeSp * novelLineHeightMult).sp,
+                                        color = MaterialTheme.colorScheme.onBackground
+                                    )
+                                    Spacer(Modifier.height(28.dp))
+                                }
+                            }
+                            ChapterControls(
+                                comic = false, index = readingChapter, count = chapterCount,
+                                onPrevious = { openChapter(readingChapter - 1) },
+                                onCatalog = { showReaderTocSheet = true },
+                                onNext = { openChapter(readingChapter + 1) }
+                            )
                         }
                     }
                 }
             }
-                    }
-                }
+        }
+        var showReaderRange by remember(request) { mutableStateOf(false) }
+        if (showReaderRange) {
+            OfflineRangeDialog(book, catalog, readingChapter + 1,
+                onDismiss = { showReaderRange = false },
+                onConfirm = { range ->
+                    showReaderRange = false
+                    enqueueDownloadBook(book, catalog, range)
+                })
         }
         if (showReaderTocSheet) {
             ModalBottomSheet(onDismissRequest = { showReaderTocSheet = false }) {
                 Column(modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp)) {
-                    Text("${book.title} · 目录 (${catalog.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("${book.title} · 目录 (${catalog.size})", Modifier.weight(1f),
+                            style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        TextButton(onClick = { showReaderTocSheet = false; showReaderRange = true }) {
+                            Text("离线保存")
+                        }
+                    }
                     Spacer(Modifier.height(8.dp))
-                    LazyColumn(modifier = Modifier.height(420.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    LazyColumn(state = rememberLazyListState(activeChapterIdx.coerceAtLeast(0)), modifier = Modifier.height(420.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         itemsIndexed(catalog) { idx, chap ->
                             val isCurrent = idx == activeChapterIdx
                             Surface(
-                                onClick = { showReaderTocSheet = false; openChapter(idx) },
+                                onClick = { showReaderTocSheet = false; if (!isCurrent) openChapter(idx) },
                                 shape = RoundedCornerShape(10.dp),
                                 color = if (isCurrent) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else Color.Transparent,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text(
-                                    text = chap.title,
+                                    text = "${idx + 1} · ${chap.title}",
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
                                     color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
@@ -717,208 +795,114 @@ fun WebNovelScreen(
         return
     }
 
-    // === Main Tablet-Adaptive Discovery Hub (Novels + Comics Unified) ===
     SkinBackgroundScaffold(skin = skin) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .padding(bottom = if (isPrimaryTab && !isExpandedScreen) 84.dp else 0.dp)
+        androidx.compose.foundation.layout.BoxWithConstraints(
+            Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(bottom = bottomInset)
         ) {
-            // 1. Clean Discovery Header + Novel/Comic Segmented Toggle + Legado Importer
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = if (isExpandedScreen) 24.dp else 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                if (!isPrimaryTab) {
-                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回") }
-                }
-
-                // Segmented Mode Pill: 小说 vs 漫画
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outline)
-                ) {
-                    Row(modifier = Modifier.padding(3.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        DiscoveryModePill(
-                            label = "小说 ($novelCount)",
-                            selected = activeSourceType == BookSourceEntity.SOURCE_TYPE_NOVEL,
-                            onClick = {
-                                if (activeSourceType != BookSourceEntity.SOURCE_TYPE_NOVEL) {
-                                    activeSourceType = BookSourceEntity.SOURCE_TYPE_NOVEL
-                                    searchResults = emptyList()
-                                    activeBook = null
-                                }
-                            }
-                        )
-                        DiscoveryModePill(
-                            label = "漫画 ($comicCount)",
-                            selected = activeSourceType == BookSourceEntity.SOURCE_TYPE_COMIC,
-                            onClick = {
-                                if (activeSourceType != BookSourceEntity.SOURCE_TYPE_COMIC) {
-                                    activeSourceType = BookSourceEntity.SOURCE_TYPE_COMIC
-                                    searchResults = emptyList()
-                                    activeBook = null
-                                }
-                            }
-                        )
-                    }
-                }
-
-                Spacer(Modifier.weight(1f))
-
-                Surface(
-                    onClick = { showImportLegadoSheet = true },
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.primary
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp)
-                    ) {
-                        Icon(Icons.Rounded.CloudDownload, null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("导入书源", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-
-                Surface(
-                    onClick = { showSourcesSheet = true },
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outline),
-                    modifier = Modifier.size(38.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(Icons.Rounded.Storage, "管理书源仓库", modifier = Modifier.size(18.dp))
-                    }
-                }
-            }
-
-            // 2. Adaptive Layout: Tablet Master-Detail Two-Pane OR Phone Single-Pane
-            if (isExpandedScreen) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(horizontal = 24.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(18.dp)
-                ) {
-                    // Left Master Pane (Search + Results)
+            val split = isExpandedScreen && maxWidth >= 740.dp
+            val selected = activeBook
+            val comic = activeSourceType == BookSourceEntity.SOURCE_TYPE_COMIC
+            Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (split || selected == null) {
                     Column(
-                        modifier = Modifier.fillMaxWidth(0.4f).fillMaxHeight(),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        Modifier.fillMaxWidth(if (split) 0.44f else 1f).fillMaxHeight().padding(horizontal = 12.dp)
                     ) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            if (!isPrimaryTab) {
+                                IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回") }
+                            }
+                            DiscoveryModePill("小说", !comic) { changeType(BookSourceEntity.SOURCE_TYPE_NOVEL) }
+                            DiscoveryModePill("漫画", comic) { changeType(BookSourceEntity.SOURCE_TYPE_COMIC) }
+                            Spacer(Modifier.weight(1f))
+                            IconButton(onClick = { showImportLegadoSheet = true }) {
+                                Icon(Icons.Rounded.CloudDownload, "导入书源")
+                            }
+                            IconButton(onClick = { showSourcesSheet = true }) {
+                                Icon(Icons.Rounded.Storage, "管理书源")
+                            }
+                        }
                         DiscoverySearchBox(
                             value = keywordOrUrl,
-                            onValueChange = { keywordOrUrl = it },
-                            placeholder = if (activeSourceType == BookSourceEntity.SOURCE_TYPE_COMIC)
-                                "搜索全网漫画名，或粘贴目录链接…" else "搜索全网小说名、作者，或粘贴链接…",
+                            onValueChange = {
+                                keywordOrUrl = it
+                                if (it.trim() != searchQuery) clearSearch()
+                            },
+                            placeholder = if (comic) "漫画名或作品链接" else "书名、作者或作品链接",
                             searching = searching,
                             onSearch = { triggerSearch() }
                         )
-                        val quickKeywords = if (activeSourceType == BookSourceEntity.SOURCE_TYPE_COMIC) {
-                            BuiltinBookSources.COMIC_TEST_KEYWORDS
-                        } else {
-                            BuiltinBookSources.NOVEL_TEST_KEYWORDS
-                        }
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(quickKeywords) { kw ->
-                                FilterChip(
-                                    selected = keywordOrUrl.equals(kw, ignoreCase = true),
-                                    onClick = { triggerSearch(kw) },
-                                    label = { Text(kw, style = MaterialTheme.typography.labelSmall) }
-                                )
-                            }
-                        }
-                        Text(statusMsg, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
-
-                        if (trackingRecordsOfType.isNotEmpty()) {
-                            OnlineTrackingStrip(
-                                records = trackingRecordsOfType,
-                                updates = chapterUpdates,
-                                lang = mangaDexLang,
-                                checking = checkingUpdates,
-                                onCheck = ::checkSubscriptions,
-                                onResume = { rec ->
-                                    val src = savedSources.firstOrNull { it.id == rec.sourceId }
-                                    openBookDetail(rec.toSearchResult(src), autoResumeRecord = rec)
-                                },
-                                onRemove = { rec -> readingStore.remove(rec.key) }
-                            )
-                        }
-
-                        if (resultSourceCounts.size > 1) {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        LazyColumn(
+                            state = resultsState, modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            if (searchQuery.isNotEmpty()) {
                                 item {
-                                    FilterChip(selected = filterSourceName == null, onClick = { filterSourceName = null }, label = { Text("全部 (${searchResults.size})") })
+                                    SearchFeedback(
+                                        searchQuery, searching, searchReport, sourceTotal, searchError,
+                                        onRetry = { triggerSearch(searchQuery, searchSourceId) },
+                                        onClose = { clearSearch() },
+                                        onSources = { showSourcesSheet = true }
+                                    )
                                 }
-                                items(resultSourceCounts.entries.toList(), key = { it.key }) { (srcName, cnt) ->
-                                    FilterChip(selected = filterSourceName == srcName, onClick = { filterSourceName = if (filterSourceName == srcName) null else srcName }, label = { Text("$srcName $cnt") })
+                                if (resultSourceCounts.size > 1) {
+                                    item {
+                                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            item {
+                                                FilterChip(selected = filterSourceName == null, onClick = { filterSourceName = null },
+                                                    label = { Text("全部 ${searchResults.size}") })
+                                            }
+                                            items(resultSourceCounts.entries.toList()) { (name, count) ->
+                                                FilterChip(selected = filterSourceName == name,
+                                                    onClick = { filterSourceName = if (filterSourceName == name) null else name },
+                                                    label = { Text("${name.substringBefore("（")} $count") })
+                                            }
+                                        }
+                                    }
+                                }
+                                items(filteredResults, key = { "${it.sourceId.length}:${it.sourceId}${it.bookUrl}" }) { book ->
+                                    DiscoveryResultCard(book,
+                                        selected = selected != null && selected.bookUrl == book.bookUrl && selected.sourceId == book.sourceId,
+                                        onClick = { openBookDetail(book) })
                                 }
                             }
-                        }
-
-                        if (filteredResults.isEmpty() && !searching) {
-                            DiscoveryEmptyCard(
-                                isComic = activeSourceType == BookSourceEntity.SOURCE_TYPE_COMIC,
-                                sourceCount = enabledSourcesOfType.size,
-                                onImportLegado = { showImportLegadoSheet = true }
-                            )
-                        } else {
-                            LazyColumn(
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                                contentPadding = PaddingValues(bottom = 24.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                items(filteredResults, key = { "${it.sourceId}_${it.bookUrl}" }) { book ->
-                                    DiscoveryResultCard(
-                                        book = book,
-                                        selected = activeBook?.bookUrl == book.bookUrl,
-                                        onClick = { openBookDetail(book) }
+                            if (searchQuery.isEmpty() || (!searching && searchResults.isEmpty())) {
+                                if (trackingRecordsOfType.isNotEmpty()) {
+                                    item {
+                                        OnlineTrackingStrip(
+                                            trackingRecordsOfType, chapterUpdates, mangaDexLang, checkingUpdates,
+                                            onCheck = ::checkSubscriptions,
+                                            onResume = { rec ->
+                                                val src = savedSources.firstOrNull { it.id == rec.sourceId }
+                                                openBookDetail(rec.toSearchResult(src), rec)
+                                            },
+                                            onRemove = { rec -> scope.launch(Dispatchers.IO) { readingStore.remove(rec.key) } }
+                                        )
+                                    }
+                                }
+                                item {
+                                    DiscoveryRecommendations(
+                                        comic, enabledSourcesOfType, onSearch = ::triggerSearch,
+                                        onManage = { showSourcesSheet = true },
+                                        onImport = { showImportLegadoSheet = true }
                                     )
                                 }
                             }
                         }
                     }
-
-                    // Right Detail Pane (Selected Book / Comic Detail + 2-Column Chapter Grid)
-                    Surface(
-                        shape = RoundedCornerShape(22.dp),
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-                        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outline),
-                        modifier = Modifier.weight(1f).fillMaxHeight()
-                    ) {
-                        val selected = activeBook
-                        if (selected == null) {
-                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Icon(
-                                        if (activeSourceType == BookSourceEntity.SOURCE_TYPE_COMIC) Icons.Rounded.Collections else Icons.AutoMirrored.Rounded.MenuBook,
-                                        null,
-                                        tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
-                                        modifier = Modifier.size(48.dp)
-                                    )
-                                    Text("在左侧搜索并选择作品以查看目录与在线阅读", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    Text("支持导入 Legado (阅读 3.0) 小说源与漫画源 JSON 链接", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                            }
-                        } else {
-                            val activeRecord = readingRecords.firstOrNull {
-                                it.key == OnlineReadingStore.buildKey(selected.sourceId, selected.bookUrl) ||
-                                    it.bookUrl == selected.bookUrl
-                            }
+                }
+                if (selected != null) {
+                    val record = remember(readingRecords, selected) { readingStore.find(selected.sourceId, selected.bookUrl) }
+                    Surface(Modifier.weight(1f).fillMaxHeight(), shape = RoundedCornerShape(18.dp)) {
+                        key(selected.sourceId, selected.bookUrl, mangaDexLang) {
                             DiscoveryDetailPane(
                                 book = selected,
                                 catalog = catalog,
                                 loading = catalogLoading,
-                                columns = 2,
-                                showBackButton = false,
-                                savedRecord = activeRecord,
+                                columns = if (split) 2 else 1,
+                                message = catalogMessage,
+                                onRetry = { openBookDetail(selected) },
+                                savedRecord = record,
                                 mangaDexLang = mangaDexLang,
                                 onSelectMangaDexLang = { lang ->
                                     mangaDexLang = lang
@@ -926,128 +910,26 @@ fun WebNovelScreen(
                                     openBookDetail(selected, overrideLang = lang)
                                 },
                                 onToggleFavorite = { toggleSubscription(selected) },
-                                pendingUpdates = activeRecord?.let { chapterUpdates[OnlineChapterCache.updateKey(it.key, mangaDexLang)]?.pending } ?: 0,
-                                onCacheLatest = activeRecord?.takeIf { it.isFavorite }?.let { record ->
-                                    { cacheLatest(selected, catalog, record) }
+                                pendingUpdates = record?.let { chapterUpdates[OnlineChapterCache.updateKey(it.key, mangaDexLang)]?.pending } ?: 0,
+                                onCacheLatest = record?.takeIf { it.isFavorite }?.let { rec ->
+                                    { cacheLatest(selected, catalog, rec) }
                                 },
-                                onBack = {},
+                                onBack = ::leaveBook,
                                 onOpenChapter = { idx ->
-                                    val offset = if (activeRecord != null && activeRecord.lastChapterIndex == idx) activeRecord.lastOffset else 0
-                                    openChapter(idx, initialOffset = offset)
+                                    val offset = record?.takeIf { it.lastChapterUrl == catalog.getOrNull(idx)?.url }?.lastOffset ?: 0
+                                    openChapter(idx, offset)
                                 },
-                                onDownloadAll = { enqueueDownloadBook(selected, catalog) }
+                                onDownload = { range -> enqueueDownloadBook(selected, catalog, range) }
                             )
                         }
                     }
-                }
-            } else {
-                // Phone Single-Pane Mode
-                val selected = activeBook
-                if (selected != null) {
-                    val activeRecord = readingRecords.firstOrNull {
-                        it.key == OnlineReadingStore.buildKey(selected.sourceId, selected.bookUrl) ||
-                            it.bookUrl == selected.bookUrl
-                    }
-                    DiscoveryDetailPane(
-                        book = selected,
-                        catalog = catalog,
-                        loading = catalogLoading,
-                        columns = 1,
-                        showBackButton = true,
-                        savedRecord = activeRecord,
-                        mangaDexLang = mangaDexLang,
-                        onSelectMangaDexLang = { lang ->
-                            mangaDexLang = lang
-                            runCatching { discoveryPrefs.edit().putString("mangadex_lang", lang).apply() }
-                            openBookDetail(selected, overrideLang = lang)
-                        },
-                        onToggleFavorite = { toggleSubscription(selected) },
-                        pendingUpdates = activeRecord?.let { chapterUpdates[OnlineChapterCache.updateKey(it.key, mangaDexLang)]?.pending } ?: 0,
-                        onCacheLatest = activeRecord?.takeIf { it.isFavorite }?.let { record ->
-                            { cacheLatest(selected, catalog, record) }
-                        },
-                        onBack = { activeBook = null; catalog = emptyList() },
-                        onOpenChapter = { idx ->
-                            val offset = if (activeRecord != null && activeRecord.lastChapterIndex == idx) activeRecord.lastOffset else 0
-                            openChapter(idx, initialOffset = offset)
-                        },
-                        onDownloadAll = { enqueueDownloadBook(selected, catalog) }
-                    )
-                } else {
-                    Column(
-                        modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        DiscoverySearchBox(
-                            value = keywordOrUrl,
-                            onValueChange = { keywordOrUrl = it },
-                            placeholder = if (activeSourceType == BookSourceEntity.SOURCE_TYPE_COMIC)
-                                "搜索全网漫画名，或粘贴目录链接…" else "搜索全网小说名、作者，或粘贴链接…",
-                            searching = searching,
-                            onSearch = { triggerSearch() }
-                        )
-                        val quickPhoneKeywords = if (activeSourceType == BookSourceEntity.SOURCE_TYPE_COMIC) {
-                            BuiltinBookSources.COMIC_TEST_KEYWORDS
-                        } else {
-                            BuiltinBookSources.NOVEL_TEST_KEYWORDS
-                        }
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(quickPhoneKeywords) { kw ->
-                                FilterChip(
-                                    selected = keywordOrUrl.equals(kw, ignoreCase = true),
-                                    onClick = { triggerSearch(kw) },
-                                    label = { Text(kw, style = MaterialTheme.typography.labelSmall) }
-                                )
-                            }
-                        }
-                        Text(statusMsg, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-
-                        if (trackingRecordsOfType.isNotEmpty()) {
-                            OnlineTrackingStrip(
-                                records = trackingRecordsOfType,
-                                updates = chapterUpdates,
-                                lang = mangaDexLang,
-                                checking = checkingUpdates,
-                                onCheck = ::checkSubscriptions,
-                                onResume = { rec ->
-                                    val src = savedSources.firstOrNull { it.id == rec.sourceId }
-                                    openBookDetail(rec.toSearchResult(src), autoResumeRecord = rec)
-                                },
-                                onRemove = { rec -> readingStore.remove(rec.key) }
-                            )
-                        }
-
-                        if (resultSourceCounts.size > 1) {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                item {
-                                    FilterChip(selected = filterSourceName == null, onClick = { filterSourceName = null }, label = { Text("全部 (${searchResults.size})") })
-                                }
-                                items(resultSourceCounts.entries.toList(), key = { it.key }) { (srcName, cnt) ->
-                                    FilterChip(selected = filterSourceName == srcName, onClick = { filterSourceName = if (filterSourceName == srcName) null else srcName }, label = { Text("$srcName $cnt") })
-                                }
-                            }
-                        }
-
-                        if (filteredResults.isEmpty() && !searching) {
-                            DiscoveryEmptyCard(
-                                isComic = activeSourceType == BookSourceEntity.SOURCE_TYPE_COMIC,
-                                sourceCount = enabledSourcesOfType.size,
-                                onImportLegado = { showImportLegadoSheet = true }
-                            )
-                        } else {
-                            LazyColumn(
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                                contentPadding = PaddingValues(bottom = 24.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                items(filteredResults, key = { "${it.sourceId}_${it.bookUrl}" }) { book ->
-                                    DiscoveryResultCard(
-                                        book = book,
-                                        selected = false,
-                                        onClick = { openBookDetail(book) }
-                                    )
-                                }
-                            }
+                } else if (split) {
+                    Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Icon(if (comic) Icons.Rounded.Collections else Icons.AutoMirrored.Rounded.MenuBook,
+                                null, Modifier.size(48.dp), tint = MaterialTheme.colorScheme.primary)
+                            Text("选择作品查看目录", style = MaterialTheme.typography.titleMedium)
+                            Text("支持在线阅读、追更和离线保存", style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
@@ -1204,7 +1086,7 @@ fun WebNovelScreen(
 
     // === Modal Sheet 2: Source Warehouse Manager ===
     if (showSourcesSheet) {
-        var sourceFilterType by remember { mutableStateOf<Int?>(null) }
+        var sourceFilterType by remember { mutableStateOf<Int?>(activeSourceType) }
         var sourceQuery by remember { mutableStateOf("") }
         val visibleSources = remember(savedSources, sourceFilterType, sourceQuery) {
             val kw = sourceQuery.trim().lowercase()
@@ -1223,13 +1105,9 @@ fun WebNovelScreen(
                     .padding(horizontal = 18.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("书源仓库 (${savedSources.size})", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(Modifier.fillMaxWidth()) {
+                    Text("书源仓库", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         TextButton(onClick = {
                             scope.launch {
                                 val builtins = BuiltinBookSources.all()
@@ -1250,7 +1128,7 @@ fun WebNovelScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     FilterChip(selected = sourceFilterType == null, onClick = { sourceFilterType = null }, label = { Text("全部 ${savedSources.size}") })
                     FilterChip(selected = sourceFilterType == BookSourceEntity.SOURCE_TYPE_NOVEL, onClick = { sourceFilterType = BookSourceEntity.SOURCE_TYPE_NOVEL }, label = { Text("小说 $novelCount") })
                     FilterChip(selected = sourceFilterType == BookSourceEntity.SOURCE_TYPE_COMIC, onClick = { sourceFilterType = BookSourceEntity.SOURCE_TYPE_COMIC }, label = { Text("漫画 $comicCount") })

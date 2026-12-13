@@ -45,7 +45,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, quote_plus, unquote, urljoin, urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, getproxies, proxy_bypass
 from xml.dom import Node, minidom
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, is_zipfile
 from pc_legado_runtime import run_script
@@ -101,6 +101,40 @@ class WebDownloadTooLarge(ValueError):
     pass
 
 
+class WebRateLimited(ValueError):
+    pass
+
+
+class _WikiThrottle:
+    """Space requests across reading, health checks and subscription workers."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.next_request = self.cooldown = 0
+
+    def wait(self, deadline):
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                if now < self.cooldown:
+                    raise WebRateLimited(f"维基文库请求过于频繁，请在 {math.ceil(self.cooldown - now)} 秒后重试。")
+                if now >= self.next_request:
+                    self.next_request = now + 1.5
+                    return
+                if self.next_request >= deadline:
+                    raise WebRateLimited("维基文库请求较多，请稍后重试。")
+                delay = self.next_request - now
+            time.sleep(delay)
+
+    def pause(self, retry_after):
+        seconds = min(int(retry_after), 3600) if re.fullmatch(r"[0-9]{1,8}", retry_after or "") else 60
+        with self.lock:
+            self.cooldown = max(self.cooldown, time.monotonic() + max(1, seconds))
+        raise WebRateLimited(f"维基文库限制了访问频率（HTTP 429），请在 {max(1, seconds)} 秒后重试。")
+
+
+_WIKI_THROTTLE = _WikiThrottle()
+
+
 class _WebConnectTimeout(TimeoutError):
     pass
 
@@ -140,6 +174,27 @@ def _web_headers(headers):
             and all(32 <= ord(char) <= 255 and ord(char) != 127 for char in value)}
 
 
+_BUILTIN_TLS_HOSTS = frozenset({
+    "zh.wikisource.org", "www.peppercarrot.com", "api.mangadex.org", "uploads.mangadex.org",
+    "book.zongheng.com", "search.zongheng.com", "book.sfacg.com", "s.sfacg.com", "www.jjwxc.net"
+})
+
+
+def _builtin_proxy(origin):
+    # Only the local user's configured loopback proxy, never a proxy supplied in a book rule.
+    scheme, host, port = origin
+    if scheme != "https" or port != 443 or host not in _BUILTIN_TLS_HOSTS:
+        return None
+    try:
+        proxy = urlsplit(getproxies().get("https", ""))
+        if (proxy.scheme == "http" and proxy.hostname in {"localhost", "127.0.0.1", "::1"}
+                and proxy.port and proxy.username is None and not proxy_bypass(host)):
+            return ("127.0.0.1" if proxy.hostname == "localhost" else proxy.hostname, proxy.port)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def _public_fetch(url, deadline, limit, *, method="GET", body=None, headers=None, reporter=None, connect_timeout=None, cookies=None):
     """Resolve and validate each hop, then connect to the checked socket address."""
     global _TLS_CONTEXT
@@ -150,6 +205,8 @@ def _public_fetch(url, deadline, limit, *, method="GET", body=None, headers=None
             reporter.check_cancelled()
         parsed, origin = _http_url(url)
         scheme, host, port = origin
+        if host == "zh.wikisource.org":
+            _WIKI_THROTTLE.wait(deadline)
         try:
             addresses = facade_attr("pc_engines", "_public_addresses", _public_addresses)(host, port)
         except OSError as exc:
@@ -175,10 +232,16 @@ def _public_fetch(url, deadline, limit, *, method="GET", body=None, headers=None
         if scheme == "https":
             if _TLS_CONTEXT is None:
                 _TLS_CONTEXT = ssl.create_default_context()
-            connection = facade_attr("pc_engines", "HTTPSConnection", HTTPSConnection)(host, port, timeout=_remaining_web_time(deadline), context=_TLS_CONTEXT)
+            proxy = _builtin_proxy(origin)
+            connection = facade_attr("pc_engines", "HTTPSConnection", HTTPSConnection)(
+                *(proxy or (host, port)), timeout=_remaining_web_time(connect_deadline), context=_TLS_CONTEXT)
+            if proxy:
+                connection.set_tunnel(host, port)
+            else:
+                connection._create_connection = connect_checked
         else:
             connection = HTTPConnection(host, port, timeout=_remaining_web_time(deadline))
-        connection._create_connection = connect_checked
+            connection._create_connection = connect_checked
         target = urlunsplit(("", "", quote(parsed.path or "/", safe="/%:@!$&'()*+,;=~"),
                              quote(parsed.query, safe="/%?:@!$&'()*+,;=~[]"), ""))
         try:
@@ -210,6 +273,10 @@ def _public_fetch(url, deadline, limit, *, method="GET", body=None, headers=None
                                    if key in {"user-agent", "accept-encoding", "accept", "referer"}}
                     url = next_url
                     continue
+                if response.status == 429 and host == "zh.wikisource.org":
+                    _WIKI_THROTTLE.pause(response.headers.get("Retry-After"))
+                if response.status == 405 and host == "book.zongheng.com":
+                    raise ValueError("纵横中文网拒绝了本次访问（HTTP 405），请稍后重试或在官网阅读。")
                 if not 200 <= response.status < 300:
                     raise URLError(f"Remote HTTP status {response.status}")
                 encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
@@ -880,7 +947,7 @@ def _legado_rule(context, rule, deadline, *, nodes=False, default="text"):
     return []
 
 
-_BUILTIN_HEADER = '{"User-Agent":"MyReader/2.6 (https://myreader.local; open-source reader)"}'
+_BUILTIN_HEADER = '{"User-Agent":"MyReader/4.1 (https://github.com/PushTracer/MyReader; Windows reader)"}'
 _CHROME_HEADER = json.dumps({"User-Agent": _CHROME_USER_AGENT})
 _ZONGHENG_BOOK = "https://book.zongheng.com"
 _MANGADEX_API = "https://api.mangadex.org"
@@ -888,6 +955,24 @@ _MANGADEX_SITE = "https://mangadex.org/"
 _MANGADEX_LANGUAGES = {"zh": "简中", "zh-hk": "繁中", "en": "EN", "ja": "日文"}
 _MANGADEX_ID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 _ZONGHENG_VIP = "该章节为官网 VIP 付费章节，请前往官网订阅或选择免费试读章节。"
+_ZONGHENG_APP = "该章节需在纵横中文网官方客户端阅读，请前往官网查看。"
+_WIKI_CLASSICS = {
+    "西游记": "西遊記", "三国演义": "三國演義", "红楼梦": "紅樓夢",
+    "水浒传": "水滸傳_(120回本)",
+}
+_PEPPER_CATALOG = "https://www.peppercarrot.com/cn/webcomics/peppercarrot.html"
+_PEPPER_TITLE = "小辣椒与胡萝卜"
+
+
+def downloadable_text(content):
+    text = content.strip()
+    if not text:
+        raise ValueError("未获取到正文，请检查章节是否可公开阅读。")
+    if text in (_ZONGHENG_VIP, _ZONGHENG_APP):
+        raise ValueError(text)
+    return text
+
+
 _JJWXC_NOISE = re.compile(r"\[\s*(?:添加书签|推荐给朋友|投诉)\s*\]|displayyrt\([^)\n]*\)\s*;?")
 _WIKI_SEARCH_URL = "/w/index.php?search={{key}}&title=Special:%E6%90%9C%E7%B4%A2&fulltext=1"
 _WIKI_SEARCH_RULE = {
@@ -970,7 +1055,7 @@ BUILTIN_LEGADO_SOURCES = (
         "bookSourceGroup": "内置推荐 · 全彩中文漫画",
         "bookSourceType": 2,
         "header": _BUILTIN_HEADER,
-        "searchUrl": "/cn/webcomics/index.html",
+        "searchUrl": "/cn/webcomics/peppercarrot.html",
         "ruleSearch": dict(_PEPPERCARROT_SEARCH_RULE),
         "ruleToc": {"chapterList": "self", "chapterName": "本话全彩漫画", "chapterUrl": ""},
         "ruleContent": {"content": "div.webcomic-page img@src"},
@@ -1055,7 +1140,7 @@ atexit.register(_REGEX_WORKER.close)
 
 
 class PcWebNovelScraper:
-    TIMEOUT = 8
+    TIMEOUT = 15
     LINK_PATTERN = r'<a[^>]+href=["\x27](?P<url>[^"\x27]+)["\x27][^>]*>(?P<title>.*?)</a>'
     SOURCE_FIELDS = ("name", "baseUrl", "searchUrlTemplate", "resultPattern", "chapterPattern", "contentPattern")
 
@@ -1175,7 +1260,7 @@ class PcWebNovelScraper:
                 content, re.I):
             content = _ZONGHENG_VIP
         elif _select_nodes([doc], ".reader-end.reader-app-download", False):
-            content = "该章节需在纵横中文网官方客户端阅读，请前往官网查看。"
+            content = _ZONGHENG_APP
         return {"content": content, "images": [], "referer": base, "sourceType": 0}
 
     @staticmethod
@@ -1322,6 +1407,14 @@ class PcWebNovelScraper:
     @classmethod
     def _search_source(cls, query, source, deadline):
         native = cls._native_source(source)
+        if source.get("id") == "builtin_novel_wikisource_zh":
+            keyword = query.strip("《》 ")
+            for title, page in _WIKI_CLASSICS.items():
+                if keyword in (title, page.split("_")[0], page):
+                    url = "https://zh.wikisource.org/wiki/" + quote(page)
+                    return [cls._search_result({"title": title, "url": url}, source, url)]
+        if source.get("id") == "builtin_comic_peppercarrot_cn":
+            return cls._pepper_search(query, source, deadline)
         if native == "zongheng":
             return cls._zongheng_search(query, source, deadline)
         if native == "mangadex":
@@ -1342,11 +1435,49 @@ class PcWebNovelScraper:
                     intro=link.get("intro", link.get("summary", "")), referer=referer)
 
     @classmethod
+    def _pepper_episodes(cls, source, deadline):
+        # Search and opening the result share one public index. Keep it local to this server.
+        cache = source.get("_catalog_cache", {})
+        expires, cached = cache.get(_PEPPER_CATALOG, (0, None))
+        if cached and time.monotonic() < expires:
+            return cached
+        base, doc = cls._fetch_legado(_PEPPER_CATALOG, source, deadline)
+        if not isinstance(doc, _RuleNode):
+            raise ValueError("漫画目录格式异常，请稍后重试。")
+        episodes = {}
+        for figure in _select_nodes([doc], "figure.thumbnail", False):
+            url = cls._rule_url(base, cls._field(figure, "a@href", deadline))
+            match = re.fullmatch(r"https://www\.peppercarrot\.com/cn/webcomic/ep(\d{1,4})_[^/?#]+\.html", url)
+            title = cls._field(figure, _PEPPERCARROT_SEARCH_RULE["name"], deadline)
+            if match and title:
+                cover = cls._field(figure, "img@data-src||img@src", deadline)
+                episodes[int(match[1])] = {"title": title, "url": url, "coverUrl": cls._rule_url(base, cover)}
+        ordered = [episodes[number] for number in sorted(episodes)]
+        if ordered:
+            cache[_PEPPER_CATALOG] = (time.monotonic() + 180, ordered)
+        return ordered
+
+    @classmethod
+    def _pepper_search(cls, query, source, deadline):
+        keyword = re.sub(r"[\s&《》]+", "", query.casefold()).replace("and", "")
+        series = keyword and any(keyword in alias for alias in (
+            _PEPPER_TITLE, "小辣椒與胡蘿蔔", "小辣椒与萝卜头", "peppercarrot"))
+        episodes = cls._pepper_episodes(source, deadline)
+        if series and episodes:
+            book = {"title": _PEPPER_TITLE, "url": _PEPPER_CATALOG, "author": "David Revoy",
+                    "coverUrl": episodes[0]["coverUrl"], "intro": f"中文全彩漫画 · 共 {len(episodes)} 话"}
+            return [cls._search_result(book, source, _PEPPER_CATALOG)]
+        return [cls._search_result(episode, source, _PEPPER_CATALOG) for episode in episodes
+                if query.casefold() in episode["title"].casefold()]
+
+    @classmethod
     def _fetch_legado(cls, template, source, deadline, query=None):
         if not isinstance(template, str):
             raise ValueError("An HTTP URL is required")
         base = source["baseUrl"]
         url, method, body, request_headers, charset = _legado_request(template, base, query, deadline=deadline)
+        if source.get("id") == "builtin_novel_jjwxc":
+            url = cls._jjwxc_https(url)
         headers = _legado_headers(source.get("header"), deadline=deadline, base=base)
         origins = {_http_url(base)[1]}
         search_template = source.get("searchUrl", "")
@@ -1362,7 +1493,10 @@ class PcWebNovelScraper:
             headers = {key: value for key, value in headers.items() if key == "user-agent"}
             request_headers = {key: value for key, value in request_headers.items()
                                if key not in {"cookie", "authorization", "proxy-authorization"}}
-        final, data, response_headers = facade_attr("pc_engines", "_public_fetch", _public_fetch)(
+        fetch = facade_attr("pc_engines", "_public_fetch", _public_fetch)
+        if method == "GET" and source["id"] in {"builtin_comic_peppercarrot_cn", "builtin_novel_wikisource_zh"}:
+            fetch = _retry_public_get
+        final, data, response_headers = fetch(
             url, deadline, _WEB_PAGE_LIMIT, method=method, body=body, headers={**headers, **request_headers},
             **({"cookies": source["_cookies"]} if "_cookies" in source else {}))
         return final, _rule_document(_decode_web_page(data, response_headers, charset))
@@ -1473,12 +1607,17 @@ class PcWebNovelScraper:
             futures = [pool.submit(cls._search_source, query.strip(), source, deadline) for source in enabled]
             completed, _ = wait(futures, timeout=max(0, deadline - time.monotonic()))
             hits = []
+            throttled = None
             for future in futures:
                 if future in completed:
                     try:
                         hits.extend(future.result())
-                    except (OSError, ValueError, UnicodeError, RecursionError, re.error):
+                    except WebRateLimited as exc:
+                        throttled = exc
+                    except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError, re.error):
                         continue
+            if not hits and throttled:
+                raise throttled
             return hits
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
@@ -1522,6 +1661,8 @@ class PcWebNovelScraper:
             check["stage"] = "content"
             payload = cls.chapter_payload(chapters[0]["url"], source, deadline=deadline)
             _remaining_web_time(deadline)
+            if payload.get("content") in (_ZONGHENG_VIP, _ZONGHENG_APP):
+                return "empty", payload["content"]
             if not (payload.get("images") if source_type(source) == 2 else payload.get("content", "").strip()):
                 return "empty", "No chapter content"
             return "ok", "First chapter available"
@@ -1575,6 +1716,13 @@ class PcWebNovelScraper:
             return {"chapters": cls.fetch_chapters(url, source, deadline=deadline)}
         if not isinstance(url, str) or not url.strip():
             raise ValueError("An HTTP URL is required")
+        if source["id"] == "builtin_comic_peppercarrot_cn" and url in (
+                _PEPPER_CATALOG, "https://www.peppercarrot.com/cn/webcomics/index.html"):
+            episodes = cls._pepper_episodes(source, deadline)
+            if not episodes:
+                raise ValueError("未找到小辣椒与胡萝卜的中文分话目录，请稍后重试。")
+            return {"coverUrl": episodes[0]["coverUrl"], "intro": "", "referer": _PEPPER_CATALOG,
+                    "chapters": [{"title": ep["title"], "url": ep["url"]} for ep in episodes]}
         rules = source["ruleToc"]
         list_rule = rules.get("chapterList", "").strip()
         if list_rule.casefold() == "self":
@@ -1582,6 +1730,9 @@ class PcWebNovelScraper:
             title = rules.get("chapterName", "").strip() or ("本话全彩漫画" if source_type(source) == 2 else "全文直读")
             return {"coverUrl": "", "intro": "", "referer": url, "chapters": [{"title": title, "url": url}]}
         base, doc = cls._fetch_legado(url, source, deadline)
+        if (source["id"] == "builtin_novel_wikisource_zh"
+                and unquote(urlsplit(url).path).rstrip("/").split("/")[-1] in _WIKI_CLASSICS.values()):
+            return cls._wiki_catalog(base, doc, deadline)
         jjwxc = source["id"] == "builtin_novel_jjwxc"
         info = source["ruleBookInfo"]
         result = {"coverUrl": cls._rule_url(base, cls._field(doc, info.get("coverUrl"), deadline, "src")),
@@ -1605,6 +1756,33 @@ class PcWebNovelScraper:
         if not chapters and not jjwxc and (direct_fallback or not list_rule):
             chapters = [{"title": "正文 / 本话直读", "url": url}]
         return dict(result, chapters=chapters)
+
+    @classmethod
+    def _wiki_catalog(cls, base, doc, deadline):
+        if not isinstance(doc, _RuleNode):
+            raise ValueError("维基文库未返回有效目录，请稍后重试。")
+        prefix = unquote(urlsplit(base).path).rstrip("/") + "/"
+        chapters = {}
+        for node in _select_nodes([doc], ".mw-parser-output a[href]", False):
+            url = cls._rule_url(base, node.attrs["href"])
+            parsed = urlsplit(url)
+            if parsed.netloc != "zh.wikisource.org" or parsed.scheme != "https" or parsed.query:
+                continue
+            match = re.fullmatch(re.escape(prefix) + r"第([0-9]{1,4})回", unquote(parsed.path))
+            if not match:
+                continue
+            # Some editions put the subtitle outside the anchor, in the same list item.
+            parent = node.parent
+            title = cls._field(node, "text", deadline)
+            if parent.tag == "li" and sum(isinstance(p, _RuleNode) and p.tag == "a" for p in parent.parts) == 1:
+                title = cls._field(parent, "text", deadline) or title
+            if title:
+                chapters.setdefault(int(match[1]), {"title": " ".join(title.split()),
+                                                     "url": parsed._replace(fragment="").geturl()})
+        if not chapters:
+            raise ValueError("维基文库未返回有效回目，请稍后重试。")
+        return {"coverUrl": "", "intro": "", "referer": base,
+                "chapters": [chapters[number] for number in sorted(chapters)]}
 
     @classmethod
     def _legado_pages(cls, url, base, doc, next_rule, source, deadline, limit):
@@ -1668,6 +1846,9 @@ class PcWebNovelScraper:
                 href = href or cls._field(node, "a@href||href", deadline)
                 if source["id"] == "builtin_novel_sfacg":
                     title = node.attrs.get("title") or title
+                    # Image-only front matter has no text and blocks sequential TXT downloads.
+                    if re.fullmatch(r"封面\s*&\s*彩插\s*&\s*版权信息", title.strip()):
+                        continue
             else:
                 title = title or cls._heuristic_field(node, ("title", "name", "chapterName"))
                 href = href or cls._heuristic_field(node, ("chapterUrl", "url", "href", "link"))
@@ -1698,6 +1879,16 @@ class PcWebNovelScraper:
                     "images": [], "referer": url, "sourceType": kind}
         base, doc = cls._fetch_legado(url, source, deadline)
         rules = source["ruleContent"]
+        if source["id"] == "builtin_comic_peppercarrot_cn":
+            # Never fall back to page decorations or the episode index thumbnails.
+            if not isinstance(doc, _RuleNode):
+                raise ValueError("漫画分话格式异常，请稍后重试。")
+            images = list(dict.fromkeys(
+                image for node in _select_nodes([doc], ".webcomic-page img", False)
+                if (image := cls._rule_url(base, node.attrs.get("data-src") or node.attrs.get("src")))))
+            if not images:
+                raise ValueError("未找到本话漫画图片，请稍后重试。")
+            return {"content": "\n".join(images), "images": images, "referer": base, "sourceType": 2}
         pages = cls._legado_pages(url, base, doc, rules.get("nextContentUrl"), source, deadline, 6)
         if kind == 2:
             images = list(dict.fromkeys(image for page_url, page_doc in pages
@@ -1709,12 +1900,17 @@ class PcWebNovelScraper:
     @staticmethod
     def _legado_text(doc, rules, source, deadline):
         rule = rules.get("content", "")
+        if source["id"] == "builtin_novel_wikisource_zh" and isinstance(doc, _RuleNode):
+            for node in _select_nodes([doc], "#headerContainer,#footerContainer,.ws-noexport", False):
+                node.parts.clear()
         jjwxc = source["id"] == "builtin_novel_jjwxc"
         values = _legado_rule(doc, "div.novelbody #paragraph_comment_content@html", deadline) if jjwxc else []
         if not values:
             values = _legado_rule(doc, rule, deadline)
             if jjwxc:
                 values = values[:1]
+        if not values and source["id"] in ("builtin_novel_wikisource_zh", "builtin_novel_sfacg"):
+            raise ValueError("书源未返回章节正文，请稍后重试或在官网查看。")
         if not values and not jjwxc:
             fallback = ("#content@html||#booktxt@html||.chapter-content@html||article@html||main@html||body@html"
                         if isinstance(doc, _RuleNode) else "$.data.content||$.content||$.text")

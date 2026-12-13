@@ -256,7 +256,7 @@ object LegadoRuleEngine {
                 }
                 else -> emptyList()
             }
-            if (hits.isNotEmpty()) return hits
+            if (hits.isNotEmpty()) return if (branch.trim().startsWith("-")) hits.reversed() else hits
         }
         return emptyList()
     }
@@ -322,7 +322,7 @@ object LegadoRuleEngine {
                     }
                 }
             }
-            if (urls.isEmpty()) {
+            if (urls.isEmpty() && rule.isBlank()) {
                 collectJsonImageUrls(root, baseUrl, urls)
             }
             return urls.toList()
@@ -347,8 +347,8 @@ object LegadoRuleEngine {
                     }
                 }
             }
-            if (urls.isEmpty()) {
-                // Fallback heuristic: all content images on page
+            if (urls.isEmpty() && rule.isBlank()) {
+                // Only guess without a rule. An unavailable chapter often still has cover art.
                 root.select("img").forEach { img ->
                     pickBestImgAttr(img, baseUrl)?.let { u ->
                         val lower = u.lowercase()

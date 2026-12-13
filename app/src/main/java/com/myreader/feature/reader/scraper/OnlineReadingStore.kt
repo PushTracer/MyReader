@@ -8,7 +8,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonArray
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 @Serializable
 data class OnlineReadingRecord(
@@ -63,7 +67,10 @@ class OnlineReadingStore(private val storageFile: File) {
             if (!storageFile.exists()) return emptyList()
             val raw = storageFile.readText(Charsets.UTF_8)
             if (raw.isBlank()) return emptyList()
-            json.decodeFromString<List<OnlineReadingRecord>>(raw)
+            // A single incompatible record must not erase the rest on the next progress save.
+            json.parseToJsonElement(raw).jsonArray.mapNotNull { entry ->
+                runCatching { json.decodeFromJsonElement<OnlineReadingRecord>(entry) }.getOrNull()
+            }
                 .sortedWith(compareByDescending<OnlineReadingRecord> { it.isFavorite }.thenByDescending { it.updatedAt })
         }.getOrDefault(emptyList())
     }
@@ -73,29 +80,50 @@ class OnlineReadingStore(private val storageFile: File) {
             .sortedWith(compareByDescending<OnlineReadingRecord> { it.isFavorite }.thenByDescending { it.updatedAt })
             .take(200)
         runCatching {
-            storageFile.parentFile?.mkdirs()
-            val tmp = File(storageFile.parentFile, "${storageFile.name}.tmp")
-            tmp.writeText(json.encodeToString(sorted), Charsets.UTF_8)
-            if (!tmp.renameTo(storageFile)) {
-                tmp.copyTo(storageFile, overwrite = true)
+            val parent = storageFile.absoluteFile.parentFile
+            parent?.mkdirs()
+            val tmp = File.createTempFile("reading-", ".tmp", parent)
+            try {
+                tmp.writeText(json.encodeToString(sorted), Charsets.UTF_8)
+                Files.move(tmp.toPath(), storageFile.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } finally {
                 tmp.delete()
             }
         }
         _records.value = sorted
     }
 
-    fun find(sourceId: String, bookUrl: String): OnlineReadingRecord? {
+    private fun List<OnlineReadingRecord>.indexOfBook(sourceId: String, bookUrl: String): Int {
         val key = buildKey(sourceId, bookUrl)
-        return _records.value.firstOrNull { it.key == key || it.bookUrl == bookUrl }
+        val exact = indexOfFirst { it.key == key }
+        if (exact >= 0) return exact
+        // Older direct links have no source. Never merge two distinct named sources by URL.
+        return indexOfFirst { it.bookUrl == bookUrl && (it.sourceId.isBlank() || sourceId.isBlank()) }
+    }
+
+    fun find(sourceId: String, bookUrl: String): OnlineReadingRecord? {
+        val current = _records.value
+        return current.getOrNull(current.indexOfBook(sourceId, bookUrl))
+    }
+
+    private fun OnlineReadingRecord.withSource(book: ScrapedSearchResult): OnlineReadingRecord {
+        if (book.sourceId.isBlank()) return this
+        return copy(
+            key = buildKey(book.sourceId, book.bookUrl),
+            sourceId = book.sourceId,
+            sourceName = book.sourceName,
+            sourceType = book.sourceType
+        )
     }
 
     fun toggleFavorite(book: ScrapedSearchResult): OnlineReadingRecord {
         synchronized(lock) {
             val key = buildKey(book.sourceId, book.bookUrl)
             val current = _records.value.toMutableList()
-            val idx = current.indexOfFirst { it.key == key || it.bookUrl == book.bookUrl }
+            val idx = current.indexOfBook(book.sourceId, book.bookUrl)
             val updated = if (idx >= 0) {
-                val old = current[idx]
+                val old = current[idx].withSource(book)
                 val next = old.copy(
                     title = book.title.ifBlank { old.title },
                     author = book.author.ifBlank { old.author },
@@ -139,9 +167,9 @@ class OnlineReadingStore(private val storageFile: File) {
         synchronized(lock) {
             val key = buildKey(book.sourceId, book.bookUrl)
             val current = _records.value.toMutableList()
-            val idx = current.indexOfFirst { it.key == key || it.bookUrl == book.bookUrl }
+            val idx = current.indexOfBook(book.sourceId, book.bookUrl)
             val updated = if (idx >= 0) {
-                val old = current[idx]
+                val old = current[idx].withSource(book)
                 val next = old.copy(
                     title = book.title.ifBlank { old.title },
                     author = book.author.ifBlank { old.author },
@@ -191,12 +219,12 @@ class OnlineReadingStore(private val storageFile: File) {
 
     internal fun mergeFromLan(incoming: List<OnlineReadingRecord>) {
         synchronized(lock) {
-            val local = _records.value.associateBy { it.bookUrl }.toMutableMap()
+            val local = _records.value.associateBy { it.key }.toMutableMap()
             var changed = false
             for (record in incoming) {
-                val previous = local[record.bookUrl]
+                val previous = local[record.key]
                 if (previous == null || record.updatedAt > previous.updatedAt) {
-                    local[record.bookUrl] = record
+                    local[record.key] = record
                     changed = true
                 }
             }

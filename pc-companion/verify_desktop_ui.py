@@ -26,7 +26,7 @@ def check_ui(base, index):
         def back():
             page.keyboard.press("Escape")
 
-        shots = Path(__file__).parent / "build" / "ui"
+        shots = Path(os.environ.get("MYREADER_UI_SHOTS", Path(__file__).parent / "build" / "ui"))
         shots.mkdir(parents=True, exist_ok=True)
 
         def capture(name):
@@ -88,9 +88,19 @@ def check_ui(base, index):
         back()
         find("#reader-overlay").wait_for(state="hidden")
         click('[data-tab="novel"]')
-        find(".discovery-empty").first.wait_for()
+        find(".discovery-picks").first.wait_for()
         assert not find(".discovery-detail").is_visible()
         capture("novel")
+        page.fill("#novel-query", "西游记")
+        click('.discovery-segments [data-value="2"]')
+        assert find("#novel-query").input_value() == ""
+        find('[data-direct][data-keyword="小辣椒与胡萝卜"]').first.wait_for()
+        page.fill("#novel-query", "漫画")
+        capture("comic-900")
+        click('.discovery-segments [data-value="0"]')
+        assert find("#novel-query").input_value() == "西游记"
+        assert find('.discovery-picks [data-direct]').count() == 4
+        back()
         page.set_viewport_size({"width": 1280, "height": 720})
         capture("novel-1280")
         page.set_viewport_size({"width": 900, "height": 600})
@@ -132,7 +142,7 @@ def check_ui(base, index):
         print("DESKTOP_UI_OK")
 
 
-def main():
+def main(check=check_ui):
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "review.json"
         library = Path(tmp) / "library"
@@ -146,7 +156,7 @@ def main():
             with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
                 threading.Thread(target=server.serve_forever, daemon=True).start()
                 try:
-                    check_ui(f"http://127.0.0.1:{server.server_port}", index)
+                    check(f"http://127.0.0.1:{server.server_port}", index)
                 finally:
                     server.shutdown()
                     index.close()

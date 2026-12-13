@@ -1,10 +1,6 @@
 package com.myreader.feature.reader.scraper
 
 import android.content.Context
-import android.widget.Toast
-import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
@@ -12,26 +8,18 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.rememberUpdatedState
-import com.myreader.feature.reader.TrackPageList
-import com.myreader.feature.reader.PageNavigator
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collect
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -40,63 +28,55 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
-import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Collections
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.FileOpen
-import androidx.compose.material.icons.rounded.HealthAndSafety
-import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarOutline
-import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.SwapHoriz
-import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -108,33 +88,20 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
-import com.myreader.core.effects.SkinBackgroundScaffold
-import com.myreader.core.skin.LocalSkinConfig
 import com.myreader.core.storage.BookSourceEntity
-import com.myreader.core.storage.LibraryItemEntity
-import com.myreader.core.storage.LocalLibraryManager
-import com.myreader.core.storage.MediaType
-import com.myreader.core.storage.MyReaderDatabase
-import com.myreader.core.tasks.BackgroundTaskManager
-import com.myreader.core.tasks.TaskKind
-import com.myreader.core.ui.horizontalSwipeWithoutBlockingVerticalScroll
 import com.myreader.core.ui.zoomPanAndHorizontalSwipe
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.catch
+import com.myreader.feature.reader.PageNavigator
+import com.myreader.feature.reader.TrackPageList
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import java.io.File
-import java.util.UUID
 
 @Composable
 internal fun DiscoveryModePill(label: String, selected: Boolean, onClick: () -> Unit) {
@@ -161,12 +128,17 @@ internal fun DiscoverySearchBox(
     searching: Boolean,
     onSearch: () -> Unit
 ) {
+    val link = isDiscoveryLink(value)
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedTextField(
             value = value,
             onValueChange = onValueChange,
             placeholder = { Text(placeholder, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            leadingIcon = { Icon(Icons.Rounded.Search, null, Modifier.size(18.dp)) },
+            trailingIcon = if (value.isEmpty()) null else ({
+                IconButton(onClick = { onValueChange("") }) { Icon(Icons.Rounded.Close, "清空") }
+            }),
+            keyboardOptions = KeyboardOptions(imeAction = if (link) ImeAction.Go else ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { onSearch() }, onGo = { onSearch() }),
             singleLine = true,
             shape = RoundedCornerShape(14.dp),
             modifier = Modifier.weight(1f)
@@ -178,8 +150,25 @@ internal fun DiscoverySearchBox(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)
         ) {
             if (searching) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
-            else Text("搜索")
+            else Text(if (link) "打开" else "搜索")
         }
+    }
+}
+
+@Composable
+private fun DiscoveryCover(book: ScrapedSearchResult, context: Context) {
+    val hidden = remember(context) {
+        runCatching {
+            context.getSharedPreferences("myreader_bookshelf_ui", Context.MODE_PRIVATE).getBoolean("hide_covers", false)
+        }.getOrDefault(true)
+    }
+    Icon(if (book.isComic) Icons.Rounded.Collections else Icons.AutoMirrored.Rounded.MenuBook,
+        null, tint = Color.White.copy(alpha = 0.7f))
+    if (!hidden && book.coverUrl.isNotBlank()) {
+        AsyncImage(
+            model = ImageRequest.Builder(context).data(book.coverUrl).addHeader("Referer", book.bookUrl).build(),
+            contentDescription = book.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()
+        )
     }
 }
 
@@ -210,25 +199,7 @@ internal fun DiscoveryResultCard(
                     ),
                 contentAlignment = Alignment.Center
             ) {
-                if (book.coverUrl.isNotBlank()) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(context)
-                            .data(book.coverUrl)
-                            .addHeader("Referer", book.bookUrl)
-                            .crossfade(true)
-                            .build(),
-                        contentDescription = book.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Icon(
-                        if (book.isComic) Icons.Rounded.Collections else Icons.AutoMirrored.Rounded.MenuBook,
-                        null,
-                        tint = Color.White.copy(alpha = 0.6f),
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
+                DiscoveryCover(book, context)
             }
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -291,7 +262,7 @@ internal fun OnlineTrackingStrip(
             }
         }
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(records.take(12), key = { it.key }) { rec ->
+            items(records, key = { it.key }) { rec ->
                 Surface(
                     onClick = { onResume(rec) },
                     shape = RoundedCornerShape(14.dp),
@@ -340,7 +311,8 @@ internal fun DiscoveryDetailPane(
     catalog: List<ScrapedChapter>,
     loading: Boolean,
     columns: Int,
-    showBackButton: Boolean,
+    message: String?,
+    onRetry: () -> Unit,
     savedRecord: OnlineReadingRecord? = null,
     mangaDexLang: String = "auto",
     onSelectMangaDexLang: (String) -> Unit = {},
@@ -349,197 +321,367 @@ internal fun DiscoveryDetailPane(
     onCacheLatest: (() -> Unit)? = null,
     onBack: () -> Unit,
     onOpenChapter: (Int) -> Unit,
-    onDownloadAll: () -> Unit
+    onDownload: (IntRange) -> Unit
 ) {
     val context = LocalContext.current
     val isMangaDex = book.bookUrl.contains("api.mangadex.org", ignoreCase = true)
     val resumeIdx = remember(savedRecord, catalog) {
-        if (savedRecord == null || catalog.isEmpty()) -1
+        if (savedRecord == null || savedRecord.lastChapterUrl.isBlank() || catalog.isEmpty()) -1
         else catalog.indexOfFirst { it.url == savedRecord.lastChapterUrl }
             .takeIf { it >= 0 }
             ?: savedRecord.lastChapterIndex.coerceIn(0, catalog.lastIndex)
     }
 
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (showBackButton) {
-                IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回") }
-            }
-            Box(
-                modifier = Modifier
-                    .size(width = 58.dp, height = 78.dp)
-                    .clip(RoundedCornerShape(11.dp))
-                    .background(
-                        Brush.linearGradient(
-                            if (book.isComic) listOf(Color(0xFF8E3B6E), Color(0xFF3E1630))
-                            else listOf(Color(0xFF2D5E4C), Color(0xFF173329))
-                        )
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                if (book.coverUrl.isNotBlank()) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(context).data(book.coverUrl).addHeader("Referer", book.bookUrl).build(),
-                        contentDescription = book.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Icon(
-                        if (book.isComic) Icons.Rounded.Collections else Icons.AutoMirrored.Rounded.MenuBook,
-                        null,
-                        tint = Color.White.copy(alpha = 0.6f)
-                    )
-                }
-            }
-            Spacer(Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(book.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(
-                    text = "来源：${book.sourceName} · ${if (book.isComic) "漫画" else "小说"} · ${catalog.size} 话/章",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                if (book.author.isNotBlank()) {
-                    Text("作者：${book.author}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-            IconButton(onClick = onToggleFavorite) {
-                val fav = savedRecord?.isFavorite == true
-                Icon(
-                    imageVector = if (fav) Icons.Rounded.Star else Icons.Rounded.StarOutline,
-                    contentDescription = if (fav) "已追更" else "加入追更",
-                    tint = if (fav) Color(0xFFD69E2E) else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-
-        if (isMangaDex) {
-            val langOptions = listOf("auto" to "自动优先中文", "zh" to "简中", "zh-hk" to "繁中", "en" to "EN", "ja" to "日文")
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(langOptions) { (code, label) ->
-                    FilterChip(
-                        selected = mangaDexLang.equals(code, ignoreCase = true),
-                        onClick = { onSelectMangaDexLang(code) },
-                        label = { Text(label, style = MaterialTheme.typography.labelSmall) }
-                    )
-                }
-            }
-        }
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
-                enabled = catalog.isNotEmpty(),
-                onClick = { onOpenChapter(if (resumeIdx >= 0) resumeIdx else 0) },
-                modifier = Modifier.weight(1f)
-            ) {
-                val cta = if (resumeIdx >= 0) {
-                    "继续第 ${resumeIdx + 1} ${if (book.isComic) "话" else "章"}"
-                } else if (book.isComic) "开始在线看漫" else "开始在线阅读"
-                Text(cta, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-
-            OutlinedButton(
-                enabled = catalog.isNotEmpty(),
-                onClick = onDownloadAll,
-                modifier = Modifier.weight(1f)
-            ) {
-                Icon(Icons.Rounded.Download, null, Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text(if (book.isComic) "打包 .cbz 存书库" else "缓存 TXT 存书库", maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
-
-        if (onCacheLatest != null) {
-            TextButton(onClick = onCacheLatest, enabled = catalog.isNotEmpty() && !loading) {
-                Icon(Icons.Rounded.CloudDownload, null, Modifier.size(16.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(if (pendingUpdates > 0) "缓存更新（$pendingUpdates）" else "缓存最新章节")
-            }
-        }
-
-        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
-
-        if (loading) {
-            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
-            }
-        } else if (catalog.isEmpty()) {
-            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Text("未能解析出章节目录，可尝试更换书源或切换 MangaDex 语言", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        } else {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(columns),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 24.dp),
-                modifier = Modifier.weight(1f)
-            ) {
-                itemsIndexed(catalog) { idx, chap ->
-                    val isLastRead = idx == resumeIdx
-                    Surface(
-                        onClick = { onOpenChapter(idx) },
-                        shape = RoundedCornerShape(11.dp),
-                        color = if (isLastRead) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.38f),
-                        border = BorderStroke(
-                            if (isLastRead) 1.dp else 0.5.dp,
-                            if (isLastRead) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
-                        )
+    var query by remember(book.sourceId, book.bookUrl) { mutableStateOf("") }
+    var newestFirst by remember(book.sourceId, book.bookUrl) { mutableStateOf(false) }
+    val visibleIndices = remember(catalog, query, newestFirst) {
+        chapterIndices(catalog, query, newestFirst)
+    }
+    var showRange by remember { mutableStateOf(false) }
+    if (showRange && catalog.isNotEmpty()) {
+        OfflineRangeDialog(book, catalog, resumeIdx.coerceAtLeast(0) + 1,
+            onDismiss = { showRange = false },
+            onConfirm = { range -> showRange = false; onDownload(range) })
+    }
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(columns),
+        contentPadding = PaddingValues(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.fillMaxSize()
+    ) {
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回发现") }
+                    Box(
+                        modifier = Modifier
+                            .size(width = 58.dp, height = 78.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(
+                                Brush.linearGradient(
+                                    if (book.isComic) listOf(Color(0xFF8E3B6E), Color(0xFF3E1630))
+                                    else listOf(Color(0xFF2D5E4C), Color(0xFF173329))
+                                )
+                            ),
+                        contentAlignment = Alignment.Center
                     ) {
+                        DiscoveryCover(book, context)
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(book.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         Text(
-                            text = if (isLastRead) "▸ ${chap.title}" else chap.title,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = if (isLastRead) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (isLastRead) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            text = book.sourceName, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        if (book.author.isNotBlank()) {
+                            Text("作者：${book.author}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    IconButton(onClick = onToggleFavorite) {
+                        val fav = savedRecord?.isFavorite == true
+                        Icon(
+                            imageVector = if (fav) Icons.Rounded.Star else Icons.Rounded.StarOutline,
+                            contentDescription = if (fav) "已追更" else "加入追更",
+                            tint = if (fav) Color(0xFFD69E2E) else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
+
+                if (isMangaDex) {
+                    val langOptions = listOf("auto" to "自动优先中文", "zh" to "简中", "zh-hk" to "繁中", "en" to "EN", "ja" to "日文")
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(langOptions) { (code, label) ->
+                            FilterChip(
+                                selected = mangaDexLang.equals(code, ignoreCase = true),
+                                onClick = { onSelectMangaDexLang(code) },
+                                label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        enabled = catalog.isNotEmpty(),
+                        onClick = { onOpenChapter(if (resumeIdx >= 0) resumeIdx else 0) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        val cta = if (resumeIdx >= 0) {
+                            "继续第 ${resumeIdx + 1} ${if (book.isComic) "话" else "章"}"
+                        } else if (book.isComic) "开始看漫" else "开始阅读"
+                        Text(cta, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+
+                    OutlinedButton(
+                        enabled = catalog.isNotEmpty(),
+                        onClick = { showRange = true },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.Download, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("离线保存", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+
+                if (onCacheLatest != null) {
+                    TextButton(onClick = onCacheLatest, enabled = catalog.isNotEmpty() && !loading) {
+                        Icon(Icons.Rounded.CloudDownload, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (pendingUpdates > 0) "缓存更新（$pendingUpdates）" else "缓存最新章节")
+                    }
+                }
+
+                if (catalog.isNotEmpty()) {
+                    val unit = if (book.isComic) "话" else "章"
+                    Text("可选起止$unit · 每批最多 ${book.offlineLimit} $unit · ${if (book.isComic) "CBZ" else "TXT"}",
+                        style = MaterialTheme.typography.bodySmall)
+                    HorizontalDivider()
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("目录 · ${catalog.size} $unit", style = MaterialTheme.typography.titleSmall,
+                            modifier = Modifier.weight(1f))
+                        if (catalog.size > 1) TextButton(onClick = { newestFirst = !newestFirst }) {
+                            Text(if (newestFirst) "切换正序" else "切换倒序")
+                        }
+                    }
+                    if (catalog.size > 8) {
+                        OutlinedTextField(
+                            value = query,
+                            onValueChange = { query = it.take(100) },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true,
+                            placeholder = { Text("输入序号或标题查找") },
+                            leadingIcon = { Icon(Icons.Rounded.Search, null) },
+                            trailingIcon = if (query.isBlank()) null else ({
+                                IconButton(onClick = { query = "" }) { Icon(Icons.Rounded.Close, "清空筛选") }
+                            }),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        if (visibleIndices.isEmpty()) Text("没有匹配的章节，请换个关键词")
+                    }
+                }
+                if (loading) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Text("正在加载目录…")
+                    }
+                } else if (message != null) {
+                    Text(message, style = MaterialTheme.typography.bodyMedium,
+                        color = if (catalog.isEmpty()) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                    OutlinedButton(onClick = onRetry) { Text("重新加载目录") }
+                }
+            }
+        }
+        itemsIndexed(visibleIndices, key = { _, original -> original }) { _, idx ->
+            val chap = catalog[idx]
+            val isLastRead = idx == resumeIdx
+            Surface(
+                onClick = { onOpenChapter(idx) },
+                shape = RoundedCornerShape(11.dp),
+                color = if (isLastRead) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.38f),
+                border = BorderStroke(
+                    if (isLastRead) 1.dp else 0.5.dp,
+                    if (isLastRead) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                )
+            ) {
+                Text(
+                    text = "${if (isLastRead) "▸ " else ""}${idx + 1} · ${chap.title}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = if (isLastRead) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (isLastRead) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                )
             }
         }
     }
 }
 
 @Composable
-internal fun DiscoveryEmptyCard(
-    isComic: Boolean,
-    sourceCount: Int,
-    onImportLegado: () -> Unit
+internal fun OfflineRangeDialog(
+    book: ScrapedSearchResult, chapters: List<ScrapedChapter>, current: Int,
+    onDismiss: () -> Unit, onConfirm: (IntRange) -> Unit
 ) {
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outline),
-        modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp)
-    ) {
-        Column(
-            modifier = Modifier.padding(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Icon(
-                if (isComic) Icons.Rounded.Collections else Icons.AutoMirrored.Rounded.MenuBook,
-                null,
-                tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
-                modifier = Modifier.size(42.dp)
-            )
-            Text(
-                text = if (isComic) "在线漫画发现（已启用 $sourceCount 个漫画源）" else "多源网文发现（已启用 $sourceCount 个小说源）",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold
-            )
-            Text(
-                text = "支持直接导入 Legado（阅读 3.0）书源合集（如 liufuyou/read 等仓库的 JSON 链接或本地 JSON 文件），自动区分小说源与漫画源，支持在线条漫/日漫阅读或打包为 .cbz 存入书库。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Button(onClick = onImportLegado, shape = RoundedCornerShape(14.dp)) {
-                Icon(Icons.Rounded.CloudDownload, null, Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("一键导入 Legado 书源")
+    val limit = book.offlineLimit
+    val unit = if (book.isComic) "话" else "章"
+    fun endOfBatch(first: Int) = minOf(chapters.size, first + limit - 1)
+    var startText by remember { mutableStateOf(current.toString()) }
+    var endText by remember { mutableStateOf(endOfBatch(current).toString()) }
+    val start = startText.toIntOrNull() ?: 0
+    val end = endText.toIntOrNull() ?: 0
+    val validStart = start in 1..chapters.size
+    val valid = validStart && end in start..endOfBatch(start)
+    fun selectBatch(first: Int) {
+        startText = first.toString()
+        endText = endOfBatch(first).toString()
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("离线保存到书库") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("按目录顺序编号，共 ${chapters.size} $unit，每批最多 $limit $unit。可跳过受限章节。")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = startText,
+                        onValueChange = { startText = it.filter(Char::isDigit).take(8) },
+                        label = { Text("起始") }, singleLine = true, modifier = Modifier.weight(1f),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                    )
+                    OutlinedTextField(
+                        value = endText,
+                        onValueChange = { endText = it.filter(Char::isDigit).take(8) },
+                        label = { Text("结束") }, singleLine = true, modifier = Modifier.weight(1f),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                    )
+                }
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    TextButton(onClick = { selectBatch(current) }) { Text("从第 $current $unit 起") }
+                    TextButton(enabled = validStart, onClick = { endText = startText }) { Text("仅此$unit") }
+                }
+                if (valid) {
+                    Text("$start · ${chapters[start - 1].title}", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (start != end) Text("$end · ${chapters[end - 1].title}", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                } else {
+                    Text(if (validStart) "结束序号应为 $start 至 ${endOfBatch(start)}" else "请输入有效的起始序号",
+                        color = MaterialTheme.colorScheme.error)
+                }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items((chapters.size + limit - 1) / limit) { batch ->
+                        val first = 1 + batch * limit
+                        val last = endOfBatch(first)
+                        FilterChip(selected = start == first && end == last, onClick = { selectBatch(first) },
+                            label = { Text("$first–$last") })
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(enabled = valid, onClick = { onConfirm(start..end) }) {
+                Text(if (valid) "保存 ${end - start + 1} $unit" else "保存")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
+}
+
+@Composable
+internal fun ChapterControls(
+    comic: Boolean, index: Int, count: Int,
+    onPrevious: () -> Unit, onCatalog: () -> Unit, onNext: () -> Unit
+) {
+    val unit = if (comic) "话" else "章"
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        TextButton(enabled = index > 0, onClick = onPrevious, modifier = Modifier.weight(1f)) { Text("上一$unit") }
+        TextButton(onClick = onCatalog, modifier = Modifier.weight(1f)) { Text("目录") }
+        TextButton(enabled = index + 1 < count, onClick = onNext, modifier = Modifier.weight(1f)) { Text("下一$unit") }
+    }
+}
+
+internal fun chapterIndices(catalog: List<ScrapedChapter>, query: String, newestFirst: Boolean): List<Int> {
+    val term = query.trim()
+    val number = term.toIntOrNull()?.takeIf { it in 1..catalog.size }
+    val visible = if (number != null) listOf(number - 1)
+        else catalog.indices.filter { term.isBlank() || catalog[it].title.contains(term, true) }
+    return if (newestFirst) visible.asReversed() else visible
+}
+
+internal fun isDiscoveryLink(value: String): Boolean =
+    value.trimStart().let { it.startsWith("http:", true) || it.startsWith("https:", true) || "://" in it }
+
+internal val ScrapedSearchResult.offlineLimit: Int get() = if (isComic) 15 else 80
+
+@Composable
+internal fun DiscoveryRecommendations(
+    comic: Boolean,
+    sources: List<BookSourceEntity>,
+    onSearch: (String, String?) -> Unit,
+    onManage: () -> Unit,
+    onImport: () -> Unit
+) {
+    val featured = sources.firstOrNull { it.id == (if (comic) DiscoveryLinks.PEPPER else DiscoveryLinks.WIKI) }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (featured != null) {
+            Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+                Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                    Text(if (comic) "中文全彩漫画" else "四大名著", style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold)
+                    Text(featured.name, style = MaterialTheme.typography.bodySmall)
+                    Spacer(Modifier.height(10.dp))
+                    val titles = if (comic) listOf(DiscoveryLinks.PEPPER_TITLE) else listOf("西游记", "三国演义", "红楼梦", "水浒传")
+                    titles.chunked(2).forEach { group ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            group.forEach { title ->
+                                Button(onClick = { onSearch(title, featured.id) }, modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)) {
+                                    Text(title)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (sources.isNotEmpty()) {
+            Text("推荐搜索", style = MaterialTheme.typography.titleSmall)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                val words = if (comic) BuiltinBookSources.COMIC_TEST_KEYWORDS else BuiltinBookSources.NOVEL_TEST_KEYWORDS
+                items(words) { word ->
+                    FilterChip(selected = false, onClick = { onSearch(word, null) }, label = { Text(word) })
+                }
+            }
+        }
+        HorizontalDivider()
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("已启用 ${sources.size} 个${if (comic) "漫画源" else "小说源"}", Modifier.weight(1f),
+                style = MaterialTheme.typography.titleSmall)
+            TextButton(onClick = onManage) { Text("管理") }
+            TextButton(onClick = onImport) { Text("导入") }
+        }
+        Text(if (sources.isEmpty()) "请启用书源或导入 Legado 书源，也可以直接粘贴作品链接。"
+            else sources.take(6).joinToString(" · ") { it.name.substringBefore("（") } +
+                if (sources.size > 6) " 等" else "",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+internal fun SearchFeedback(
+    query: String, searching: Boolean, report: MultiSourceSearchReport?, total: Int, error: String?,
+    onRetry: () -> Unit, onClose: () -> Unit, onSources: () -> Unit
+) {
+    val failed = report?.failedSources.orEmpty()
+    val count = report?.results?.size ?: 0
+    val completed = (report?.succeededSources ?: 0) + failed.size
+    var expanded by remember(query) { mutableStateOf(false) }
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(when {
+                error != null -> error
+                searching -> "正在搜索 $completed/$total 个源 · 已找到 $count 部"
+                failed.size == total -> "全部书源请求失败"
+                count == 0 -> "未找到作品，请换个关键词或书源"
+                else -> "找到 $count 部作品 · 已搜索 $completed 个源"
+            }, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
+                color = if (error != null || (!searching && count == 0)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+            TextButton(onClick = onClose) { Text(if (searching) "取消" else "返回推荐") }
+        }
+        if (failed.isNotEmpty() || (!searching && (count == 0 || error != null))) {
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                if (failed.isNotEmpty()) {
+                    TextButton(onClick = { expanded = !expanded }) {
+                        Text(if (expanded) "收起详情" else "${failed.size} 个源失败")
+                    }
+                }
+                if (!searching) TextButton(onClick = onRetry) { Text("重试") }
+                TextButton(onClick = onSources) { Text("管理书源") }
+            }
+            if (expanded) {
+                Text(failed.take(8).joinToString("\n") { (name, reason) -> "$name · ${reason.take(100)}" },
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
         }
     }
@@ -595,6 +737,8 @@ internal fun OnlineComicChapterViewer(
     totalChapters: Int,
     initialPageOffset: Int = 0,
     loading: Boolean,
+    error: String?,
+    onRetry: () -> Unit,
     imageUrls: List<String>,
     referer: String,
     isMangaDex: Boolean = false,
@@ -616,7 +760,7 @@ internal fun OnlineComicChapterViewer(
     val webtoonListState = androidx.compose.runtime.key(bookTitle, chapterIndex, imageUrls) {
         rememberLazyListState(initialFirstVisibleItemIndex = pageIdx)
     }
-    var showHud by remember { mutableStateOf(true) }
+    var showHud by remember(chapterIndex) { mutableStateOf(true) }
     var scale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
     val swipeAnimX = remember { Animatable(0f) }
@@ -653,9 +797,9 @@ internal fun OnlineComicChapterViewer(
             }
             imageUrls.isEmpty() -> {
                 Column(modifier = Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("本章未能解析到漫画图片，可尝试切换其他漫画源", color = Color.White)
+                    Text(error ?: "未能解析漫画图片", color = Color.White, maxLines = 3, overflow = TextOverflow.Ellipsis)
                     Spacer(Modifier.height(12.dp))
-                    OutlinedButton(onClick = onBack) { Text("返回目录") }
+                    Button(onClick = onRetry) { Text("重试本话") }
                 }
             }
             webtoonMode -> {
@@ -665,22 +809,13 @@ internal fun OnlineComicChapterViewer(
                     modifier = Modifier
                         .fillMaxSize()
                         .pointerInput(Unit) { detectTapGestures(onTap = { showHud = !showHud }) },
-                    contentPadding = PaddingValues(top = 64.dp, bottom = 84.dp)
+                    contentPadding = PaddingValues(top = 120.dp, bottom = 112.dp)
                 ) {
                     itemsIndexed(imageUrls) { idx, url ->
                         OnlineComicPage(
                             loader, url, referer, idx, ContentScale.FillWidth,
                             Modifier.fillMaxWidth().heightIn(min = 96.dp)
                         )
-                    }
-                    item {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(20.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            OutlinedButton(enabled = chapterIndex > 0, onClick = onPrevChapter) { Text("← 上一话") }
-                            Button(enabled = chapterIndex + 1 < totalChapters, onClick = onNextChapter) { Text("下一话 →") }
-                        }
                     }
                 }
             }
@@ -750,13 +885,14 @@ internal fun OnlineComicChapterViewer(
             }
         }
 
-        if (showHud && !loading && imageUrls.size > 1) {
+        if (showHud || loading || imageUrls.isEmpty()) {
             Surface(
                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
                 modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
             ) {
-                Box(Modifier.navigationBarsPadding().padding(horizontal = 12.dp)) {
-                    PageNavigator(pageIdx, imageUrls.size) { target ->
+                Column(Modifier.navigationBarsPadding().padding(horizontal = 12.dp)) {
+                    ChapterControls(true, chapterIndex, totalChapters, onPrevChapter, onOpenToc, onNextChapter)
+                    if (!loading && imageUrls.size > 1) PageNavigator(pageIdx, imageUrls.size) { target ->
                         pageIdx = target
                         scale = 1f
                         panOffset = Offset.Zero
@@ -767,49 +903,54 @@ internal fun OnlineComicChapterViewer(
         }
 
         // Floating Top Bar
-        AnimatedVisibility(visible = showHud, modifier = Modifier.align(Alignment.TopCenter)) {
+        AnimatedVisibility(visible = showHud || loading || imageUrls.isEmpty(), modifier = Modifier.align(Alignment.TopCenter)) {
             Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f), modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier.statusBarsPadding().padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回") }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(chapterTitle, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(
-                            text = if (webtoonMode) "$bookTitle · 条漫模式 (${imageUrls.size} 页)" else "$bookTitle · 第 ${pageIdx + 1}/${imageUrls.size.coerceAtLeast(1)} 页",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                Column(Modifier.statusBarsPadding().padding(horizontal = 8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回") }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(chapterTitle, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                text = "第 ${chapterIndex + 1}/$totalChapters 话 · $bookTitle",
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(onClick = onOpenToc) {
+                            Icon(Icons.AutoMirrored.Rounded.FormatListBulleted, "目录")
+                        }
                     }
-                    if (isMangaDex) {
+                    Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                        if (isMangaDex) {
+                            FilterChip(
+                                selected = mangaDexQuality == "data",
+                                onClick = onToggleQuality,
+                                label = { Text(if (mangaDexQuality == "data") "原图" else "省流", style = MaterialTheme.typography.labelSmall) }
+                            )
+                            Spacer(Modifier.width(4.dp))
+                        }
                         FilterChip(
-                            selected = mangaDexQuality == "data",
-                            onClick = onToggleQuality,
-                            label = { Text(if (mangaDexQuality == "data") "原图" else "省流", style = MaterialTheme.typography.labelSmall) }
+                            selected = !webtoonMode,
+                            onClick = {
+                                webtoonMode = !webtoonMode
+                                scale = 1f
+                                panOffset = Offset.Zero
+                            },
+                            leadingIcon = { Icon(if (webtoonMode) Icons.Rounded.ViewAgenda else Icons.Rounded.SwapHoriz, null, Modifier.size(16.dp)) },
+                            label = { Text(if (webtoonMode) "条漫" else "左右滑") }
                         )
-                        Spacer(Modifier.width(4.dp))
-                    }
-                    FilterChip(
-                        selected = !webtoonMode,
-                        onClick = {
-                            webtoonMode = !webtoonMode
-                            scale = 1f
-                            panOffset = Offset.Zero
-                        },
-                        leadingIcon = { Icon(if (webtoonMode) Icons.Rounded.ViewAgenda else Icons.Rounded.SwapHoriz, null, Modifier.size(16.dp)) },
-                        label = { Text(if (webtoonMode) "条漫" else "左右滑") }
-                    )
-                    if (!webtoonMode) {
-                        Spacer(Modifier.width(4.dp))
-                        FilterChip(
-                            selected = rtlManga,
-                            onClick = { rtlManga = !rtlManga },
-                            label = { Text(if (rtlManga) "右→左" else "左→右") }
-                        )
-                    }
-                    IconButton(onClick = onOpenToc) {
-                        Icon(Icons.AutoMirrored.Rounded.FormatListBulleted, "目录")
+                        if (!webtoonMode) {
+                            Spacer(Modifier.width(4.dp))
+                            FilterChip(
+                                selected = rtlManga,
+                                onClick = { rtlManga = !rtlManga },
+                                label = { Text(if (rtlManga) "右→左" else "左→右") }
+                            )
+                        }
                     }
                 }
             }

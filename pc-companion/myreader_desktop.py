@@ -21,7 +21,7 @@ import pc_regex_worker
 from pc_desktop_native import DesktopInstance, ingest_paths
 from pc_engines import _legado_rule, _rule_document, atomic_json
 from myreader_pc_server import (
-    DEFAULT_HTTP_PORT, EXT_TO_MEDIA_TYPE, STATIC_DIR, configured_storage_dirs, detect_local_ipv4s,
+    DEFAULT_HTTP_PORT, EXT_TO_MEDIA_TYPE, PC_VERSION, STATIC_DIR, configured_storage_dirs, detect_local_ipv4s,
     launch_desktop_window, start_embedded_server, _windows_powershell,
 )
 
@@ -100,7 +100,7 @@ def run_smoke_test(storage_dirs=None):
                         body = response.read()
                         if path == "/api/info" and json.loads(body).get("isPcHost") is not True:
                             raise RuntimeError("The server did not identify itself as a MyReader PC host")
-                        if path == "/api/info" and json.loads(body).get("version") != "4.0.0-pc":
+                        if path == "/api/info" and json.loads(body).get("version") != PC_VERSION:
                             raise RuntimeError("Incorrect desktop version")
                         if path == "/api/version" and not {"libraryVersion", "progressVersion"} <= json.loads(body).keys():
                             raise RuntimeError("The server did not expose library and progress versions")

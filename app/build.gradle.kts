@@ -12,14 +12,17 @@ plugins {
 android {
     namespace = "com.myreader"
     compileSdk = 35
+    if (providers.gradleProperty("liveDiscovery").orNull == "true") {
+        sourceSets.getByName("test").java.srcDir("src/liveDiscovery/java")
+    }
     buildToolsVersion = "35.0.0"
 
     defaultConfig {
         applicationId = "com.myreader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 202612120
-        versionName = "4.0.0"
+        versionCode = 202612130
+        versionName = "4.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

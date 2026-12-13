@@ -1747,6 +1747,17 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   const novelType = type => type === 2 ? '漫画' : '小说';
   let discoverySearch = 0;
   let discoverySources = 0;
+  const discoveryViews = new Map();
+  const discoveryPicks = {
+    0: { id: 'builtin_novel_wikisource_zh', label: '维基文库', titles: ['西游记', '三国演义', '红楼梦', '水浒传'] },
+    2: { id: 'builtin_comic_peppercarrot_cn', label: '全彩中文漫画', titles: ['小辣椒与胡萝卜'] }
+  };
+
+  function readingProgress(read) {
+    if (!read?.lastChapterUrl) return '';
+    const offset = read.sourceType === 2 ? `第 ${read.lastOffset + 1} 页` : `章内 ${Math.round(read.lastOffset * 100)}%`;
+    return `${read.lastChapterTitle || '上次阅读'} · ${offset}`;
+  }
 
   function segments(options, selected, label) {
     return `<div class="discovery-segments" role="group" aria-label="${esc(label)}">
@@ -1759,12 +1770,14 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     const stateNovel = state.novel;
     stateNovel.sources = sources;
     const enabled = new Set(sources.filter(s => s.enabled !== false).map(s => s.id));
-    stateNovel.results = stateNovel.results.filter(r => enabled.has(r.sourceId));
-    if (!enabled.has(stateNovel.sourceId)) stateNovel.sourceId = '';
-    if (!enabled.has(stateNovel.filter)) stateNovel.filter = '';
-    if (stateNovel.detail && !enabled.has(stateNovel.detail.book.sourceId)) {
-      stateNovel.detail = null;
-      stateNovel.showDetail = false;
+    for (const view of [stateNovel, ...discoveryViews.values()]) {
+      view.results = view.results.filter(r => enabled.has(r.sourceId));
+      if (!enabled.has(view.sourceId)) view.sourceId = '';
+      if (!enabled.has(view.filter)) view.filter = '';
+      if (view.detail && !enabled.has(view.detail.book.sourceId)) {
+        view.detail = null;
+        view.showDetail = false;
+      }
     }
     renderNovelTab();
   }
@@ -1864,7 +1877,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           ${discoveryCover({ ...book, referer: book.bookUrl })}
           <div class="online-reads-copy">
             <strong title="${esc(book.title)}">${esc(book.title)}</strong>
-            <small class="muted" title="${esc(book.lastChapterTitle)}">${esc(book.lastChapterTitle || '尚未开始阅读')}</small>
+            <small class="muted" title="${esc(readingProgress(book))}">${esc(readingProgress(book) || '尚未开始阅读')}</small>
             ${book.isFavorite ? `<span class="online-favorite-badge">${icon('star', 12)} 已追更${book.checkedAt && !book.checkError ? ` · ${book.uncachedChapters} 章未缓存` : ''}</span>` : ''}
             ${book.isFavorite && book.checkError ? `<small class="muted" title="${esc(book.checkError)}">检查失败</small>` : ''}
           </div>
@@ -1902,7 +1915,10 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     const { book, chapters, loading, error, info } = detail;
     const cover = info?.coverUrl ? { ...book, coverUrl: info.coverUrl, referer: info.referer } : book;
     const intro = info?.intro || book.intro;
-    const following = state.novel.reads.find(read => read.key === readingKey(book) && read.isFavorite);
+    const read = state.novel.reads.find(item => item.key === readingKey(book));
+    const following = read?.isFavorite;
+    const current = chapters.findIndex(entry => entry.url === read?.lastChapterUrl);
+    const unit = book.sourceType === 2 ? '话' : '章';
     return `<button class="btn discovery-back" data-action="back">${icon('chevron-right', 16)} 返回结果</button>
       <div class="discovery-editorial">
         ${discoveryCover(cover)}
@@ -1911,28 +1927,53 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           <h2>${esc(book.title)}</h2>
           ${book.author ? `<p class="discovery-author">${esc(book.author)}</p>` : ''}
           ${intro ? `<p class="discovery-intro">${esc(intro)}</p>` : ''}
+          ${read?.lastChapterUrl ? `<small class="muted">上次读到 ${esc(readingProgress(read))}</small>` : ''}
           <div class="discovery-book-actions">
+            <button class="btn primary" data-action="start" ${chapters.length ? '' : 'disabled'}>
+              ${icon('book', 16)} ${current >= 0 ? '继续阅读' : '开始阅读'}
+            </button>
             <button class="btn" data-action="favorite" aria-pressed="${!!following}">${icon('star', 16)} ${following ? '已追更' : '加入追更'}</button>
             ${following ? `<button class="btn" data-action="cache-subscription">${icon('download', 16)} 缓存未下载章节</button>` : ''}
-            <button class="btn primary" data-action="save" ${chapters.length ? '' : 'disabled'}>
-              ${icon('download', 16)} ${book.sourceType === 2 ? '打包 .cbz 到书库' : '缓存 TXT 到书库'}
+            <button class="btn" data-action="save" ${chapters.length ? '' : 'disabled'}>
+              ${icon('download', 16)} 下载 ${book.sourceType === 2 ? 'CBZ' : 'TXT'} 到书库
             </button>
           </div>
           ${isMangaDex(book) ? mangaOptions(detail) : ''}
         </div>
       </div>
       <div class="discovery-chapters">
-        <h3>章节目录 ${chapters.length ? `<span>${chapters.length} 章</span>` : ''}</h3>
+        <div class="discovery-directory">
+          <h3>章节目录 ${chapters.length ? `<span>${chapters.length} ${unit}</span>` : ''}</h3>
+          ${chapters.length > 1 ? `<input class="text-input" type="search" data-find-chapter value="${esc(detail.find || '')}" placeholder="序号或章节名" aria-label="筛选章节">
+            <button class="btn sm" data-action="reverse">${detail.reverse ? '倒序' : '正序'}</button>` : ''}
+        </div>
         ${loading ? '<p class="shelf-loading" role="status"><span class="spinner-dot"></span>正在加载目录…</p>'
           : error ? `<div class="discovery-empty"><p role="alert">${esc(error)}</p>
             <button class="btn" data-action="retry">${icon('refresh', 16)} 重试</button></div>`
           : chapters.length ? `<div class="discovery-chapter-grid">${chapters.map((chapter, i) => `
-            <button class="btn discovery-chapter" data-chapter="${i}" title="${esc(chapter.title)}">${esc(chapter.title)}</button>`).join('')}</div>`
-          : '<p class="muted">这个书源没有返回可阅读的章节。</p>'}
+            <button class="btn discovery-chapter" data-chapter="${i}" ${i === current ? 'aria-current="true"' : ''} title="${esc(chapter.title)}">${esc(chapter.title)}</button>`).join('')}</div>
+            <p hidden data-no-chapter class="muted">没有匹配章节，请换个序号或章节名。</p>`
+          : '<p class="muted">这个书源没有返回可阅读的章节。 <button class="btn sm" data-action="retry">重新加载</button></p>'}
       </div>`;
   }
 
-  function renderNovelTab() {
+  function discoveryShelf(type, pick) {
+    const comic = type === 2;
+    const titles = comic ? [pick.titles[0], '飞行魔药', '彩虹魔药', '秘方'] : pick.titles;
+    const captions = comic ? ['全话目录', '第 1 话', '第 2 话', '第 3 话'] : ['吴承恩', '罗贯中', '曹雪芹', '施耐庵'];
+    return `<div class="discovery-shelf ${comic ? 'episodes' : ''}">
+      <div class="discovery-shelf-label"><strong>${comic ? '小辣椒与胡萝卜' : '四大名著'}</strong>
+        <span>${comic ? 'David Revoy · 中文全彩' : '维基文库 · 中文原文'}</span></div>
+      <div class="discovery-picks">${titles.map((title, index) => `
+        <button type="button" data-direct data-keyword="${esc(title)}" aria-label="打开${esc(title)}">
+          <span class="discovery-jacket" aria-hidden="true">${comic ? icon(index ? 'images' : 'book', 32) : esc(title)}</span>
+          <span class="discovery-pick-label"><strong>${esc(title)}</strong><small>${captions[index]}</small></span>
+          ${icon('chevron-right', 16)}
+        </button>`).join('')}</div>
+    </div>`;
+  }
+
+  function renderNovelTab(restore = null) {
     const host = $('#tab-novel');
     const ns = state.novel;
     const sources = ns.sources.filter(s => (s.sourceType ?? 0) === ns.type && s.enabled !== false);
@@ -1940,38 +1981,40 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     const shown = ns.filter ? ns.results.filter(r => r.sourceId === ns.filter) : ns.results;
     const reads = ns.reads.filter(read => read.sourceType === ns.type);
     const oldStrip = host.querySelector('.online-reads-strip');
-    const readsScroll = oldStrip?.scrollLeft || 0;
+    const readsScroll = restore?.readsScroll ?? oldStrip?.scrollLeft ?? 0;
     const expanded = ns.readsExpanded.has(ns.type);
-    const resultScroll = host.querySelector('.discovery-results')?.scrollTop || 0;
-    const detailScroll = host.querySelector('.discovery-detail')?.scrollTop || 0;
+    const resultScroll = restore?.resultScroll ?? host.querySelector('.discovery-results')?.scrollTop ?? 0;
+    const detailScroll = restore?.detailScroll ?? host.querySelector('.discovery-detail')?.scrollTop ?? 0;
+    const pick = discoveryPicks[ns.type];
+    const hasPick = sources.some(s => s.id === pick.id);
+    const progress = new Map(reads.map(read => [read.key, readingProgress(read)]));
     const queryFocused = document.activeElement?.id === 'novel-query';
     const focusedKeyword = host.contains(document.activeElement) && document.activeElement.dataset.keyword;
     const keywords = ns.type === 2
-      ? ['一拳超人', '孤独摇滚', '四叶妹妹', '辉夜大小姐', '飞行魔药']
-      : ['剑来', '雪中悍刀行', '异世界', '穿书', '西游记'];
+      ? ['一拳超人', '孤独摇滚', '四叶妹妹', '辉夜大小姐']
+      : ['剑来', '雪中悍刀行', '异世界', '穿书'];
     host.innerHTML = `<div class="discovery-shell">
-      ${reads.length ? renderOnlineReads(reads, expanded) : ''}
       <div class="discovery-toolbar">
         ${segments([[0, '小说'], [2, '漫画']], ns.type, '发现类型')}
         <form class="novel-search-form">
           ${icon('search', 20)}
           <input id="novel-query" type="search" aria-label="书名或作者" value="${esc(ns.query)}"
             placeholder="搜索${novelType(ns.type)}书名或作者" autocomplete="off" required>
-          <button type="submit" class="btn primary" ${ns.searching ? 'disabled' : ''}>${ns.searching ? '搜索中…' : '搜索'}</button>
+          <button type="submit" class="btn primary" ${sources.length ? '' : 'disabled'}>搜索</button>
         </form>
         <div class="discovery-actions">
-          <button class="btn primary" data-action="import">${icon('plus', 16)} 导入 Legado 书源</button>
+          <button class="btn" data-action="import">${icon('plus', 16)} 导入 Legado 书源</button>
           <button class="btn" data-action="sources">${icon('sliders', 16)} 书源仓库 (${ns.sources.length})</button>
         </div>
         <div class="discovery-keywords" role="group" aria-label="推荐搜索词">
-          <span>试一试</span>
-          ${keywords.map(word => `<button type="button" class="source-chip" data-keyword="${esc(word)}">${esc(word)}</button>`).join('')}
+          ${sources.length ? `<span>全源搜索</span>${keywords.map(word => `<button type="button" class="source-chip" data-keyword="${esc(word)}">${esc(word)}</button>`).join('')}` : ''}
         </div>
       </div>
+      ${reads.length ? renderOnlineReads(reads, expanded) : ''}
       <div class="discovery-panes ${ns.showDetail ? 'show-detail' : ''} ${!shown.length ? 'no-results' : ''}">
         <section class="discovery-master" aria-labelledby="discovery-results-title">
           <div class="discovery-master-head">
-            <h2 id="discovery-results-title">${ns.searched || ns.searching ? '搜索结果' : '搜索范围'} ${ns.searched ? `<span>${shown.length}</span>` : ''}</h2>
+            <h2 id="discovery-results-title">${ns.searched || ns.searching ? '搜索结果' : '搜索范围'} <span>${ns.searched ? shown.length + ' 本' : sources.length + ' 个已启用源'}</span></h2>
             ${sources.length ? `<select class="text-input discovery-source-select" aria-label="搜索书源">
               <option value="">所有已启用书源</option>
               ${sources.map(s => `<option value="${esc(s.id)}" ${ns.sourceId === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
@@ -1984,27 +2027,47 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           </div>
           <div class="discovery-results" aria-busy="${ns.searching}">
             ${ns.searching ? '<p class="shelf-loading" role="status"><span class="spinner-dot"></span>正在搜索书源…</p>'
-              : ns.error ? `<div class="discovery-empty" role="alert">${esc(ns.error)}</div>`
+              : ns.error ? `<div class="discovery-empty" role="alert">${esc(ns.error)}<button class="btn" data-action="search-again">重试</button></div>`
               : shown.length ? shown.map((book, i) => `<button class="discovery-result" data-result="${i}" aria-pressed="${!!ns.detail && readingKey(ns.detail.book) === readingKey(book)}">
                   ${discoveryCover(book)}
                   <span class="discovery-result-copy">
                     <strong>${esc(book.title)}</strong>
+                    ${progress.get(readingKey(book)) ? `<small class="online-favorite-badge">读到 ${esc(progress.get(readingKey(book)))}</small>` : ''}
                     ${book.author ? `<span class="discovery-author">${esc(book.author)}</span>` : ''}
                     ${book.intro ? `<span class="discovery-result-intro">${esc(book.intro)}</span>` : ''}
                     ${discoveryAttribution(book)}
                   </span>
                   ${icon('chevron-right', 16)}
                 </button>`).join('')
+              : !ns.searched && hasPick ? discoveryShelf(ns.type, pick)
               : `<div class="discovery-empty">${icon(sources.length ? 'search' : 'book', 25)}
                 <strong>${ns.searched ? '未找到匹配结果' : sources.length ? `搜索${novelType(ns.type)}` : `暂无已启用的${novelType(ns.type)}源`}</strong>
-                <p>${ns.searched ? '试试其他书名、作者或指定书源。'
-                  : sources.length ? '输入书名或作者开始搜索。' : '导入 Legado 书源，或在书源仓库启用已有书源。'}</p>
+                <p>${ns.searched ? '书源可能暂时无响应，请换个关键词或在书源仓库诊断。'
+                  : sources.length ? '可输入书名、作者，或点击上方关键词搜索。' : '导入 Legado 书源，或在书源仓库启用已有书源。'}</p>
+                ${ns.searched ? `<button class="btn" data-action="search-again">${ns.sourceId ? '搜索全部书源' : '重新搜索'}</button>` : ''}
+                ${!sources.length ? '<button class="btn" data-action="sources">管理书源</button>' : ''}
               </div>`}
           </div>
         </section>
         <section class="discovery-detail" aria-label="作品详情">${renderDiscoveryDetail(ns.detail)}</section>
       </div>
     </div>`;
+    const chapterSearch = host.querySelector('[data-find-chapter]');
+    if (chapterSearch) {
+      const grid = host.querySelector('.discovery-chapter-grid');
+      if (ns.detail.reverse) grid.replaceChildren(...Array.from(grid.children).reverse());
+      chapterSearch.oninput = () => {
+        ns.detail.find = chapterSearch.value;
+        const key = chapterSearch.value.trim().toLowerCase();
+        let matches = 0;
+        for (const button of grid.children) {
+          button.hidden = !button.title.toLowerCase().includes(key) && Number(button.dataset.chapter) + 1 !== Number(key);
+          if (!button.hidden) matches++;
+        }
+        host.querySelector('[data-no-chapter]').hidden = matches > 0;
+      };
+      if (chapterSearch.value) chapterSearch.oninput();
+    }
     host.querySelector('.discovery-results').scrollTop = resultScroll;
     host.querySelector('.discovery-detail').scrollTop = detailScroll;
     const strip = host.querySelector('.online-reads-strip');
@@ -2062,12 +2125,22 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         const type = Number(button.dataset.value);
         if (type === ns.type) return;
         discoverySearch++;
-        Object.assign(ns, { type, sourceId: '', filter: '', results: [], detail: null, showDetail: false,
-          searched: false, searching: false, error: '' });
-        renderNovelTab();
+        discoveryViews.set(ns.type, {
+          query: ns.query, sourceId: ns.sourceId, filter: ns.filter, results: ns.results, searched: ns.searched,
+          error: ns.error, detail: ns.detail?.loading ? null : ns.detail, showDetail: ns.showDetail && !ns.detail?.loading,
+          resultScroll: host.querySelector('.discovery-results').scrollTop,
+          detailScroll: host.querySelector('.discovery-detail').scrollTop, readsScroll: strip?.scrollLeft || 0
+        });
+        const view = discoveryViews.get(type) || { sourceId: '', filter: '', query: '', results: [], detail: null,
+          showDetail: false, searched: false, error: '', resultScroll: 0, detailScroll: 0, readsScroll: 0 };
+        discoveryViews.delete(type);
+        Object.assign(ns, view, { type, searching: false });
+        renderNovelTab(view);
         host.querySelector('.discovery-segments [aria-pressed="true"]').focus();
       } else if (button.dataset.keyword !== undefined) {
-        searchNovel(button.dataset.keyword);
+        const direct = button.hasAttribute('data-direct');
+        ns.sourceId = '';
+        searchNovel(button.dataset.keyword, direct);
       } else if (button.dataset.filter !== undefined) {
         ns.filter = button.dataset.filter;
         if (ns.filter && ns.detail?.book.sourceId !== ns.filter) {
@@ -2079,12 +2152,28 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       } else if (button.dataset.result !== undefined) {
         openDiscoveryBook(shown[Number(button.dataset.result)]);
       } else if (button.dataset.chapter !== undefined) {
-        openOnlineReader(ns.detail, Number(button.dataset.chapter));
+        const index = Number(button.dataset.chapter);
+        const read = reads.find(item => item.key === readingKey(ns.detail.book));
+        openOnlineReader(ns.detail, index, read?.lastChapterUrl === ns.detail.chapters[index].url ? read.lastOffset : 0);
       } else {
         const action = button.dataset.action;
         if (action === 'import') openLegadoImporter();
         if (action === 'sources') openNovelSourcesModal();
         if (action === 'save') openDiscoverySave(ns.detail);
+        if (action === 'start') {
+          const read = reads.find(item => item.key === readingKey(ns.detail.book));
+          const index = ns.detail.chapters.findIndex(entry => entry.url === read?.lastChapterUrl);
+          openOnlineReader(ns.detail, Math.max(0, index), index < 0 ? 0 : read.lastOffset);
+        }
+        if (action === 'reverse') {
+          ns.detail.reverse = !ns.detail.reverse;
+          renderNovelTab();
+          host.querySelector('[data-action="reverse"]').focus({ preventScroll: true });
+        }
+        if (action === 'search-again') {
+          if (!ns.error) ns.sourceId = '';
+          searchNovel(ns.query);
+        }
         if (action === 'cache-subscription') runSubscription(button, ns.detail.book, 'cache', ns.detail.lang);
         if (action === 'favorite') {
           button.disabled = true;
@@ -2098,25 +2187,31 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     };
   }
 
-  async function searchNovel(value) {
+  async function searchNovel(value, direct = false) {
     const ns = state.novel;
     const query = value.trim();
     if (!query) return;
     const request = ++discoverySearch;
-    Object.assign(ns, { query, searching: true, error: '', results: [], filter: '', detail: null, showDetail: false });
+    const sourceId = direct ? discoveryPicks[ns.type].id : ns.sourceId;
+    let match;
+    Object.assign(ns, { query, searching: true, searched: false, error: '', results: [], filter: '', detail: null, showDetail: false });
     renderNovelTab();
     try {
-      const response = await novelPost('search', { query, sourceType: ns.type, sourceId: ns.sourceId || undefined });
+      const response = await novelPost('search', { query, sourceType: ns.type, sourceId: sourceId || undefined });
       if (request !== discoverySearch) return;
       const enabled = new Set(ns.sources.filter(s => s.enabled !== false).map(s => s.id));
       ns.results = (response.results || []).filter(result => enabled.has(result.sourceId));
       ns.searched = true;
+      if (direct && state.tab === 'novel' && !ns.detail && ns.query === query) {
+        match = ns.results.find(book => book.title === query) || (ns.results.length === 1 && ns.results[0]);
+      }
     } catch (err) {
       if (request === discoverySearch) ns.error = err.message;
     } finally {
       if (request === discoverySearch) {
         ns.searching = false;
-        renderNovelTab();
+        if (match) openDiscoveryBook(match);
+        else renderNovelTab();
       }
     }
   }
@@ -2452,14 +2547,23 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   function openDiscoverySave(detail) {
     const { book, chapters } = detail;
     const comic = book.sourceType === 2;
-    openModal(comic ? '打包 .cbz 到书库' : '缓存 TXT 到书库', `<form class="discovery-form">
+    const unit = comic ? '话' : '章';
+    const read = state.novel.reads.find(item => item.key === readingKey(book));
+    const current = Math.max(0, chapters.findIndex(entry => entry.url === read?.lastChapterUrl));
+    openModal(comic ? '下载 CBZ 到书库' : '下载 TXT 到书库', `<form class="discovery-form">
       <div class="source-manager-summary">
         <strong>${esc(book.title)}</strong>
         <label class="source-enabled"><input type="checkbox" id="save-all-chapters"> 全选</label>
       </div>
+      <div class="discovery-range">
+        <label>从 <input class="text-input" type="number" min="1" max="${chapters.length}" value="${current + 1}" name="first"></label>
+        <label>至 <input class="text-input" type="number" min="1" max="${chapters.length}" value="${comic ? current + 1 : Math.min(current + 20, chapters.length)}" name="last"> ${unit}</label>
+        <button type="button" class="btn sm" data-range>选中区间</button>
+        <button type="button" class="btn sm" data-current>仅当前${unit}</button>
+      </div>
       <div class="discovery-save-list">
         ${chapters.map((chapter, i) => `<label class="discovery-save-row">
-          <input type="checkbox" name="chapter" value="${i}" ${comic || i < 20 ? 'checked' : ''}> ${esc(chapter.title)}
+          <input type="checkbox" name="chapter" value="${i}"> ${i + 1}. ${esc(chapter.title)}
         </label>`).join('')}
       </div>
       <p class="discovery-form-status" role="status"></p>
@@ -2471,10 +2575,11 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       const all = card.querySelector('#save-all-chapters');
       const boxes = [...form.querySelectorAll('[name="chapter"]')];
       const status = form.querySelector('[role="status"]');
-      const submit = form.querySelector('button');
+      const submit = form.querySelector('[type="submit"]');
+      const { first, last } = form.elements;
       function renderCount() {
         const count = boxes.filter(box => box.checked).length;
-        status.textContent = `已选 ${count} / ${boxes.length} 章`;
+        status.textContent = `已选 ${count} / ${boxes.length} ${unit}${comic ? ' · 后台打包到「漫画订阅」' : ' · 获取正文时请保持窗口打开'}`;
         all.checked = count === boxes.length;
         all.indeterminate = count > 0 && !all.checked;
         submit.disabled = count === 0;
@@ -2484,12 +2589,28 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         renderCount();
       };
       form.querySelector('.discovery-save-list').onchange = renderCount;
-      renderCount();
+      function selectRange() {
+        const start = first.valueAsNumber, end = last.valueAsNumber;
+        if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end > boxes.length || start > end) {
+          status.textContent = `请输入 1 至 ${boxes.length} 之间的有效区间`;
+          return;
+        }
+        boxes.forEach((box, i) => { box.checked = i + 1 >= start && i + 1 <= end; });
+        renderCount();
+        boxes[start - 1].scrollIntoView({ block: 'nearest' });
+      }
+      form.querySelector('[data-range]').onclick = selectRange;
+      form.querySelector('[data-current]').onclick = () => {
+        first.value = last.value = current + 1;
+        selectRange();
+      };
+      selectRange();
       form.onsubmit = async e => {
         e.preventDefault();
         const chosen = boxes.filter(box => box.checked).map(box => chapters[Number(box.value)]);
         if (!chosen.length) return;
-        [submit, all, ...boxes].forEach(control => { control.disabled = true; });
+        const controls = Array.from(form.elements);
+        controls.forEach(control => { control.disabled = true; });
         try {
           if (comic) {
             await novelPost('save-comic', { title: book.title, sourceId: book.sourceId, chapters: chosen });
@@ -2499,7 +2620,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
             const batch = [];
             for (const chapter of chosen) {
               if (!card.isConnected) return;
-              status.textContent = `正在缓存第 ${batch.length + 1} / ${chosen.length} 章…`;
+              status.textContent = `正在下载 ${batch.length + 1} / ${chosen.length} · ${chapter.title}`;
               const data = await novelPost('chapter-content', { chapterUrl: chapter.url, sourceId: book.sourceId });
               if (!data.content?.trim()) throw new Error(`「${chapter.title}」没有返回正文`);
               batch.push({ title: chapter.title, content: data.content });
@@ -2512,7 +2633,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           if (card.isConnected) closeModal();
         } catch (err) {
           status.textContent = err.message;
-          [submit, all, ...boxes].forEach(control => { control.disabled = false; });
+          controls.forEach(control => { control.disabled = false; });
         }
       };
     });
@@ -2553,8 +2674,9 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     dialog.innerHTML = `<header class="online-reader-toolbar">
       <div class="online-reader-heading"><small>${esc(book.title)}</small><h2 id="online-reader-title" tabindex="-1"></h2></div>
       <div class="online-chapter-nav">
-        <button class="btn" type="button" data-step="-1">上一章</button>
-        <button class="btn" type="button" data-step="1">下一章</button>
+        <button class="btn" type="button" data-step="-1">上一${comic ? '话' : '章'}</button>
+        <span class="online-position"></span>
+        <button class="btn" type="button" data-step="1">下一${comic ? '话' : '章'}</button>
         <button class="btn" type="button" data-reader-toc aria-expanded="false" aria-controls="online-reader-toc">${icon('list', 16)} 目录</button>
       </div>
       <button class="btn icon-btn online-reader-close" type="button" aria-label="关闭在线阅读">${icon('x', 20)}</button>
@@ -2573,11 +2695,12 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       <div class="online-reader-body" tabindex="0" aria-label="${comic ? '漫画页面' : '小说正文'}"></div>
       <aside id="online-reader-toc" class="online-toc" aria-label="章节目录" hidden></aside>
     </div>
-    ${comic ? `<footer class="online-page-nav" hidden>
-      <button class="btn" type="button" data-page="-1">上一页</button>
+    <footer class="online-page-nav" hidden>
+      <button class="btn" type="button" data-page="-1">${comic ? '上一页' : '上一章'}</button>
       <span role="status"></span>
-      <button class="btn" type="button" data-page="1">下一页</button>
-    </footer>` : ''}`;
+      <button class="btn" type="button" data-page="1">${comic ? '下一页' : '下一章'}</button>
+      <button class="btn" type="button" data-download-current></button>
+    </footer>`;
     const body = dialog.querySelector('.online-reader-body');
     const heading = dialog.querySelector('h2');
     const drawer = dialog.querySelector('.online-toc');
@@ -2594,7 +2717,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       lastSaved = signature;
       changed = true;
       saveOnlineRead(detail, { lastChapterUrl: entry.url, lastChapterTitle: entry.title,
-        lastChapterIndex: chapter, lastOffset: position, totalChapters: chapters.length }).then(() => {
+        lastChapterIndex: chapter, lastOffset: position, totalChapters: chapters.length, lang: detail.lang }).then(() => {
         saveFailed = false;
       }).catch(err => {
         if (lastSaved === signature) lastSaved = '';
@@ -2605,6 +2728,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
 
     function recordPosition(offset) {
       position = offset;
+      if (!comic) updatePageNav();
       clearTimeout(saveTimer);
       saveTimer = setTimeout(flushProgress, 240);
     }
@@ -2618,7 +2742,14 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     }
 
     function updatePageNav() {
-      pageNav.hidden = !imageUrls.length;
+      pageNav.hidden = false;
+      if (!comic) {
+        const pct = body.scrollHeight <= body.clientHeight ? 100 : Math.round(position * 100);
+        pageNav.querySelector('[role="status"]').textContent = `本章 ${pct}%`;
+        pageNav.querySelector('[data-page="-1"]').disabled = chapter === 0;
+        pageNav.querySelector('[data-page="1"]').disabled = chapter + 1 === chapters.length;
+        return;
+      }
       pageNav.classList.toggle('online-rtl', !scroll && rtl);
       pageNav.querySelector('[role="status"]').textContent = `${position + 1} / ${imageUrls.length}`;
       pageNav.querySelector('[data-page="-1"]').disabled = position === 0;
@@ -2692,8 +2823,13 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       imageUrls = [];
       frames = [];
       preloaded.clear();
-      if (pageNav) pageNav.hidden = true;
+      pageNav.hidden = true;
+      const download = pageNav.querySelector('[data-download-current]');
+      download.disabled = false;
+      download.title = '';
+      download.innerHTML = `${icon('download', 15)} 下载本${comic ? '话' : '章'}`;
       heading.textContent = chapters[chapter].title;
+      dialog.querySelector('.online-position').textContent = `${chapter + 1} / ${chapters.length}`;
       dialog.querySelector('[data-step="-1"]').disabled = chapter === 0;
       dialog.querySelector('[data-step="1"]').disabled = chapter + 1 === chapters.length;
       body.innerHTML = '<p class="shelf-loading" role="status"><span class="spinner-dot"></span>正在加载章节…</p>';
@@ -2709,11 +2845,13 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           imageUrls = (data.images || []).map(url => novelImageUrl(url, data.referer, book.sourceId));
           if (!imageUrls.length) throw new Error('这个章节没有返回可显示的图片');
           position = Math.max(0, Math.min(imageUrls.length - 1, Math.trunc(requestedOffset)));
+          pageNav.hidden = false;
           renderPages();
         } else {
           if (!data.content?.trim()) throw new Error('这个章节没有返回正文');
           body.innerHTML = `<article class="online-novel-prose">${esc(data.content)}</article>`;
           position = Math.max(0, Math.min(1, requestedOffset));
+          updatePageNav();
           body.scrollTop = position * (body.scrollHeight - body.clientHeight);
         }
         ready = true;
@@ -2774,8 +2912,28 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       } else if (button.dataset.step) {
         if (!drawer.hidden) setDrawer(false);
         load(chapter + Number(button.dataset.step));
-      } else if (button.dataset.page) turn(Number(button.dataset.page));
-      else if ('readerRetry' in button.dataset) load(chapter, requestedOffset);
+      } else if (button.dataset.page) {
+        if (comic) turn(Number(button.dataset.page));
+        else load(chapter + Number(button.dataset.page));
+      } else if ('downloadCurrent' in button.dataset) {
+        const entry = chapters[chapter];
+        const active = request;
+        const title = `${book.title} - ${entry.title}`.slice(0, 500);
+        const pending = comic ? novelPost('save-comic', { title, sourceId: book.sourceId, chapters: [entry] })
+          : novelPost('save-book', { title, chapters: [{ title: entry.title, content: body.querySelector('article').textContent }] });
+        button.disabled = true;
+        button.textContent = '提交中…';
+        pending.then(() => {
+          if (request === active) button.textContent = comic ? '已加入后台任务' : '已保存到书库';
+          if (comic) pollTasks();
+          else refreshCatalog();
+        }).catch(err => {
+          if (request !== active) return;
+          button.textContent = '下载失败，重试';
+          button.title = err.message;
+          button.disabled = false;
+        });
+      } else if ('readerRetry' in button.dataset) load(chapter, requestedOffset);
       else if (button.classList.contains('online-page-retry')) {
         const image = button.previousElementSibling;
         button.hidden = true;
@@ -4634,7 +4792,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       ($('#tab-novel [data-result="' + selected + '"]') || $('#novel-query')).focus({ preventScroll: true });
     } else if (state.tab === 'novel' && (ns.query || ns.searching || ns.searched || ns.error)) {
       discoverySearch++;
-      Object.assign(ns, { results: [], query: '', filter: '', searching: false, searched: false, error: '' });
+      Object.assign(ns, { results: [], query: '', sourceId: '', filter: '', searching: false, searched: false, error: '' });
       renderNovelTab();
       $('#novel-query').focus();
     } else if (state.tab !== 'bookshelf') switchTab('bookshelf');

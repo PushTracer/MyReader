@@ -1830,6 +1830,121 @@ class DesktopApiTests(HttpTests):
             with self.subTest(path=path):
                 self.assertEqual(prose, PcWebNovelScraper.chapter_payload(base + path, source)["content"])
 
+    def test_discovery_respects_local_proxy_only_for_builtin_https_sites(self):
+        from pc_companion import discovery
+        site = ("https", "zh.wikisource.org", 443)
+        with patch.object(discovery, "getproxies", return_value={"https": "http://127.0.0.1:8000"}), \
+             patch.object(discovery, "proxy_bypass", return_value=False):
+            self.assertEqual(("127.0.0.1", 8000), discovery._builtin_proxy(site))
+            self.assertIsNone(discovery._builtin_proxy(("https", "zh.wikisource.org.example", 443)))
+            self.assertIsNone(discovery._builtin_proxy(("https", "zh.wikisource.org", 444)))
+            self.assertIsNone(discovery._builtin_proxy(("http", "zh.wikisource.org", 80)))
+            with patch.object(discovery, "proxy_bypass", return_value=True):
+                self.assertIsNone(discovery._builtin_proxy(site))
+            with patch.object(discovery, "getproxies", return_value={"https": "http://outside.example:8000"}):
+                self.assertIsNone(discovery._builtin_proxy(site))
+
+    def test_wikisource_classics_search_catalog_text_and_save(self):
+        source = {"sourceId": "builtin_novel_wikisource_zh"}
+        self.assertEqual("4.1.0-pc", self.json_request("GET", "/api/info")["version"])
+        with patch.object(pc_engines, "_public_fetch") as fetch:
+            for simplified, traditional, page in (
+                ("水浒传", "水滸傳", "水滸傳_(120回本)"), ("红楼梦", "紅樓夢", "紅樓夢"),
+                ("三国演义", "三國演義", "三國演義"), ("西游记", "西遊記", "西遊記"),
+            ):
+                for query in (simplified, traditional):
+                    book, = self.post("/api/novel/search", dict(source, query=query))["results"]
+                    self.assertEqual("https://zh.wikisource.org/wiki/" + page, unquote(book["bookUrl"]))
+            fetch.assert_not_called()
+            url = book["bookUrl"]
+            catalog = f'''<div class="mw-parser-output"><ul>
+                <li><a href="{url}/序">序</a></li>
+                <li><a href="{url}/第002回">第二回</a></li>
+                <li><a href="/wiki/西遊記/第001回">第一回</a>　靈根育孕源流出</li>
+                <li><a href="{url}/第001回#top">重复</a></li>
+                <li><a href="/wiki/別書/第003回">别书</a></li>
+                <li><a href="https://example.org/wiki/西遊記/第004回">外链</a></li></ul></div>'''
+            fetch.return_value = url, catalog.encode(), Message()
+            chapters = self.post("/api/novel/chapters", book)["chapters"]
+            self.assertEqual(["第一回 靈根育孕源流出", "第二回"], [c["title"] for c in chapters])
+            text = '<div class="mw-parser-output"><div id="headerContainer">导航</div><p>正文</p></div>'
+            fetch.return_value = chapters[0]["url"], text.encode(), Message()
+            payload = self.post("/api/novel/chapter-content", dict(source, chapterUrl=chapters[0]["url"]))
+            self.assertEqual("正文", payload["content"])
+            self.post("/api/novel/save-book", dict(book, chapters=[dict(chapters[0], **payload)]))
+            self.assertIn("正文", (self.root / "西游记.txt").read_text("utf-8"))
+            for invalid in (" ", "该章节为官网 VIP 付费章节，请前往官网订阅或选择免费试读章节。"):
+                self.post("/api/novel/save-book", {"title": "拒绝", "chapters": [{"content": invalid}]}, expected=400)
+            self.assertFalse((self.root / "拒绝.txt").exists())
+
+    def test_builtin_sfacg_text_catalog_and_jjwxc_saved_http_chapter(self):
+        sf = {"sourceId": "builtin_novel_sfacg", "bookUrl": "https://book.sfacg.com/Novel/1"}
+        page = ('<div class="catalog-list"><ul><li><a href="/cover">封面&amp;彩插&amp;版权信息</a></li>'
+                '<li><a href="/start">序章</a></li></ul></div>')
+        with patch.object(pc_engines, "_public_fetch", return_value=(sf["bookUrl"], page.encode(), Message())):
+            chapter, = self.post("/api/novel/chapters", sf)["chapters"]
+            self.assertEqual("序章", chapter["title"])
+        url = "http://www.jjwxc.net/onebook.php?novelid=1&chapterid=1"
+        text = ('<meta charset="gb18030"><div class="novelbody">菜单'
+                '<div id="paragraph_comment_content">第一段<br>第二段</div></div>')
+        secure = url.replace("http:", "https:")
+        with patch.object(pc_engines, "_public_fetch", return_value=(secure, text.encode("gb18030"), Message())) as fetch:
+            payload = self.post("/api/novel/chapter-content", {"sourceId": "builtin_novel_jjwxc", "chapterUrl": url})
+            self.assertEqual(secure, fetch.call_args.args[0])
+            self.assertEqual("第一段\n第二段", payload["content"])
+
+    def test_wikisource_throttle_and_retry_hint(self):
+        from pc_companion.discovery import _WikiThrottle, WebRateLimited
+        throttle = _WikiThrottle()
+        throttle.wait(time.monotonic() + 8)
+        with self.assertRaises(WebRateLimited):
+            throttle.wait(time.monotonic() + 0.1)
+        with self.assertRaisesRegex(WebRateLimited, "429"):
+            throttle.pause("120")
+        with self.assertRaisesRegex(WebRateLimited, "秒后重试"):
+            throttle.wait(time.monotonic() + 8)
+        with patch.object(pc_engines, "_public_fetch", side_effect=WebRateLimited("请稍后重试")):
+            error = self.post("/api/novel/search", {"sourceId": "builtin_novel_wikisource_zh",
+                                                    "query": "普通检索"}, expected=429)
+            self.assertIn("稍后重试", error["error"])
+
+    def test_pepper_series_full_catalog_episode_proxy_and_cbz(self):
+        source = {"sourceId": "builtin_comic_peppercarrot_cn"}
+        base = "https://www.peppercarrot.com"
+        catalog = base + "/cn/webcomics/peppercarrot.html"
+        first = base + "/cn/webcomic/ep01_Test.html"
+        image = base + "/page.png"
+        figures = "".join(f'<figure class="thumbnail translated"><a href="/cn/webcomic/ep{i:02}_Test.html">'
+                          f'<img src="/cover{i}.jpg"></a><figcaption><a>第{i}集</a></figcaption></figure>'
+                          for i in range(39, 0, -1))
+        page = '<img src="/logo.png"><div class="webcomic-page"><img data-src="//www.peppercarrot.com/page.png"></div>'
+        routes = {catalog: figures.encode(), first: page.encode(), image: png_image(2, 3)}
+
+        def fetch(url, *_args, **kwargs):
+            if url == image:
+                self.assertEqual(first, kwargs["headers"]["referer"])
+            return url, routes[url], Message()
+
+        with patch.object(pc_engines, "_public_fetch", side_effect=fetch) as requests:
+            self.assertEqual([], self.post("/api/novel/search", dict(source, query="无关作品"))["results"])
+            book, = self.post("/api/novel/search", dict(source, query="小辣椒与胡萝卜"))["results"]
+            self.assertEqual(catalog, book["bookUrl"])
+            chapters = self.post("/api/novel/chapters", book)["chapters"]
+            self.assertEqual([f"第{i}集" for i in range(1, 40)], [c["title"] for c in chapters])
+            self.assertEqual(1, requests.call_count)
+            episode, = self.post("/api/novel/search", dict(source, query="第1集"))["results"]
+            self.assertEqual(first, self.post("/api/novel/chapters", episode)["chapters"][0]["url"])
+            payload = self.post("/api/novel/chapter-content", dict(source, chapterUrl=chapters[0]["url"]))
+            self.assertEqual([image], payload["images"])
+            query = urlencode(dict(source, url=image, referer=payload["referer"]))
+            self.assertEqual(routes[image], self.request("GET", "/api/novel/image-proxy?" + query)[2])
+            task = self.post("/api/novel/save-comic", dict(book, chapters=chapters[:1]))["taskId"]
+            self.assertEqual("COMPLETED", wait_for(lambda: self.task_finished(task))["status"])
+            path = self.root / "漫画订阅" / "小辣椒与胡萝卜.cbz"
+            self.assertEqual(routes[image], ComicArchiveParser.read_page(path, 0)[0])
+            routes[first] = b'<img src="/logo.png">'
+            self.post("/api/novel/chapter-content", dict(source, chapterUrl=first), expected=400)
+
     def test_legado_static_catalog_self_and_single_episode_fallback(self):
         items = [
             f'<li><a href="/item-{i}">Episode {i}</a><p>{"Hidden needle" if i == 240 else ""}</p></li>'

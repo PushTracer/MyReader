@@ -84,7 +84,9 @@ from pc_companion.discovery import (
     LEGADO_DOWNLOAD_LIMIT,
     PcWebNovelScraper,
     WebDownloadTooLarge,
+    WebRateLimited,
     download_comic_to_cbz,
+    downloadable_text,
     fetch_legado_json,
     fetch_online_image,
     online_image_user_agent,
@@ -143,6 +145,7 @@ from pc_companion.thumbnails import PcThumbnailManager
 from pc_companion.vault import ApiError, PcVault, RequestBody
 
 
+PC_VERSION = "4.1.0-pc"
 STATIC_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static"
 
 
@@ -192,6 +195,7 @@ class PcLibraryIndex(NotesMixin):
         self.sharing_paused = threading.Event()
         self._subscription_thread = None
         self._subscription_jobs = set()
+        self._pepper_catalog = {}
         self._library_version = 1
         self._progress_version = 1
         self._progress_changes = deque(maxlen=self.PROGRESS_HISTORY_LIMIT)
@@ -1817,6 +1821,8 @@ class PcLibraryIndex(NotesMixin):
     def _source_runtime(self, source):
         if source.get("format") != "legado":
             return source
+        if source["id"] == "builtin_comic_peppercarrot_cn":
+            source = dict(source, _catalog_cache=self._pepper_catalog)
         scope = "legado_cookies"
         return dict(source, _cookies=ScopedCookies(
             lambda key: self._store.setting(key, [], scope=scope),
@@ -1926,9 +1932,7 @@ class PcLibraryIndex(NotesMixin):
                             pages = download_comic_to_cbz(source, [chapter], output, reporter,
                                                          progress_range=((number - 1) / len(missing), number / len(missing)))
                         else:
-                            content = PcWebNovelScraper.chapter_payload(chapter["url"], source)["content"].strip()
-                            if not content:
-                                raise ValueError(f'Empty chapter: {chapter["title"]}')
+                            content = downloadable_text(PcWebNovelScraper.chapter_payload(chapter["url"], source)["content"])
                             output.write_text(chapter["title"] + "\n\n" + content + "\n", encoding="utf-8")
                             pages = 0
                         reporter.check_cancelled()
@@ -2255,6 +2259,8 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                 self._send_error_json(403, str(exc))
             except (RemotePreviewTooLarge, WebDownloadTooLarge) as exc:
                 self._send_error_json(413, str(exc))
+            except WebRateLimited as exc:
+                self._send_error_json(429, str(exc))
             except (URLError, TimeoutError, HTTPException):
                 self._send_error_json(502, "The remote host or request timed out or was unavailable")
             except (FileNotFoundError, KeyError, IndexError):
@@ -2345,7 +2351,7 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
             path = urllib.parse.unquote(parsed.path)
 
             if path == "/api/info":
-                self._send_json(200, dict(index.lan_device_info(), port=port or self.server.server_port, version="4.0.0-pc"))
+                self._send_json(200, dict(index.lan_device_info(), port=port or self.server.server_port, version=PC_VERSION))
                 return
 
             if path in ("/api/catalog", "/api/handoff/latest") or path.startswith(
@@ -3259,7 +3265,7 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                     raise ValueError("Each comic chapter requires a title and an HTTP URL")
 
             def run(reporter):
-                with staged_path(index.primary_dir) as output:
+                with index.storage_write(), staged_path(index.primary_dir) as output:
                     pages = download_comic_to_cbz(source, chapters, output, reporter)
                     reporter.check_cancelled()
                     item = index.publish_generated(output, title, "COMIC", {"totalUnits": pages}, folder="漫画订阅")
@@ -3285,7 +3291,7 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                             heading = f"Chapter {i}" + (f" - {heading}" if heading else "")
                         stream.write(heading)
                         stream.write("\n\n")
-                        stream.write(chapter["content"].strip())
+                        stream.write(downloadable_text(chapter["content"]))
                         stream.write("\n\n")
                 return index.publish_generated(temp, title, "TEXT")
 

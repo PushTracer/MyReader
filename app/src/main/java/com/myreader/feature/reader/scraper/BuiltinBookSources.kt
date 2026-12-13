@@ -3,14 +3,14 @@ package com.myreader.feature.reader.scraper
 import com.myreader.core.storage.BookSourceEntity
 
 /**
- * Curated, 100% legal, live-verified built-in Web Novel (网文) & Japanese Manga (日漫) sources.
+ * Built-in Web Novel (网文) & Japanese Manga (日漫) sources.
  * Includes native official API adapters for MangaDex (日漫主力) & Zongheng (正版中文网文),
  * plus pure Legado 3.0 rules for SFACG (SF轻小说), JJWXC (晋江文学城), Wikisource, and Pepper&Carrot.
  */
 object BuiltinBookSources {
 
     private const val APP_HEADERS =
-        """{"User-Agent":"MyReader/2.8 (https://myreader.local; open-source reader)"}"""
+        """{"User-Agent":"MyReader/4.1 (https://github.com/PushTracer/MyReader; Android reader)"}"""
     private const val BROWSER_HEADERS =
         """{"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"}"""
 
