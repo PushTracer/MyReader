@@ -218,6 +218,14 @@ fun StorageSenseScreen(
                                 }
                             }
 
+                            if (data.buckets.any { it.id == "vault" && it.bytes > 0L }) {
+                                Text(
+                                    "隐私空间按实际文件统计，含缩略图和中断的导入。请解锁隐私空间，进入「空间管理」检查。清理缓存不会删除这些文件。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
                             // Action Row: Clean Cache + Jump to PC Storage Offload
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                                 Button(

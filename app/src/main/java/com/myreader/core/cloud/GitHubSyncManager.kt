@@ -336,61 +336,58 @@ class GitHubSyncManager(
         vaultManager: PrivacyVaultManager
     ): Result<LibraryItemEntity> = ioResult {
         writes.withLock {
-            val cloud = cloud()
-            val cloudKey = cloudKey(cloudPassphrase)
-            val localKey = vaultManager.getOrCreateMasterKey()
-            val id = vaultId(item.id)
-            val stem = "$id-${UUID.randomUUID()}"
-            val directory = vaultManager.vaultDir
-            val destination = File(directory, "$stem.mrv")
-            val thumbDestination = File(directory, "$stem.thumb.mrv")
-            val dao = database.libraryDao()
-            var committed = false
-            try {
-                val plainLength = downloadVaultBlob(cloud, item) { input ->
-                    writeCloudFile(destination) { rekeyCloudMrv(input, it, cloudKey, localKey) }
-                } ?: error("云端加密文件不存在")
-                val thumbPath = if (item.hasThumb) {
-                    downloadVaultBlob(cloud, item, thumb = true) { input ->
-                        writeCloudFile(thumbDestination) { rekeyCloudMrv(input, it, cloudKey, localKey) }
-                        thumbDestination.absolutePath
+            vaultManager.fileWrites.withLock {
+                val cloud = cloud()
+                val cloudKey = cloudKey(cloudPassphrase)
+                val localKey = vaultManager.getOrCreateMasterKey()
+                val id = vaultId(item.id)
+                val stem = "$id-${UUID.randomUUID()}"
+                val directory = vaultManager.vaultDir
+                val destination = File(directory, "$stem.mrv")
+                val thumbDestination = File(directory, "$stem.thumb.mrv")
+                val dao = database.libraryDao()
+                var committed = false
+                try {
+                    val plainLength = downloadVaultBlob(cloud, item) { input ->
+                        writeCloudFile(destination) { rekeyCloudMrv(input, it, cloudKey, localKey) }
+                    } ?: error("云端加密文件不存在")
+                    val thumbPath = if (item.hasThumb) {
+                        downloadVaultBlob(cloud, item, thumb = true) { input ->
+                            writeCloudFile(thumbDestination) { rekeyCloudMrv(input, it, cloudKey, localKey) }
+                            thumbDestination.absolutePath
+                        }
+                    } else null
+                    currentCoroutineContext().ensureActive()
+                    val (entity, previous) = database.withTransaction {
+                        val old = dao.getById(id)
+                        check(old == null || old.isPrivate) { "本地书架已有相同 ID 的公开文件" }
+                        val keepProgress = old != null && old.lastOpenedAt > item.uploadedAt
+                        val local = LibraryItemEntity(
+                            id = id, title = item.title, filePath = destination.absolutePath,
+                            mediaType = MediaType.fromWireName(item.mediaType).name,
+                            fileSizeBytes = plainLength, coverPath = thumbPath,
+                            lastPosition = if (keepProgress) checkNotNull(old).lastPosition else item.lastPosition,
+                            totalUnits = if (keepProgress) checkNotNull(old).totalUnits else item.totalUnits,
+                            progress = if (keepProgress) checkNotNull(old).progress else item.progress,
+                            folderTag = old?.folderTag ?: "云端私密空间",
+                            isPrivate = true, createdAt = old?.createdAt ?: item.uploadedAt,
+                            lastOpenedAt = if (keepProgress) checkNotNull(old).lastOpenedAt else item.uploadedAt
+                        )
+                        dao.upsert(local)
+                        local to old
                     }
-                } else null
-                currentCoroutineContext().ensureActive()
-                val (entity, previous) = database.withTransaction {
-                    val old = dao.getById(id)
-                    check(old == null || old.isPrivate) { "本地书架已有相同 ID 的公开文件" }
-                    val keepProgress = old != null && old.lastOpenedAt > item.uploadedAt
-                    val local = LibraryItemEntity(
-                        id = id, title = item.title, filePath = destination.absolutePath,
-                        mediaType = MediaType.fromWireName(item.mediaType).name,
-                        fileSizeBytes = plainLength, coverPath = thumbPath,
-                        lastPosition = if (keepProgress) checkNotNull(old).lastPosition else item.lastPosition,
-                        totalUnits = if (keepProgress) checkNotNull(old).totalUnits else item.totalUnits,
-                        progress = if (keepProgress) checkNotNull(old).progress else item.progress,
-                        folderTag = old?.folderTag ?: "云端私密空间",
-                        isPrivate = true, createdAt = old?.createdAt ?: item.uploadedAt,
-                        lastOpenedAt = if (keepProgress) checkNotNull(old).lastOpenedAt else item.uploadedAt
-                    )
-                    dao.upsert(local)
-                    local to old
-                }
-                committed = true
-                listOfNotNull(previous?.filePath, previous?.coverPath).forEach { path ->
-                    runCatching {
-                        val old = File(path).canonicalFile
-                        if (old.parentFile == directory.canonicalFile) old.delete()
-                    }
-                }
-                entity
-            } finally {
-                if (!committed) {
-                    // A cancellation can arrive just as Room commits. Preserve files referenced by the row.
-                    withContext(NonCancellable) {
-                        val savedPath = runCatching { dao.getById(id)?.filePath }
-                        if (savedPath.isSuccess && savedPath.getOrNull() != destination.absolutePath) {
-                            destination.delete()
-                            thumbDestination.delete()
+                    committed = true
+                    if (previous != null) runCatching { vaultManager.removeSupersededFiles(previous) }
+                    entity
+                } finally {
+                    if (!committed) {
+                        // A cancellation can arrive just as Room commits. Preserve files referenced by the row.
+                        withContext(NonCancellable) {
+                            val savedPath = runCatching { dao.getById(id)?.filePath }
+                            if (savedPath.isSuccess && savedPath.getOrNull() != destination.absolutePath) {
+                                destination.delete()
+                                thumbDestination.delete()
+                            }
                         }
                     }
                 }

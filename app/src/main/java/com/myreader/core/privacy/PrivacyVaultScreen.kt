@@ -140,7 +140,22 @@ fun PrivacyVaultScreen(
 
     val privateItems by database.libraryDao().observePrivateItems().collectAsState(initial = emptyList())
 
-    // Multi-file encrypted batch importer backed by persistent BackgroundTaskManager
+    var showStorage by remember(unlockState) { mutableStateOf(false) }
+    var pendingDelete by remember(unlockState) { mutableStateOf<LibraryItemEntity?>(null) }
+    var interrupted by remember(unlockState) { mutableStateOf(false) }
+    if (unlockState == UnlockResult.UNLOCKED_REAL) {
+        LaunchedEffect(Unit) {
+            interrupted = runCatching { vaultManager.takeInterruptedImportNotice() }.getOrDefault(false)
+        }
+    }
+    var residualCount by remember(unlockState) { mutableStateOf(0) }
+    if (unlockState == UnlockResult.UNLOCKED_REAL && !showStorage) {
+        LaunchedEffect(Unit) {
+            residualCount = runCatching { vaultManager.inspectVault().candidates.size }.getOrDefault(0)
+        }
+    }
+
+    // Tasks survive screen changes. Process death is handled by the on-unlock inspection.
     val multiImportToVaultLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
@@ -153,6 +168,9 @@ fun PrivacyVaultScreen(
                 val imported = vaultManager.importUrisToVault(uris) { done, tot ->
                     val frac = done.toFloat() / tot.coerceAtLeast(1)
                     reporter.update(frac, "正在加密写入 $done / $tot …")
+                }
+                check(imported.size == uris.size) {
+                    "已导入 ${imported.size}/${uris.size} 项。请检查剩余空间和原文件后重试未完成项。"
                 }
                 "已安全加密导入 ${imported.size}/${uris.size} 个私密文件"
             }
@@ -327,14 +345,14 @@ fun PrivacyVaultScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
-                                        Column {
+                                        Column(modifier = Modifier.weight(1f)) {
                                             Text(
                                                 text = "私密资产 · ${baseItems.size} 项",
                                                 style = MaterialTheme.typography.titleMedium,
                                                 fontWeight = FontWeight.SemiBold
                                             )
                                             Text(
-                                                text = "占用 ${LocalLibraryManager.formatBytes(totalSizeBytes)} · 缩略图与正文均已全量加密",
+                                                text = "原文件 ${LocalLibraryManager.formatBytes(totalSizeBytes)}",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
@@ -350,6 +368,19 @@ fun PrivacyVaultScreen(
                                                 Text("批量导入")
                                             }
                                         }
+                                    }
+                                }
+
+                                if (unlockState == UnlockResult.UNLOCKED_REAL) {
+                                    if (interrupted) {
+                                        Text(
+                                            "上次导入意外中断。已完成的文件仍在列表中，请检查残留并重新选择未完成的原文件。",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    OutlinedButton(onClick = { showStorage = true }, modifier = Modifier.fillMaxWidth()) {
+                                        Text(if (residualCount > 0) "空间管理 · 有 $residualCount 项待检查" else "空间管理")
                                     }
                                 }
 
@@ -450,7 +481,7 @@ fun PrivacyVaultScreen(
                                         exportDecryptedLauncher.launch("${item.title}.$ext")
                                     },
                                     onDelete = {
-                                        scope.launch { vaultManager.deletePrivateItem(item) }
+                                        pendingDelete = item
                                     }
                                 )
                             }
@@ -458,6 +489,29 @@ fun PrivacyVaultScreen(
                     }
                 }
             }
+        }
+    }
+
+    if (unlockState == UnlockResult.UNLOCKED_REAL) {
+        if (showStorage) VaultStorageDialog(vaultManager) { showStorage = false }
+        pendingDelete?.let { item ->
+            AlertDialog(
+                onDismissRequest = { pendingDelete = null },
+                title = { Text("永久删除私密文件？") },
+                text = { Text("将删除「${item.title}」及本地书签。此操作无法撤销。") },
+                dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消") } },
+                confirmButton = {
+                    TextButton(onClick = {
+                        pendingDelete = null
+                        scope.launch {
+                            runCatching { vaultManager.deletePrivateItem(item) }.onFailure {
+                                val hint = if (it is VaultBusyException) "文件处理中，请稍后重试" else "删除未完成，已保留记录，请刷新后重试"
+                                Toast.makeText(context, hint, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }) { Text("永久删除", color = MaterialTheme.colorScheme.error) }
+                }
+            )
         }
     }
 
@@ -809,6 +863,20 @@ private fun SecureStorageRecoveryCard(
     errorMessage: String,
     onReset: () -> Unit
 ) {
+    var confirmReset by remember { mutableStateOf(false) }
+    if (confirmReset) {
+        AlertDialog(
+            onDismissRequest = { confirmReset = false },
+            title = { Text("重置加密配置？") },
+            text = { Text("这会删除原密钥，已有私密文件可能永久无法解密，且不会释放存储空间。请先尝试重启设备。") },
+            dismissButton = { TextButton(onClick = { confirmReset = false }) { Text("取消") } },
+            confirmButton = {
+                TextButton(onClick = { confirmReset = false; onReset() }) {
+                    Text("确认重置", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        )
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -834,12 +902,12 @@ private fun SecureStorageRecoveryCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = "出于安全策略，MyReader 已禁止回退到明文存储。你可以尝试重启设备，或重置加密配置后重新设置 PIN。",
+                    text = "请先重启设备。重置会删除原密钥，可能导致私密文件永久无法恢复。",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Button(
-                    onClick = onReset,
+                    onClick = { confirmReset = true },
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {

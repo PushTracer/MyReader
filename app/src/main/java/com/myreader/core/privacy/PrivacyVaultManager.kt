@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Base64
+import androidx.room.withTransaction
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.myreader.core.memory.SafeBitmapDecoder
@@ -17,7 +18,13 @@ import com.myreader.core.storage.LibraryItemEntity
 import com.myreader.core.storage.LocalLibraryManager
 import com.myreader.core.storage.MediaType
 import com.myreader.core.storage.MyReaderDatabase
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -302,6 +309,9 @@ class PrivacyVaultManager(
         wipeEphemeralCache()
     }
 
+    internal val fileWrites = Mutex()
+
+    @Synchronized
     fun getOrCreateMasterKey(): SecretKey {
         val prefs = requireSecurePrefs()
         val existing = prefs.getString("vault_aes_key", null)
@@ -309,73 +319,109 @@ class PrivacyVaultManager(
             return SecretKeySpec(Base64.decode(existing, Base64.NO_WRAP), "AES")
         }
         val raw = ByteArray(32).also { SecureRandom().nextBytes(it) }
-        prefs.edit().putString("vault_aes_key", Base64.encodeToString(raw, Base64.NO_WRAP)).apply()
+        check(prefs.edit().putString("vault_aes_key", Base64.encodeToString(raw, Base64.NO_WRAP)).commit()) {
+            "密钥保存失败，已停止导入"
+        }
         return SecretKeySpec(raw, "AES")
+    }
+
+    private val batches = Mutex()
+    private val pendingImport get() = File(context.noBackupFilesDir, "vault-import.pending")
+
+    internal suspend fun takeInterruptedImportNotice(): Boolean = withContext(Dispatchers.IO) {
+        if (!batches.tryLock()) return@withContext false
+        try {
+            requireRealVault()
+            pendingImport.exists().also { if (it) pendingImport.delete() }
+        } finally {
+            batches.unlock()
+        }
     }
 
     suspend fun importUrisToVault(
         uris: List<Uri>,
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
     ): List<LibraryItemEntity> = withContext(Dispatchers.IO) {
-        val imported = mutableListOf<LibraryItemEntity>()
-        uris.forEachIndexed { idx, uri ->
-            onProgress(idx, uris.size)
-            importUriToVault(uri).onSuccess { imported.add(it) }
+        batches.withLock {
+            // No URI, title, PIN or key is persisted. A hard process kill skips finally.
+            val marker = pendingImport
+            check(marker.createNewFile() || marker.isFile) { "无法创建导入记录，请检查剩余存储空间" }
+            try {
+                val imported = mutableListOf<LibraryItemEntity>()
+                uris.forEachIndexed { idx, uri ->
+                    currentCoroutineContext().ensureActive()
+                    onProgress(idx, uris.size)
+                    importUriToVault(uri).onSuccess { imported.add(it) }
+                }
+                onProgress(uris.size, uris.size)
+                imported
+            } finally {
+                marker.delete()
+            }
         }
-        onProgress(uris.size, uris.size)
-        imported
     }
 
     suspend fun importUriToVault(uri: Uri): Result<LibraryItemEntity> = withContext(Dispatchers.IO) {
-        runCatching {
-            val (displayName, sizeBytes) = inspectUriMeta(uri)
-            val mime = context.contentResolver.getType(uri).orEmpty()
-            val mediaType = LocalLibraryManager.detectMediaType(displayName, mime)
-
+        fileWrites.withLock {
+            val job = currentCoroutineContext()
             val id = UUID.randomUUID().toString()
-            val destEncrypted = File(vaultDir, "$id.mrv")
-            val key = getOrCreateMasterKey()
-
-            // Extract encrypted preview thumbnail & video duration directly from source URI (zero plaintext saved to disk!)
-            val (encryptedThumbPath, totalUnits) = createEncryptedThumbnailAndMeta(uri, mediaType, id, key)
-
-            val actualLength = if (sizeBytes > 0L) sizeBytes else {
-                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }?.takeIf { it > 0L }
-                    ?: run {
-                        var count = 0L
-                        context.contentResolver.openInputStream(uri)?.use { ins ->
-                            val buf = ByteArray(32 * 1024)
-                            while (true) {
-                                val r = ins.read(buf)
-                                if (r <= 0) break
-                                count += r
-                            }
+            val destination = File(vaultDir, "$id.mrv")
+            val thumb = File(vaultDir, "$id.thumb.mrv")
+            var committed = false
+            try {
+                val (displayName, sizeBytes) = inspectUriMeta(uri)
+                val mime = context.contentResolver.getType(uri).orEmpty()
+                val mediaType = LocalLibraryManager.detectMediaType(displayName, mime)
+                val key = getOrCreateMasterKey()
+                val resolver = context.contentResolver
+                val length = sizeBytes.takeIf { it > 0L }
+                    ?: resolver.openAssetFileDescriptor(uri, "r")?.use { it.length }?.takeIf { it > 0L }
+                    ?: resolver.openInputStream(uri)?.use { stream ->
+                        val buffer = ByteArray(32 * 1024)
+                        var size = 0L
+                        while (true) {
+                            job.ensureActive()
+                            val count = stream.read(buffer)
+                            if (count < 0) break
+                            check(count > 0)
+                            size += count
                         }
-                        count
-                    }
-            }
+                        size
+                    } ?: error("无法读取源文件")
+                resolver.openInputStream(uri)?.use { input ->
+                    VaultFiles.encrypt(input, destination, length, key) { job.ensureActive() }
+                } ?: error("无法读取源文件")
 
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(destEncrypted).use { out ->
-                    ChunkedAesCrypto.encryptStream(input, out, actualLength, key)
+                val (cover, units) = createEncryptedThumbnailAndMeta(uri, mediaType, id, key)
+                if (cover == null) thumb.delete()
+                job.ensureActive()
+                val entity = LibraryItemEntity(
+                    id = id, title = displayName.substringBeforeLast('.').ifBlank { displayName },
+                    filePath = destination.absolutePath, mediaType = mediaType.name,
+                    fileSizeBytes = length, coverPath = cover, totalUnits = units,
+                    folderTag = "隐私空间", isPrivate = true
+                )
+                withContext(NonCancellable) {
+                    database.libraryDao().upsert(entity)
+                    committed = true
                 }
-            } ?: error("无法读取源文件")
-
-            val entity = LibraryItemEntity(
-                id = id,
-                title = displayName.substringBeforeLast('.').ifBlank { displayName },
-                filePath = destEncrypted.absolutePath,
-                mediaType = mediaType.name,
-                fileSizeBytes = actualLength,
-                coverPath = encryptedThumbPath,
-                totalUnits = totalUnits,
-                folderTag = "隐私空间",
-                isPrivate = true,
-                createdAt = System.currentTimeMillis(),
-                lastOpenedAt = System.currentTimeMillis()
-            )
-            database.libraryDao().upsert(entity)
-            entity
+                Result.success(entity)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                Result.failure(failure)
+            } finally {
+                if (!committed) {
+                    withContext(NonCancellable) {
+                        // A database error must never cause deletion of a possibly committed file.
+                        val saved = runCatching { database.libraryDao().getById(id) }
+                        if (saved.isSuccess && saved.getOrNull() == null) {
+                            destination.delete()
+                            thumb.delete()
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -451,12 +497,104 @@ class PrivacyVaultManager(
         }
     }
 
-    suspend fun deletePrivateItem(item: LibraryItemEntity) = withContext(Dispatchers.IO) {
-        runCatching { File(item.filePath).delete() }
-        item.coverPath?.let { runCatching { File(it).delete() } }
+    private fun requireRealVault() {
+        check(unlockState.value == UnlockResult.UNLOCKED_REAL) { "请重新解锁隐私空间" }
+    }
+
+    private suspend fun <T> maintenance(block: suspend () -> T): T = withContext(Dispatchers.IO) {
+        requireRealVault()
+        if (!fileWrites.tryLock()) throw VaultBusyException()
+        try {
+            block()
+        } finally {
+            fileWrites.unlock()
+        }
+    }
+
+    private suspend fun referencedNames(except: String? = null): Set<String> {
+        val dao = database.libraryDao()
+        val rows = database.withTransaction { dao.getAllPrivateSnapshot() + dao.getAllPublicSnapshot() }
+        return buildSet {
+            for (row in rows) {
+                if (row.id == except) continue
+                for (path in listOfNotNull(row.filePath, row.coverPath)) {
+                    val file = File(path)
+                    add(file.name)
+                    add(file.canonicalFile.name)
+                }
+            }
+        }
+    }
+
+    // Called only by the cloud restore writer after its new row has committed.
+    internal suspend fun removeSupersededFiles(previous: LibraryItemEntity) {
+        val root = vaultDir.canonicalFile
+        val references = referencedNames()
+        for (path in listOfNotNull(previous.filePath, previous.coverPath)) {
+            val file = File(path)
+            if (file.name !in references && file.isFile && file.parentFile?.canonicalFile == root &&
+                !java.nio.file.Files.isSymbolicLink(file.toPath()) && file.name.endsWith(".mrv")
+            ) file.delete()
+        }
+    }
+
+    internal suspend fun inspectVault(): VaultInventory = maintenance {
+        VaultFiles.scan(vaultDir, referencedNames()).also { requireRealVault() }
+    }
+
+    internal suspend fun cleanVault(selection: List<VaultCandidate>): VaultCleanup = maintenance {
+        val job = currentCoroutineContext()
+        database.withTransaction {
+            VaultFiles.clean(vaultDir, referencedNames(), selection) {
+                job.ensureActive()
+                requireRealVault()
+            }
+        }
+    }
+
+    internal suspend fun recoverVaultFile(item: VaultCandidate, type: MediaType) = maintenance {
+        check(item in VaultFiles.scan(vaultDir, referencedNames()).unindexed)
+        val encoded = checkNotNull(requireSecurePrefs().getString("vault_aes_key", null))
+        val key = SecretKeySpec(Base64.decode(encoded, Base64.NO_WRAP), "AES")
+        val job = currentCoroutineContext()
+        val length = VaultFiles.verify(item, key) {
+            job.ensureActive()
+            requireRealVault()
+        }
+        val id = UUID.randomUUID().toString()
+        database.withTransaction {
+            check(item in VaultFiles.scan(vaultDir, referencedNames()).unindexed)
+            requireRealVault()
+            val destination = File(vaultDir, "$id.mrv")
+            check(!destination.exists() && item.file.renameTo(destination))
+            // If Room fails, the complete file remains eligible for another recovery.
+            database.libraryDao().upsert(LibraryItemEntity(
+                id = id, title = "恢复文件 " + id.take(8), filePath = destination.absolutePath,
+                mediaType = type.name, fileSizeBytes = length, folderTag = "隐私空间", isPrivate = true
+            ))
+        }
+    }
+
+    suspend fun deletePrivateItem(item: LibraryItemEntity) = maintenance {
+        val dao = database.libraryDao()
+        database.withTransaction {
+            val row = checkNotNull(dao.getById(item.id))
+            check(row.isPrivate && row.filePath == item.filePath)
+            val protected = referencedNames(except = row.id)
+            val root = vaultDir.canonicalFile
+            val files = listOfNotNull(row.coverPath, row.filePath).map { File(it) }
+            for (file in files) {
+                check(file.canonicalFile.parentFile == root && file.absoluteFile.parentFile?.canonicalFile == root)
+                check(file.name !in protected && !java.nio.file.Files.isSymbolicLink(file.toPath()))
+                check(!file.exists() || file.isFile)
+            }
+            requireRealVault()
+            for (file in files) java.nio.file.Files.deleteIfExists(file.toPath())
+            database.bookmarkDao().deleteForItem(row.id)
+            dao.delete(row)
+        }
         synchronized(decryptedThumbCache) { decryptedThumbCache.remove(item.id) }
-        database.bookmarkDao().deleteForItem(item.id)
-        database.libraryDao().delete(item)
+        Unit
     }
 
     private fun createEncryptedThumbnailAndMeta(
