@@ -15,13 +15,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.myreader.core.storage.MediaType
 
 internal enum class ShelfDensity(val label: String, val width: Int, val gap: Int) {
     COMPACT("紧凑", 148, 8),
     STANDARD("标准", 156, 12),
-    RELAXED("宽松", 180, 16)
+    RELAXED("宽松", 180, 16);
+
+    fun listMinWidth(fontScale: Float): Dp = ((width * 2 + 20) * fontScale.coerceAtLeast(1f)).dp
 }
 
 @Stable
@@ -52,6 +55,7 @@ internal class ShelfLocation {
 internal fun ShelfOptions(
     state: BookshelfViewState,
     remote: Boolean,
+    canShowSidebar: Boolean = false,
     onSelect: () -> Unit,
     onFolders: () -> Unit,
     onSync: () -> Unit
@@ -70,6 +74,9 @@ internal fun ShelfOptions(
             HorizontalDivider()
             option(if (state.hideCovers) "显示封面" else "隐藏封面", state::toggleHideCovers)
             option(if (state.listMode) "网格视图" else "列表视图", state::toggleListMode)
+            if (canShowSidebar) {
+                option(if (state.showFolderSidebar) "收起文件夹侧栏" else "展开文件夹侧栏", state::toggleFolderSidebar)
+            }
             option(if (state.showRecommendations) "隐藏阅读推荐" else "显示阅读推荐", state::toggleRecommendations)
             HorizontalDivider()
             ShelfDensity.entries.forEach { value ->

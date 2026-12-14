@@ -65,6 +65,14 @@ def check_ui(base, index):
         print("900x600", first_y, visible, flush=True)
         capture("bookshelf-900")
         assert first_y <= 150 and visible >= 3
+        for narrow in (760, 600, 520):
+            page.set_viewport_size({"width": narrow, "height": 650})
+            rows.first.wait_for()
+            btn = rows.first.locator(".item-more").bounding_box()
+            assert btn and btn["x"] + btn["width"] <= narrow, btn
+            assert rows.first.locator(".row-progress .progress-bar").bounding_box()["width"] > 10
+            capture(f"bookshelf-{narrow}")
+        page.set_viewport_size({"width": 900, "height": 600})
         click('[data-cat="NOVEL"]')
         find("#shelf-location").wait_for()
         page.fill("#global-search", "阅读")

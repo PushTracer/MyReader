@@ -164,6 +164,8 @@ fun ToolsHubScreen(
             }
         }
 
+        item(span = { GridItemSpan(cols) }) { com.myreader.DisplayPerformanceCard() }
+
         // Top Bento Highlight Row: Reading Insights Live Heatmap + Skin Studio
         item(span = { GridItemSpan(cols) }) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {

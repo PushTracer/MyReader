@@ -9,6 +9,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -39,6 +40,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -48,6 +50,7 @@ import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.PhoneAndroid
@@ -84,12 +87,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -153,6 +162,10 @@ class BookshelfViewState(context: Context) {
         private set
     var hideCovers by mutableStateOf(runCatching { prefs.getBoolean("hide_covers", false) }.getOrDefault(false))
         private set
+    var showFolderSidebar by mutableStateOf(
+        runCatching { prefs.getBoolean("show_folder_sidebar", true) }.getOrDefault(true)
+    )
+        private set
 
     val remoteCatalogCache = mutableStateMapOf<String, List<LanCatalogItem>>()
 
@@ -165,6 +178,11 @@ class BookshelfViewState(context: Context) {
     fun toggleHideCovers() {
         hideCovers = !hideCovers
         runCatching { prefs.edit().putBoolean("hide_covers", hideCovers).apply() }
+    }
+
+    fun toggleFolderSidebar() {
+        showFolderSidebar = !showFolderSidebar
+        runCatching { prefs.edit().putBoolean("show_folder_sidebar", showFolderSidebar).apply() }
     }
 
     fun updateRemoteItemProgress(
@@ -551,20 +569,52 @@ fun BookshelfScreen(
         }
     }
 
+    val shortcutFocus = remember { FocusRequester() }
+    val searchFocus = remember { FocusRequester() }
+    var searchFocused by remember { mutableStateOf(false) }
+    LaunchedEffect(searchExpanded) {
+        if (!searchExpanded) {
+            searchFocused = false
+            runCatching { shortcutFocus.requestFocus() }
+        }
+    }
     LaunchedEffect(location, location.folder, selectedFilter, searchQuery) { location.resetIfChanged() }
     val density = state.density
+    val fontScale = LocalDensity.current.fontScale
     BoxWithConstraints(
         Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()
+            .focusRequester(shortcutFocus)
             .onPreviewKeyEvent {
-                if (canGoBack && it.key == Key.Escape && it.type == KeyEventType.KeyUp) {
-                    navigateBack()
-                    true
-                } else false
+                val isCtrlF = it.key == Key.F &&
+                    it.isCtrlPressed &&
+                    !it.isAltPressed &&
+                    !it.isMetaPressed &&
+                    !it.isShiftPressed
+                when {
+                    isCtrlF && !selectionMode && !searchFocused -> {
+                        if (it.type == KeyEventType.KeyDown) {
+                            if (!searchExpanded) {
+                                location.searchExpanded = true
+                            } else {
+                                runCatching { searchFocus.requestFocus() }
+                            }
+                        }
+                        true
+                    }
+                    canGoBack && it.key == Key.Escape && it.type == KeyEventType.KeyUp -> {
+                        navigateBack()
+                        true
+                    }
+                    else -> false
+                }
             }
+            .focusable()
     ) {
-        val sidebar = maxWidth >= 720.dp && maxHeight >= 420.dp
+        val canShowSidebar = maxWidth >= 720.dp && maxHeight >= 420.dp
+        val sidebar = canShowSidebar && state.showFolderSidebar
+        val wideActions = maxWidth >= 600.dp
         val dockSpace = if (!isExpandedScreen || maxHeight < 480.dp) 92.dp else 12.dp
-        Column(Modifier.fillMaxSize().padding(horizontal = if (sidebar) 20.dp else 12.dp)) {
+        Column(Modifier.fillMaxSize().padding(horizontal = if (canShowSidebar) 20.dp else 12.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 if (canGoBack) {
                     IconButton(onClick = ::navigateBack) {
@@ -581,10 +631,12 @@ fun BookshelfScreen(
                         }
                     }
                     searchExpanded -> {
-                        val focus = remember { FocusRequester() }
                         OutlinedTextField(
                             value = searchQuery, onValueChange = { location.query = it },
-                            modifier = Modifier.weight(1f).focusRequester(focus),
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(searchFocus)
+                                .onFocusChanged { searchFocused = it.isFocused },
                             placeholder = { Text("搜索书名或文件夹", maxLines = 1) },
                             singleLine = true,
                             trailingIcon = {
@@ -593,7 +645,7 @@ fun BookshelfScreen(
                                 }
                             }
                         )
-                        LaunchedEffect(focus) { focus.requestFocus() }
+                        LaunchedEffect(searchFocus) { runCatching { searchFocus.requestFocus() } }
                     }
                     else -> {
                         Row(Modifier.weight(1f).clickable { showRepoSheet = true }.padding(vertical = 10.dp),
@@ -602,6 +654,14 @@ fun BookshelfScreen(
                                 style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Icon(Icons.Rounded.KeyboardArrowDown, "切换书库")
+                        }
+                        if (wideActions) {
+                            IconButton(onClick = state::toggleListMode) {
+                                Icon(
+                                    if (listMode) Icons.Rounded.GridView else Icons.AutoMirrored.Rounded.ViewList,
+                                    if (listMode) "切换为网格视图" else "切换为列表视图"
+                                )
+                            }
                         }
                         IconButton(onClick = { location.searchExpanded = true }) { Icon(Icons.Rounded.Search, "搜索") }
                         if (activeRepo == null) {
@@ -614,6 +674,7 @@ fun BookshelfScreen(
                             }
                         }
                         ShelfOptions(state, activeRepo != null,
+                            canShowSidebar = canShowSidebar,
                             onSelect = { selectionMode = true },
                             onFolders = { showFolderSheet = true },
                             onSync = {
@@ -653,7 +714,7 @@ fun BookshelfScreen(
                 }
                 if (activeRepo != null || catalog != null) LazyVerticalGrid(
                     state = location.grid,
-                    columns = GridCells.Adaptive(if (listMode) (density.width * 2 + 20).dp else density.width.dp),
+                    columns = GridCells.Adaptive(if (listMode) density.listMinWidth(fontScale) else density.width.dp),
                     contentPadding = PaddingValues(top = 6.dp, bottom = if (selectionMode) 8.dp else dockSpace),
                     horizontalArrangement = Arrangement.spacedBy(density.gap.dp),
                     verticalArrangement = Arrangement.spacedBy(density.gap.dp),

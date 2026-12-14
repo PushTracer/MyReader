@@ -5,7 +5,6 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
-import android.view.Display
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
@@ -22,6 +21,7 @@ val LocalIsInPiPMode = staticCompositionLocalOf { false }
 
 class MainActivity : FragmentActivity() {
 
+    val displayPerformance by lazy { DisplayPerformance(this) }
     private val externalOpenedItem = mutableStateOf<LibraryItemEntity?>(null)
     private val inPiPModeState = mutableStateOf(false)
     var autoPipParamsProvider: (() -> PictureInPictureParams?)? = null
@@ -30,7 +30,7 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        requestHighestRefreshRate()
+        lifecycle.addObserver(displayPerformance)
 
         val container = (application as MyReaderApplication).container
         handleIncomingIntent(intent, container)
@@ -61,32 +61,7 @@ class MainActivity : FragmentActivity() {
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         inPiPModeState.value = isInPictureInPictureMode
-    }
-
-    /**
-     * Explicitly requests the highest native display refresh rate (90Hz / 120Hz / 144Hz)
-     * at the current physical resolution so OEM ROMs do not throttle the app to 60Hz.
-     */
-    @Suppress("DEPRECATION")
-    private fun requestHighestRefreshRate() {
-        runCatching {
-            val activeDisplay: Display? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                display
-            } else {
-                windowManager.defaultDisplay
-            }
-            val currentMode = activeDisplay?.mode ?: return
-            val bestMode = activeDisplay.supportedModes
-                .filter { it.physicalWidth == currentMode.physicalWidth && it.physicalHeight == currentMode.physicalHeight }
-                .maxByOrNull { it.refreshRate }
-                ?: activeDisplay.supportedModes.maxByOrNull { it.refreshRate }
-                ?: return
-
-            val lp = window.attributes
-            lp.preferredDisplayModeId = bestMode.modeId
-            lp.preferredRefreshRate = bestMode.refreshRate
-            window.attributes = lp
-        }
+        displayPerformance.applyPreference()
     }
 
     override fun onNewIntent(intent: Intent) {
