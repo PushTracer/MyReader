@@ -40,6 +40,37 @@ def check_ui(base, index):
         assert find(".gallery-card .type-title").count() >= 6
         assert find("#shelf-location").is_hidden()
         capture("bookshelf-1280")
+        click("#btn-repo-connect")
+        calls = []
+        failures = [(404, "private-detail"), (401, "pairing_required"), (504, "private-detail")]
+
+        def simulate_peer(route):
+            calls.append(route.request.post_data_json)
+            status, name = failures.pop(0)
+            route.fulfill(status=status, json={"error": name})
+
+        page.route("**/api/lan/peers/add", simulate_peer)
+        submit = "#repo-connect-form button"
+        for address in ("http://me@router:89/", "http://router:89/file", "10.0.0.256", "router:65536"):
+            page.fill("#connect-repo-addr", address)
+            click(submit)
+            assert find("[data-lan-connect-error]").is_visible()
+        page.fill("#connect-repo-addr", "http://192.168.1.5:12345/")
+        page.fill("#connect-repo-pairing", "12")
+        click(submit)
+        assert find('[data-error-kind="pairing"]').is_visible() and not calls
+        for address, kind in (("http://192.168.1.5:12345/", "not_found"), ("reader.local", "pairing"), ("192.168.1.5", "timeout")):
+            page.fill("#connect-repo-addr", address)
+            page.fill("#connect-repo-pairing", "012345")
+            click(submit)
+            find(f'[data-error-kind="{kind}"]').wait_for()
+            assert "private-detail" not in find("[data-lan-connect-error]").inner_text()
+        assert calls[0] == {"host": "192.168.1.5", "port": 12345, "pairingCode": "012345"}
+        assert calls[1]["port"] == calls[2]["port"] == 18923
+        assert len(calls) == 3
+        capture("lan-diagnostics")
+        page.unroute("**/api/lan/peers/add", simulate_peer)
+        back()
         find('[data-item-action="more"]').first.click()
         find("#recycle-item-btn").wait_for()
         click("#delete-item-btn")

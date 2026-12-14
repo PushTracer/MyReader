@@ -1877,7 +1877,7 @@ class DesktopApiTests(HttpTests):
 
     def test_wikisource_classics_search_catalog_text_and_save(self):
         source = {"sourceId": "builtin_novel_wikisource_zh"}
-        self.assertEqual("4.3.0-pc", self.json_request("GET", "/api/info")["version"])
+        self.assertEqual("4.4.0-pc", self.json_request("GET", "/api/info")["version"])
         with patch.object(pc_engines, "_public_fetch") as fetch:
             for simplified, traditional, page in (
                 ("水浒传", "水滸傳", "水滸傳_(120回本)"), ("红楼梦", "紅樓夢", "紅樓夢"),
@@ -2425,6 +2425,22 @@ class DesktopApiTests(HttpTests):
             self.assertEqual(content, self.json_request("GET", f"/api/reader/text/{saved['id']}/chapter/0")["content"])
             self.json_request("DELETE", f"/api/novel/sources/{custom['id']}")
             self.assertNotIn(custom["id"], {s["id"] for s in self.index.novel_sources()})
+
+    def test_lan_handshake_errors_are_actionable_and_redacted(self):
+        peer = {"host": "192.168.1.8", "port": 18923}
+        errors = [
+            (URLError(TimeoutError("private-detail")), 504, "timeout"),
+            (URLError(ConnectionRefusedError("private-detail")), 502, "refused"),
+            (myreader_pc_server.HTTPError("private-detail", 404, "private-detail", {}, None), 404, "404"),
+            (myreader_pc_server.HTTPError("private-detail", 401, "private-detail", {}, None), 401, "pairing_required"),
+        ]
+        for error, status, hint in errors:
+            for path in ("peers/add", "handshake-peer"):
+                with self.subTest(path=path, status=status), patch.object(myreader_pc_server, "handshake_peer", side_effect=error) as request:
+                    reply = self.post("/api/lan/" + path, peer, expected=status)
+                    self.assertIn(hint, reply["error"])
+                    self.assertNotIn("private-detail", reply["error"])
+                    request.assert_called_once()
 
     def test_lan_probe_catalog_download_with_bookmarks_and_bidirectional_sync(self):
         remote_root = self.base / "peer"

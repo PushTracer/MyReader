@@ -117,6 +117,11 @@ class LanSyncClient(
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
+    private val metadataClient = client.newBuilder()
+        .retryOnConnectionFailure(false)
+        .callTimeout(15, TimeUnit.SECONDS)
+        .build()
+
     private val downloads = LanDownloadTransfer(client, fingerprints) { request, baseUrl ->
         request.withPeerAuth(baseUrl)
     }
@@ -289,17 +294,27 @@ class LanSyncClient(
         expectedDeviceId: String? = null
     ): Result<SavedLanRepository> {
         val normalized = normalizeBaseUrl(rawHostOrUrl)
+        if (expectedDeviceId == null && pairingCode.isNotBlank() && !pairingCode.trim().matches(Regex("[0-9]{6}"))) {
+            return Result.failure(IllegalArgumentException("请输入 6 位数字配对码"))
+        }
+        if (!validLanEndpoint(normalized) && !(isBridgeUrl(normalized) && _savedRepositories.value.any { it.baseUrl == normalized })) {
+            return Result.failure(IllegalArgumentException("请输入有效的局域网地址和端口"))
+        }
         if (isSelfAddress(normalized)) {
             return Result.failure(IllegalArgumentException("不能连接本机自身 IP，请在电脑端查看本机局域网地址"))
         }
-        return fetchDeviceInfo(normalized).mapCatching { info ->
+        val previous = _savedRepositories.value.firstOrNull { it.baseUrl.equals(normalized, ignoreCase = true) }
+        return fetchDeviceInfo(normalized, includeAuth = isBridgeUrl(normalized)).mapCatching { info ->
+            if (previous != null && previous.deviceId.isNotBlank() && previous.deviceId != info.deviceId && pairingCode.isBlank()) {
+                error("对端身份已改变，请重新配对")
+            }
             require(expectedDeviceId == null || info.deviceId == expectedDeviceId) { "对端设备与配对码不一致" }
             if (info.deviceId.isNotBlank() && info.deviceId == localDeviceId) {
                 error("不能连接本机自身设备，请输入电脑端显示的局域网 IP")
             }
             val existingToken = findRepositoryByDeviceId(info.deviceId)?.authToken
                 ?.takeIf { it.isNotBlank() }
-                ?: authHeadersFor(normalized)["Authorization"]?.removePrefix("Bearer ")?.trim().orEmpty()
+                ?: previous?.takeIf { it.deviceId == info.deviceId }?.authToken.orEmpty()
             val peerInboundToken = if (info.deviceId.isNotBlank()) {
                 inboundTokenForPeerProvider?.invoke(info.deviceId).orEmpty()
             } else ""
@@ -318,6 +333,7 @@ class LanSyncClient(
             if (info.authRequired && issuedToken.isBlank()) {
                 error("需要输入对端 6 位配对码（或配对码已过期）")
             }
+            currentCoroutineContext().ensureActive()
             saveConnectedRepository(normalized, info, "DIRECT", authToken = issuedToken)
                 ?: error("无法保存本机地址为远程仓库")
         }
@@ -328,7 +344,9 @@ class LanSyncClient(
         val options = code.lanUrls()
         val reachable = options.firstOrNull { url ->
             currentCoroutineContext().ensureActive()
-            !isSelfAddress(url) && fetchDeviceInfo(url, includeAuth = false).getOrNull()?.deviceId == code.deviceId
+            !isSelfAddress(url) && kotlinx.coroutines.withTimeoutOrNull(3500L) {
+                fetchDeviceInfo(url, includeAuth = false).getOrNull()?.deviceId == code.deviceId
+            } == true
         } ?: return Result.failure(IllegalStateException("未找到配对码中的设备，请确认双方位于同一局域网"))
         return connectAndSaveRepository(reachable, localServerPort, code.pairingToken, code.deviceId)
     }
@@ -361,12 +379,15 @@ class LanSyncClient(
         if (existingAuthToken.isNotBlank()) {
             reqBuilder.header("Authorization", "Bearer $existingAuthToken")
         }
-        client.newCall(reqBuilder.build()).execute().use { resp ->
+        metadataClient.newCall(reqBuilder.build()).useTransfer { resp ->
             if (resp.code == 401 || resp.code == 429) {
                 if (resp.code == 429) error("配对尝试次数过多，请稍后再试")
                 error("需要输入对端 6 位配对码或配对码错误")
             }
-            if (!resp.isSuccessful) return@withContext null
+            if (!resp.isSuccessful) {
+                if (resp.code == 404) return@useTransfer null
+                throw LanHttpException(resp.code)
+            }
             runCatching { json.decodeFromString<LanHandshakeResponse>(resp.body?.string().orEmpty()) }.getOrNull()
         }
     }
@@ -653,21 +674,17 @@ class LanSyncClient(
         runCatching {
             val req = Request.Builder().url("${baseUrl.trimEnd('/')}/api/info")
                 .apply { if (includeAuth) withPeerAuth(baseUrl) }.get().build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("连接失败 HTTP ${resp.code}")
-                json.decodeFromString<LanDeviceInfo>(resp.body?.string().orEmpty())
-            }
+            val raw = readLanMetadata { metadataClient.newCall(req).awaitLanText(256L * 1024) }
+            json.decodeFromString<LanDeviceInfo>(raw)
         }
     }
 
     suspend fun fetchCatalog(baseUrl: String): Result<List<LanCatalogItem>> = withContext(Dispatchers.IO) {
         runCatching {
             val req = Request.Builder().url("${baseUrl.trimEnd('/')}/api/catalog").withPeerAuth(baseUrl).get().build()
-            val items = client.newCall(req).execute().use { resp ->
-                if (resp.code == 401) error("设备未配对或令牌已失效，请重新输入配对码连接")
-                if (!resp.isSuccessful) error("获取目录失败 HTTP ${resp.code}")
-                json.decodeFromString<List<LanCatalogItem>>(resp.body?.string().orEmpty()).distinctBy { it.id }
-            }
+            val raw = readLanMetadata { metadataClient.newCall(req).awaitLanText() }
+            val items = json.decodeFromString<List<LanCatalogItem>>(raw).distinctBy { it.id }
+            currentCoroutineContext().ensureActive()
             // Best-effort flush any queued offline progress updates for this peer
             val matchedDeviceId = _savedRepositories.value
                 .firstOrNull { it.baseUrl.equals(baseUrl.trimEnd('/'), ignoreCase = true) }

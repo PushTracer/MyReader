@@ -66,14 +66,6 @@ internal class PreviewController(private val scope: CoroutineScope) {
     }
 }
 
-internal fun lanFailure(e: Throwable): String = when (e) {
-    is java.net.SocketTimeoutException -> "连接超时，请检查共享是否开启、设备是否在同一可互访的网络"
-    is java.net.ConnectException -> "无法连接，请检查对端地址、端口和共享开关"
-    is java.net.UnknownHostException -> "无法解析设备地址，请检查输入"
-    is java.io.FileNotFoundException -> "无法打开缓存文件，请检查剩余空间后重试"
-    else -> e.message?.takeIf { !it.startsWith("/") }?.take(120) ?: "传输中断，请检查剩余空间和网络后重试"
-}
-
 @Composable
 internal fun PreviewBar(controller: PreviewController) {
     val state = controller.status ?: return

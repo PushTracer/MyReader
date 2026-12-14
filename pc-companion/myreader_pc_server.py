@@ -145,7 +145,7 @@ from pc_companion.thumbnails import PcThumbnailManager
 from pc_companion.vault import ApiError, PcVault, RequestBody
 
 
-PC_VERSION = "4.3.0-pc"
+PC_VERSION = "4.4.0-pc"
 STATIC_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static"
 
 
@@ -3379,26 +3379,27 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                     if peer and target != (peer.get("tokenHost", peer["host"]), peer["port"]):
                         raise ApiError(403, "The pull target must be the authenticated repository")
                     return index.pull_item_from_peer(target, self._proxy_item_id(body), body)
-                case ["peers", "add"]:
+                case ["peers", "add"] | ["handshake-peer"]:
+                    adding = action == ["peers", "add"]
                     try:
-                        peer = handshake_peer(host, peer_port, bound_port, index, pairing_code=body.get("pairingCode"), connect=True)
+                        peer = handshake_peer(host, peer_port, bound_port, index,
+                                              pairing_code=body.get("pairingCode"), connect=adding)
                     except HTTPError as exc:
                         if exc.code == 401:
                             raise ApiError(401, "pairing_required") from exc
-                        raise
+                        if exc.code in (403, 404, 408, 429, 503, 504):
+                            raise ApiError(exc.code, "Peer returned HTTP " + str(exc.code)) from exc
+                        raise ApiError(502, "Peer service unavailable") from exc
+                    except (URLError, TimeoutError) as exc:
+                        cause = exc.__cause__ or getattr(exc, "reason", exc)
+                        if isinstance(cause, TimeoutError):
+                            raise ApiError(504, "Peer timeout") from exc
+                        if isinstance(cause, (ConnectionRefusedError, ConnectionResetError, HTTPException)):
+                            raise ApiError(502, "Peer connection refused") from exc
+                        raise ApiError(502, "Peer unreachable") from exc
                     if peer is None:
                         raise ApiError(404, "Paired repository was removed")
-                    return peer
-                case ["handshake-peer"]:
-                    try:
-                        peer = handshake_peer(host, peer_port, bound_port, index, pairing_code=body.get("pairingCode"))
-                    except HTTPError as exc:
-                        if exc.code == 401:
-                            raise ApiError(401, "pairing_required") from exc
-                        raise
-                    if peer is None:
-                        raise ApiError(404, "Paired repository was removed")
-                    return {"ok": True, "peer": peer}
+                    return peer if adding else {"ok": True, "peer": peer}
                 case ["pairing-code", "rotate"]:
                     return {"pairingCode": index.lan.rotate_pairing_code()}
                 case ["sync-settings"]:

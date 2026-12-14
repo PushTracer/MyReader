@@ -172,6 +172,7 @@ internal fun LanSyncScreen(
         val snapshot = remoteCatalog
         interrupted = withContext(Dispatchers.IO) { client.interruptedDownloads(id, snapshot) }
     }
+    var connectionJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var connecting by remember { mutableStateOf(false) }
     var switching by remember { mutableStateOf(false) }
     var showOffloadSheet by remember { mutableStateOf(false) }
@@ -183,11 +184,12 @@ internal fun LanSyncScreen(
         if (connecting) return
         connecting = true
         statusText = "正在连接并验证配对…"
-        scope.launch {
+        connectionJob = scope.launch {
             try {
                 val raw = rawUrl.trim()
                 val saved = if (raw.startsWith("{")) client.connectWithPairingCode(raw, serverPort).getOrThrow()
                     else client.connectAndSaveRepository(raw, serverPort, code).getOrThrow()
+                statusText = "已连接，正在读取目录…"
                 val items = client.fetchCatalog(saved.baseUrl).getOrThrow()
                 val changed = connectedDeviceInfo?.deviceId != saved.deviceId || connectedBaseUrl != saved.baseUrl
                 if (changed) {
@@ -213,9 +215,16 @@ internal fun LanSyncScreen(
                 Toast.makeText(context, statusText, Toast.LENGTH_SHORT).show()
             } finally {
                 connecting = false
+                connectionJob = null
             }
         }
     }
+
+    fun cancelConnection() {
+        connectionJob?.cancel()
+        statusText = if (connectedBaseUrl != null) "已取消，仍显示上次获取的目录" else "已取消连接"
+    }
+    androidx.activity.compose.BackHandler(enabled = connectionJob != null) { cancelConnection() }
 
     val qrImage = remember {
         java.io.File(context.cacheDir, "pairing_qr").apply { mkdirs() }.resolve("pairing.jpg")
@@ -518,12 +527,12 @@ internal fun LanSyncScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                                 Button(
-                                    enabled = !connecting && manualAddress.isNotBlank(),
-                                    onClick = { connectToPeer(manualAddress) },
+                                    enabled = connectionJob != null || (!connecting && manualAddress.isNotBlank()),
+                                    onClick = { if (connectionJob != null) cancelConnection() else connectToPeer(manualAddress) },
                                     shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier.height(52.dp)
                                 ) {
-                                    if (connecting) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                    if (connectionJob != null) Text("取消")
                                     else Text("连接")
                                 }
                             }
@@ -586,7 +595,9 @@ internal fun LanSyncScreen(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
                                 )
-                                IconButton(enabled = !connecting, onClick = { connectToPeer(activeUrl, "") }) {
+                                if (connectionJob != null) {
+                                    TextButton(onClick = { cancelConnection() }) { Text("取消") }
+                                } else IconButton(enabled = !connecting, onClick = { connectToPeer(activeUrl, "") }) {
                                     Icon(Icons.Rounded.Refresh, "刷新对端目录")
                                 }
                             }

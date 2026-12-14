@@ -118,7 +118,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     const text = await res.text();
     let json = null;
     try { json = text ? JSON.parse(text) : {}; } catch { json = { raw: text }; }
-    if (!res.ok) throw new Error(json?.error || `HTTP ${res.status}`);
+    if (!res.ok) throw Object.assign(new Error(json?.error || `HTTP ${res.status}`), { status: res.status });
     return json;
   }
 
@@ -888,6 +888,203 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       button.dataset.lanPeer === focused.lanPeer && button.dataset.lanAction === focused.lanAction)?.focus({ preventScroll: true });
   }
 
+  const DEFAULT_LAN_PORT = 18923;
+
+  function isValidIpv4Address(host) {
+    if (host === '0.0.0.0') return false;
+    const parts = host.split('.');
+    if (parts.length !== 4) return false;
+    return parts.every(part => /^(?:0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255);
+  }
+
+  function isValidLanHostname(host) {
+    if (!host || host.length > 253) return false;
+    if (host.startsWith('.') || host.endsWith('.')) return false;
+    const labels = host.split('.');
+    if (labels.some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))) return false;
+    return !/^[0-9]+$/.test(labels[labels.length - 1]);
+  }
+
+  function parseLanPeerAddress(raw) {
+    const text = String(raw ?? '').trim();
+    const fail = (summary, kind = 'address') => ({
+      ok: false, diagnostic: { kind, summary, detail: '请复制对方显示的地址，例如 http://192.168.1.5:18923/' }
+    });
+    if (!text || /[\s\u0000-\u001F\u007F]/.test(text)) return fail('请输入有效的设备地址');
+    const parts = text.match(/^(?:http:\/\/)?([a-z0-9.-]+)(?::([0-9]+))?\/?$/i);
+    if (!parts) return fail('请输入 IP、主机名或完整的 HTTP 地址，不含路径和账号');
+    const host = parts[1].toLowerCase();
+    const port = parts[2] === undefined ? DEFAULT_LAN_PORT : Number(parts[2]);
+    if (port < 1 || port > 65535 || parts[2]?.length > 5) return fail('端口应为 1 到 65535', 'port');
+    const validHost = /^[0-9.]+$/.test(host) ? isValidIpv4Address(host) : isValidLanHostname(host);
+    if (!validHost) {
+      return {
+        ok: false,
+        diagnostic: {
+          kind: 'address',
+          summary: '设备 IP 或主机名格式无效',
+          detail: '请输入有效的 IPv4 地址（如 192.168.0.5）或局域网主机名（如 my-pc.local）。'
+        }
+      };
+    }
+
+    return { ok: true, host, port };
+  }
+
+  function validateLanPairingCode(raw) {
+    const value = String(raw ?? '').trim();
+    if (!value) return { ok: true, value: '' };
+    if (!/^[0-9]{6}$/.test(value)) {
+      return {
+        ok: false,
+        diagnostic: {
+          kind: 'pairing',
+          summary: '配对码须为 6 位数字',
+          detail: '填写配对码时必须为 6 位纯数字（0–9）；若与对方已配对成功，可将配对码留空。'
+        }
+      };
+    }
+    return { ok: true, value };
+  }
+
+  function isLanPairingRequiredError(err) {
+    const raw = `${String(err?.code || '')} ${String(err?.message || '')}`.toLowerCase();
+    return /pairing[_-]?(?:code[_-]?)?required|pairing required|need pairing|需要配对/.test(raw);
+  }
+
+  function diagnoseLanConnectError(err, action = 'connect') {
+    const verb = action === 'handshake' ? '重新握手' : '连接仓库';
+    const status = Number(err?.status || err?.statusCode || 0);
+    const name = String(err?.name || '').toLowerCase();
+    const raw = `${String(err?.code || '')} ${String(err?.message || '')}`.toLowerCase();
+
+    if (/must be on the local network|could not be resolved/i.test(raw)) {
+      return { kind: 'host', summary: '无法访问此地址', detail: '请输入同一局域网内的设备地址，确认两端可以互访。' };
+    }
+    if (status === 429) return { kind: 'limited', summary: '配对请求过于频繁', detail: '请稍后再试。' };
+    if (isLanPairingRequiredError(err)) {
+      return {
+        kind: 'pairing',
+        summary: `${verb}需要验证 6 位配对码`,
+        detail: '对方设备要求配对验证，或原有配对已失效。请查看对方显示的 6 位配对码并填写后重试。'
+      };
+    }
+
+    if (
+      status === 401 ||
+      status === 403 ||
+      /(?:^|[^:0-9])(?:401|403)(?:$|[^0-9])/.test(raw) ||
+      /pairing[_-]?(?:code[_-]?)?(?:invalid|expired|mismatch|failed|rejected|error|wrong)|(?:invalid|wrong|expired|bad)[_-]?pairing|invalid[_-]?token|token[_-]?expired|unauthorized|forbidden|unpaired|auth[_-]?fail/.test(raw) ||
+      raw.includes('配对') ||
+      raw.includes('未授权') ||
+      raw.includes('令牌')
+    ) {
+      return {
+        kind: 'pairing',
+        summary: '配对已失效或配对码不正确',
+        detail: '对方设备拒绝了当前配对凭证。请核对对方最新显示的 6 位配对码（若对方刷新过配对码请重新输入）后再试。'
+      };
+    }
+
+    if (
+      status === 408 ||
+      status === 504 ||
+      name === 'aborterror' ||
+      name === 'timeouterror' ||
+      /(?:^|[^:0-9])(?:408|504)(?:$|[^0-9])/.test(raw) ||
+      /timed?\s*out|timeout|etimedout|econnaborted|10060|deadline|超时/.test(raw)
+    ) {
+      return {
+        kind: 'timeout',
+        summary: `${verb}超时`,
+        detail: '未能在规定时间内联系到目标设备。请确认两台设备在同一局域网、对方已开启 MyReader 局域网共享，且防火墙或代理未拦截该端口。'
+      };
+    }
+
+    if (
+      /econnrefused|connection\s*refused|actively\s*refused|10061|errno\s*(?:111|61)(?:[^0-9]|$)|econnreset|connection\s*reset|10054|badstatusline|bad\s*status\s*line|remotedisconnected|remote\s*disconnected|wrong[_-]?port|invalid[_-]?port|not\s*http|invalid\s*http|unexpected\s*eof|ssl|tls|拒绝连接|积极拒绝|端口错误|端口无效|无效端口/.test(raw)
+    ) {
+      return {
+        kind: 'port',
+        summary: '端口错误或目标服务未响应',
+        detail: '目标端口拒绝了连接或返回了非同步服务响应。请核对对方 MyReader 显示的端口号（默认 18923），并确认对方已开启局域网共享。'
+      };
+    }
+
+    if (
+      status === 404 ||
+      /(?:^|[^:0-9])404(?:$|[^0-9])/.test(raw) ||
+      /not[\s_-]?found|接口不存在|路径不存在/.test(raw)
+    ) {
+      return {
+        kind: 'not_found',
+        summary: '目标地址返回 404（未找到同步接口）',
+        detail: '该端口正在运行其他 HTTP 服务，或对方 MyReader 版本不兼容。请核对对方设备显示的局域网地址与端口。'
+      };
+    }
+
+    if (/self|loopback|本机/.test(raw)) {
+      return {
+        kind: 'host',
+        summary: '无法连接本机地址',
+        detail: '请填写另一台设备的局域网地址，不能将本机添加为远程同步仓库。'
+      };
+    }
+
+    if (
+      /enotfound|getaddrinfo|11001|name or service not known|nodename nor servname|ehostunreach|enetunreach|10065|10051|no route to host|unreachable|无法解析|主机不可达|网络不可达/.test(raw)
+    ) {
+      return {
+        kind: 'host',
+        summary: '无法解析或访问目标主机',
+        detail: '请检查 IP 地址或主机名是否拼写正确，并确认两台设备处于同一局域网。'
+      };
+    }
+
+    return {
+      kind: 'unknown',
+      summary: `${verb}失败`,
+      detail: '未能与目标设备建立同步连接。请检查设备地址、端口号、6 位配对码以及局域网和防火墙设置后重试。'
+    };
+  }
+
+  function ensureLanConnectFeedback(modal) {
+    if (!modal) return null;
+    let box = modal.querySelector('[data-lan-connect-error]');
+    if (!box) {
+      box = document.createElement('div');
+      box.dataset.lanConnectError = '1';
+      box.setAttribute('role', 'alert');
+      box.setAttribute('aria-live', 'polite');
+      box.hidden = true;
+      box.style.cssText = 'margin:10px 0;padding:10px 12px;border-radius:10px;border:1px solid rgba(220,38,38,0.35);background:rgba(220,38,38,0.10);color:inherit;font-size:13px;line-height:1.5;';
+      const form = modal.querySelector('#repo-connect-form');
+      const list = modal.querySelector('[data-interconnect-peers]');
+      if (form && form.parentNode) form.parentNode.insertBefore(box, form);
+      else if (list && list.parentNode) list.parentNode.insertBefore(box, list);
+      else modal.appendChild(box);
+    }
+    return box;
+  }
+
+  function clearLanConnectFeedback(modal) {
+    const box = modal?.querySelector('[data-lan-connect-error]');
+    if (!box) return;
+    box.hidden = true;
+    box.innerHTML = '';
+    delete box.dataset.errorKind;
+  }
+
+  function showLanConnectFeedback(modal, diagnostic) {
+    const box = ensureLanConnectFeedback(modal);
+    if (!box || !diagnostic) return;
+    const summary = String(diagnostic.summary || '连接失败');
+    const detail = String(diagnostic.detail || '请检查地址、端口、配对码与局域网状态后重试。');
+    box.dataset.errorKind = String(diagnostic.kind || 'unknown');
+    box.innerHTML = `<strong style="display:block;margin-bottom:2px;">${esc(summary)}</strong><div style="opacity:0.9;">${esc(detail)}</div>`;
+    box.hidden = false;
+  }
+
   function mountInterconnect(modal) {
     mountLanDiagnostics(modal);
     const list = modal.querySelector('[data-interconnect-peers]');
@@ -899,27 +1096,67 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       if (!peer || pendingInterconnect.has(key)) return;
       const action = button.dataset.lanAction;
       if (action === 'sync') return syncPeer(peer);
+      clearLanConnectFeedback(modal);
+      const pairingInput = modal.querySelector('#connect-repo-pairing');
+      let validatedCode = '';
+      if (!peer.paired || action === 'handshake') {
+        const pairingCheck = validateLanPairingCode(pairingInput?.value ?? '');
+        if (!pairingCheck.ok) {
+          if (modal.isConnected) {
+            showLanConnectFeedback(modal, pairingCheck.diagnostic);
+            pairingInput?.focus();
+          }
+          toast(pairingCheck.diagnostic.summary);
+          return;
+        }
+        validatedCode = pairingCheck.value;
+      }
       pendingInterconnect.add(key);
       renderInterconnectPeers();
       try {
         if (!peer.paired || action === 'handshake') {
           const route = action === 'handshake' ? 'handshake-peer' : 'peers/add';
           const reqPayload = { ...peerAddress(peer) };
-          const codeInput = modal.querySelector('#connect-repo-pairing')?.value?.trim();
-          if (codeInput) reqPayload.pairingCode = codeInput;
+          if (validatedCode) reqPayload.pairingCode = validatedCode;
           let result;
           try {
             result = await api(`/api/lan/${route}`, {
               method: 'POST', body: JSON.stringify(reqPayload)
             });
           } catch (firstErr) {
-            if (String(firstErr.message || '').includes('pairing_required')) {
+            if (modal.isConnected && !pairingInput && !reqPayload.pairingCode && isLanPairingRequiredError(firstErr)) {
               const entered = window.prompt('该设备首次连接需要验证 6 位配对码，请输入对端显示的配对码：', '');
-              if (!entered || !/^[0-9]{6}$/.test(entered.trim())) {
-                throw new Error('请输入有效的 6 位数字配对码');
+              if (entered === null) {
+                const cancelled = {
+                  kind: 'pairing',
+                  summary: '需要验证 6 位配对码',
+                  detail: '已取消输入配对码。请查看对方显示的 6 位配对码后再试。'
+                };
+                if (modal.isConnected) {
+                  showLanConnectFeedback(modal, cancelled);
+                  pairingInput?.focus();
+                }
+                toast(cancelled.summary);
+                return;
+              }
+              const promptCheck = validateLanPairingCode(entered);
+              if (!promptCheck.ok || !promptCheck.value) {
+                const invalid = promptCheck.ok
+                  ? {
+                      kind: 'pairing',
+                      summary: '配对码须为 6 位数字',
+                      detail: '请输入对方显示的 6 位纯数字配对码后重试。'
+                    }
+                  : promptCheck.diagnostic;
+                if (modal.isConnected) {
+                  showLanConnectFeedback(modal, invalid);
+                  pairingInput?.focus();
+                }
+                toast(invalid.summary);
+                return;
               }
               result = await api(`/api/lan/${route}`, {
-                method: 'POST', body: JSON.stringify({ ...reqPayload, pairingCode: entered.trim() })
+                method: 'POST', body: JSON.stringify({ ...reqPayload, pairingCode: promptCheck.value })
               });
             } else {
               throw firstErr;
@@ -936,7 +1173,12 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           selectRepository(peerKey(currentPeer(peer)));
         }
       } catch (err) {
-        toast(`${action === 'handshake' ? '握手' : '连接'}失败：${err.message}`);
+        const diagnostic = diagnoseLanConnectError(err, action);
+        if (modal.isConnected) {
+          showLanConnectFeedback(modal, diagnostic);
+          if (diagnostic.kind === 'pairing') pairingInput?.focus();
+        }
+        toast(diagnostic.summary);
       } finally {
         pendingInterconnect.delete(key);
         renderInterconnectPeers();
@@ -951,24 +1193,38 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       ${lanDiagnosticsCard()}
       <p class="muted">打开另一台设备的 MyReader 局域网共享，输入其 6 位配对码后选择设备或输入地址连接。</p>
       <div class="list-table" data-interconnect-peers="connect"></div>
-      <form class="inline-form" id="repo-connect-form">
-        <input id="connect-repo-addr" class="text-input" aria-label="设备 IP 与端口" placeholder="设备 IP:端口（例如 192.168.1.5:18923）" required />
-        <input id="connect-repo-pairing" class="text-input" style="max-width:160px;" maxlength="6" inputmode="numeric" aria-label="6 位配对码" placeholder="6 位配对码" />
+      <div data-lan-connect-error="1" role="alert" aria-live="polite" hidden style="margin:10px 0;padding:10px 12px;border-radius:10px;border:1px solid rgba(220,38,38,0.35);background:rgba(220,38,38,0.10);color:inherit;font-size:13px;line-height:1.5;"></div>
+      <form class="inline-form" id="repo-connect-form" novalidate>
+        <input id="connect-repo-addr" class="text-input" aria-label="设备 IP 与端口" placeholder="IP、主机名或 http://地址:端口（默认 18923）" required />
+        <input id="connect-repo-pairing" autocomplete="off" class="text-input" style="max-width:160px;" inputmode="numeric" aria-label="6 位配对码" placeholder="6 位配对码" />
         <button class="btn primary" type="submit">${icon('plus', 17)} 连接仓库</button>
       </form>`, m => {
       mountInterconnect(m);
-      m.querySelector('form').onsubmit = async e => {
+      const form = m.querySelector('#repo-connect-form');
+      const addrInput = form.querySelector('#connect-repo-addr');
+      const pairingInput = form.querySelector('#connect-repo-pairing');
+      addrInput.oninput = () => clearLanConnectFeedback(m);
+      pairingInput.oninput = () => clearLanConnectFeedback(m);
+      form.onsubmit = async e => {
         e.preventDefault();
-        const form = e.currentTarget;
-        const [host, portText] = form.querySelector('#connect-repo-addr').value.trim().split(':');
-        const pairingCode = form.querySelector('#connect-repo-pairing').value.trim();
-        if (!host) return;
-        const port = Number(portText || 18923);
-        const button = form.querySelector('button');
+        clearLanConnectFeedback(m);
+        const parsed = parseLanPeerAddress(addrInput.value);
+        if (!parsed.ok) {
+          showLanConnectFeedback(m, parsed.diagnostic);
+          addrInput.focus();
+          return;
+        }
+        const pairingCheck = validateLanPairingCode(pairingInput.value);
+        if (!pairingCheck.ok) {
+          showLanConnectFeedback(m, pairingCheck.diagnostic);
+          pairingInput.focus();
+          return;
+        }
+        const button = form.querySelector('button[type="submit"]');
         button.disabled = true;
         try {
-          const payload = { host: host.trim(), port };
-          if (pairingCode) payload.pairingCode = pairingCode;
+          const payload = { host: parsed.host, port: parsed.port };
+          if (pairingCheck.value) payload.pairingCode = pairingCheck.value;
           const res = await api('/api/lan/peers/add', { method: 'POST', body: JSON.stringify(payload) });
           await refreshPeers();
           if (m.isConnected) {
@@ -977,13 +1233,15 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           }
           toast('已配对并连接仓库');
         } catch (err) {
-          if (String(err.message || '').includes('pairing_required')) {
-            toast('需要输入对端 6 位配对码');
-            form.querySelector('#connect-repo-pairing')?.focus();
-          } else {
-            toast(`连接失败：${err.message}`);
+          const diagnostic = diagnoseLanConnectError(err, 'connect');
+          if (m.isConnected) {
+            showLanConnectFeedback(m, diagnostic);
+            if (diagnostic.kind === 'pairing') pairingInput.focus();
           }
-        } finally { button.disabled = false; }
+          toast(diagnostic.summary);
+        } finally {
+          if (button) button.disabled = false;
+        }
       };
     });
   }
