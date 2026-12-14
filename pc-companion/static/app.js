@@ -1655,8 +1655,122 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   }
 
 
+  function isWindowsHost() {
+    return (navigator.platform || '').startsWith('Win') || /\bWindows\b/i.test(navigator.userAgent || '');
+  }
+
+  function isComicFolderItem(item, revealedPath = '') {
+    if (!item) return false;
+    if (item.isDirectory || item.isDir || item.isFolder || item.isComicFolder) return true;
+    const mime = String(item.mimeType || '').toLowerCase();
+    if (mime === 'inode/directory' || mime === 'application/x-directory') return true;
+    const fmt = String(item.format || item.fileType || '').toLowerCase();
+    if (fmt === 'folder' || fmt === 'dir') return true;
+    if (String(item.mediaType || '').toUpperCase() === 'COMIC_FOLDER') return true;
+    if (normalizeMediaType(item.mediaType) !== 'COMIC') return false;
+    const ext = String(item.ext ?? item.extension ?? '').trim().toLowerCase();
+    if (ext) return !/^\.?(cbz|zip|cbr|rar|7z|cb7|cbt)$/.test(ext);
+    const ref = String(revealedPath || item.filePath || item.path || item.relativePath || item.fileName || '').trim();
+    if (ref) return ref.endsWith('/') || ref.endsWith('\\') || !/\.(cbz|zip|cbr|rar|7z|cb7|cbt)$/i.test(ref);
+    return null;
+  }
+
+  async function resolveComicFolderState(item) {
+    const known = isComicFolderItem(item);
+    if (known !== null) return known;
+    try {
+      const res = await api(`/api/library/reveal/${encodeURIComponent(item.id)}`, {
+        method: 'POST',
+        body: JSON.stringify({ open: false })
+      });
+      const resolved = isComicFolderItem(item, res?.path || '');
+      return resolved === null ? true : resolved;
+    } catch {
+      return true;
+    }
+  }
+
+  async function recycleLocalFile(item, { confirmText, onSuccess } = {}) {
+    const title = item?.title || '该文件';
+    if (await resolveComicFolderState(item)) {
+      toast('为保护文件夹内其他文件，请到资源管理器操作。');
+      return false;
+    }
+    if (!confirm(confirmText || `将「${title}」移到 Windows 回收站？`)) return false;
+    try {
+      await api(`/api/file/${encodeURIComponent(item.id)}?recycle=1`, { method: 'DELETE' });
+    } catch (err) {
+      toast(`移到回收站失败：${err.message}（请核对原文件与回收站，未执行永久删除）`);
+      return false;
+    }
+    if (onSuccess) await onSuccess();
+    toast('已移到回收站');
+    return true;
+  }
+
+  async function openPermanentDeleteModal(item, { onSuccess, onCancel } = {}) {
+    if (!item?.id) return;
+    if (await resolveComicFolderState(item)) {
+      toast('漫画文件夹受保护，禁止永久删除，请到资源管理器操作');
+      return;
+    }
+    const expectedTitle = String(item.title || '').trim();
+    if (!expectedTitle) {
+      toast('无法获取书名，已取消永久删除');
+      return;
+    }
+    const id = encodeURIComponent(item.id);
+    openModal('确认永久删除', `
+      <form class="item-field" id="perm-delete-form">
+        <p class="muted">此操作将从电脑磁盘彻底删除「<strong>${esc(expectedTitle)}</strong>」，不会进入回收站且无法恢复。</p>
+        <label for="perm-delete-input">请输入完整书名以确认永久删除</label>
+        <input id="perm-delete-input" class="text-input" autocomplete="off" spellcheck="false" placeholder="${esc(expectedTitle)}" required />
+        <div class="detail-toolbar">
+          <button type="button" class="btn" id="perm-delete-cancel">取消</button>
+          <button type="submit" class="btn danger" id="perm-delete-confirm" disabled>${icon('trash', 16)} 确认永久删除</button>
+        </div>
+      </form>`, card => {
+      const form = card.querySelector('#perm-delete-form');
+      const input = card.querySelector('#perm-delete-input');
+      const confirmBtn = card.querySelector('#perm-delete-confirm');
+      const cancelBtn = card.querySelector('#perm-delete-cancel');
+      const syncMatch = () => {
+        confirmBtn.disabled = input.value.trim() !== expectedTitle;
+      };
+      input.addEventListener('input', syncMatch);
+      cancelBtn.onclick = () => {
+        if (onCancel) onCancel();
+        else if (card.isConnected) closeModal();
+      };
+      form.onsubmit = async e => {
+        e.preventDefault();
+        if (confirmBtn.disabled || input.value.trim() !== expectedTitle) return;
+        confirmBtn.disabled = true;
+        cancelBtn.disabled = true;
+        try {
+          if (await resolveComicFolderState(item)) {
+            toast('漫画文件夹受保护，禁止永久删除');
+            if (card.isConnected) closeModal();
+            return;
+          }
+          await api(`/api/file/${id}`, { method: 'DELETE' });
+          if (card.isConnected) closeModal();
+          if (onSuccess) await onSuccess();
+          toast('已永久删除文件');
+        } catch (err) {
+          toast(`永久删除失败：${err.message}`);
+          cancelBtn.disabled = false;
+          syncMatch();
+        }
+      };
+      input.focus();
+    });
+  }
+
   function openItemMenuModal(item) {
     const id = encodeURIComponent(item.id);
+    const win = isWindowsHost();
+    const comicFolder = isComicFolderItem(item);
     const folders = [...new Set([...state.folders, ...state.catalog.map(folderName)])];
     openModal(item.title, `
       <form class="item-field" id="rename-form">
@@ -1679,8 +1793,9 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         <button class="btn" id="copy-path-btn">${icon('copy', 16)} 复制文件路径</button>
         <button class="btn" id="push-phone-btn">${icon('smartphone', 16)} 推送到手机</button>
         ${normalizeMediaType(item.mediaType) === 'PDF' ? `<button class="btn" id="menu-compress-btn">${icon('compress', 16)} PDF 高画质压缩</button>` : ''}
-        ${navigator.platform.startsWith('Win') ? `<button class="btn" id="recycle-item-btn">${icon('trash', 16)} 移到回收站</button>` : ''}
-        <button class="btn danger" id="delete-item-btn">${icon('trash', 16)} 永久删除</button>
+        ${win ? `<button class="btn primary" id="recycle-item-btn">${icon('trash', 16)} 移到回收站（推荐）</button>` : ''}
+        <button class="btn ${win ? 'sm ' : ''}danger" id="delete-item-btn"${comicFolder === true ? ' disabled' : ''}>${icon('trash', 16)} ${comicFolder === true ? '永久删除（漫画文件夹受保护）' : '永久删除…'}</button>
+        ${comicFolder === true ? `<div class="muted" id="comic-folder-protect-note">漫画文件夹受保护，不支持永久删除${win ? '，请到资源管理器操作' : '，请在资源管理器中手动处理'}。</div>` : '<div class="muted" id="comic-folder-protect-note" hidden></div>'}
       </div>`, m => {
       const action = (selector, handler, event = 'click') => {
         m.querySelector(selector).addEventListener(event, async e => {
@@ -1724,19 +1839,53 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       });
       m.querySelector('#menu-compress-btn')?.addEventListener('click', () => openPdfCompressModal(item));
       m.querySelector('#push-phone-btn').onclick = () => openPhonePush([item.id]);
+      let protectComicFolder = comicFolder === true;
+      const deleteBtn = m.querySelector('#delete-item-btn');
+      const protectNote = m.querySelector('#comic-folder-protect-note');
+      const applyComicFolderProtection = () => {
+        protectComicFolder = true;
+        if (deleteBtn) {
+          deleteBtn.disabled = true;
+          deleteBtn.innerHTML = `${icon('trash', 16)} 永久删除（漫画文件夹受保护）`;
+        }
+        if (protectNote) {
+          protectNote.hidden = false;
+          protectNote.textContent = `漫画文件夹受保护，不支持永久删除${win ? '，请到资源管理器操作' : '，请在资源管理器中手动处理'}。`;
+        }
+      };
+      if (comicFolder === null) {
+        resolveComicFolderState(item).then(isFolder => {
+          if (isFolder && m.isConnected) applyComicFolderProtection();
+        });
+      }
       if (m.querySelector('#recycle-item-btn')) action('#recycle-item-btn', async () => {
-        if (!confirm(`将「${item.title}」移到 Windows 回收站？`)) return;
-        await api(`/api/file/${id}?recycle=1`, { method: 'DELETE' });
-        if (m.isConnected) closeModal();
-        await refreshCatalog();
-        toast('已移到回收站');
+        await recycleLocalFile(item, {
+          confirmText: `将「${item.title}」移到 Windows 回收站？`,
+          onSuccess: async () => {
+            if (m.isConnected) closeModal();
+            await refreshCatalog();
+          }
+        });
       });
-      action('#delete-item-btn', async () => {
-        if (!confirm(`确认从电脑磁盘删除「${item.title}」？此操作不可撤销。`)) return;
-        await api(`/api/file/${id}`, { method: 'DELETE' });
-        if (m.isConnected) closeModal();
-        await refreshCatalog();
-        toast('已删除文件');
+      if (deleteBtn) deleteBtn.addEventListener('click', async e => {
+        e.preventDefault();
+        if (deleteBtn.disabled || protectComicFolder) return;
+        deleteBtn.disabled = true;
+        try {
+          if (await resolveComicFolderState(item)) {
+            if (m.isConnected) applyComicFolderProtection();
+            toast('漫画文件夹受保护，不支持永久删除');
+            return;
+          }
+          await openPermanentDeleteModal(item, {
+            onSuccess: refreshCatalog,
+            onCancel: () => openItemMenuModal(item)
+          });
+        } catch (err) {
+          toast(`操作失败：${err.message}`);
+        } finally {
+          if (deleteBtn.isConnected && !protectComicFolder) deleteBtn.disabled = false;
+        }
       });
     });
   }
@@ -4018,30 +4167,48 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
 
   function openStorageDetails() {
     const st = state.storage;
+    const win = isWindowsHost();
     openModal('存储详情', `
       <div class="detail-toolbar">
-        <span class="muted">${st ? `磁盘可用 ${formatBytes(st.freeBytes)} / ${formatBytes(st.totalBytes)}` : '暂无存储数据'}</span>
+        <span class="muted">${st ? `磁盘可用 ${formatBytes(st.freeBytes)} / ${formatBytes(st.totalBytes)}${win ? ' · 清理默认移到回收站' : ''}` : '暂无存储数据'}</span>
         <button class="btn sm" id="st-refresh">${icon('refresh', 15)} 重新测量</button>
       </div>
       ${st ? `
         ${storageSegments(st)}
         <div class="chip-row">${st.buckets.map(b => `<span class="tag-pill"><i class="bucket-dot" style="background:${storageColor(b.color)}"></i>
           ${esc(b.label)} · ${formatBytes(b.bytes)} · ${b.count} 项</span>`).join('')}</div>
-        ${st.duplicates?.length ? `<h3>疑似重复文件（${st.duplicates.length} 组）</h3>
-          <div class="list-table">${st.duplicates.slice(0, 6).map(g => `
-            <div class="list-row">
-              <div><strong>${esc(g.mediaType)} · ${formatBytes(g.sizeBytes)}</strong><div class="muted">${g.items.map(x => esc(x.title)).join(' / ')}</div></div>
-              <button class="btn sm danger storage-delete" data-id="${esc(g.items.at(-1).id)}">删除多余副本</button>
-            </div>`).join('')}</div>` : ''}
+        <h3>重复文件</h3>
+        ${st.duplicatesVerified ? (st.duplicates.length ? '<p class="muted">已通过 SHA-256 核对，请按标题与分类在书库中选择保留项。</p>' :
+          '<p class="muted">未检出相同内容。</p>') :
+          '<button class="btn" id="verify-files">核对相同大小的文件内容</button>'}
+        ${st.duplicatesVerified ? st.duplicates.map(g =>
+          `<div class="list-row"><strong>${esc(g.mediaType)} · ${formatBytes(g.sizeBytes)}</strong>
+           <div class="muted">${g.items.map(x => esc(x.title) + ' · ' + esc(folderName(x))).join('<br>')}</div></div>`
+        ).join('') : ''}
         <h3>大文件</h3>
         <div class="list-table">${st.largestFiles.slice(0, 8).map(f => `
           <div class="list-row">
             <div><strong>${esc(f.title)}</strong><div class="muted">${esc(f.mediaType)} · ${formatBytes(f.sizeBytes)} · ${esc(folderName(f))}</div></div>
             <div class="filter-actions">
               ${f.mediaType === 'PDF' ? `<button class="btn sm storage-compress" data-id="${esc(f.id)}">压缩</button>` : ''}
-              <button class="btn sm danger storage-delete" data-id="${esc(f.id)}">删除</button>
+              <button class="btn sm ${win ? 'primary' : 'danger'} storage-delete" data-id="${esc(f.id)}" data-title="${esc(f.title)}" data-media-type="${esc(f.mediaType)}">${win ? '移到回收站' : '删除'}</button>
             </div>
           </div>`).join('') || '<span class="muted">暂无文件</span>'}</div>` : ''}`, m => {
+      m.querySelector('#verify-files')?.addEventListener('click', async e => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        btn.textContent = '正在逐个核对内容…';
+        try {
+          const report = await api('/api/storage/analyze?verify=1');
+          if (!m.isConnected) return;
+          state.storage = report;
+          openStorageDetails();
+        } catch (err) {
+          toast('检查未完成，请稍后重试');
+          btn.disabled = false;
+          btn.textContent = '重新检查';
+        }
+      });
       m.querySelector('#st-refresh').onclick = async e => {
         e.currentTarget.disabled = true;
         await loadToolsTab();
@@ -4052,15 +4219,36 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       });
       m.querySelectorAll('.storage-delete').forEach(b => {
         b.onclick = async () => {
-          const item = state.catalog.find(x => x.id === b.dataset.id);
-          if (!confirm(`确认删除「${item?.title || '该文件'}」以释放空间？`)) return;
+          if (b.disabled) return;
+          const item = state.catalog.find(x => x.id === b.dataset.id) || {
+            id: b.dataset.id,
+            title: b.dataset.title || '该文件',
+            mediaType: b.dataset.mediaType || ''
+          };
+          b.disabled = true;
           try {
-            await api(`/api/file/${encodeURIComponent(b.dataset.id)}`, { method: 'DELETE' });
-            await refreshCatalog();
-            await loadToolsTab();
-            if (m.isConnected) openStorageDetails();
-            toast('已删除文件');
-          } catch (err) { toast(`删除失败：${err.message}`); }
+            if (win) {
+              await recycleLocalFile(item, {
+                confirmText: `将「${item.title}」移到 Windows 回收站？清空系统回收站后才会释放空间。`,
+                onSuccess: async () => {
+                  await refreshCatalog();
+                  await loadToolsTab();
+                  if (m.isConnected) openStorageDetails();
+                }
+              });
+            } else {
+              await openPermanentDeleteModal(item, {
+                onSuccess: async () => {
+                  await refreshCatalog();
+                  await loadToolsTab();
+                  openStorageDetails();
+                },
+                onCancel: () => openStorageDetails()
+              });
+            }
+          } finally {
+            if (b.isConnected) b.disabled = false;
+          }
         };
       });
     });

@@ -1344,17 +1344,17 @@ fun BookshelfScreen(
         val targets = deleteTargets
         AlertDialog(
             onDismissRequest = { deleteTargets = emptyList() },
-            title = { Text("删除 ${targets.size} 项？") },
-            text = { Text("将删除本机文件和书签，无法撤销。\n" + targets.joinToString("\n", limit = 3) { it.title }) },
+            title = { Text("移入回收站 · ${targets.size} 项") },
+            text = { Text("文件、进度和书签会保留，可在「存储感知与清理」中恢复。\n" + targets.joinToString("\n", limit = 3) { it.title }) },
             confirmButton = {
                 Button(onClick = {
                     deleteTargets = emptyList()
                     exitSelection()
                     scope.launch {
-                        val removed = targets.count { item -> runCatching { libraryManager.deleteItem(item) }.isSuccess }
-                        Toast.makeText(context, "已从书库删除 $removed/${targets.size} 项", Toast.LENGTH_SHORT).show()
+                        val removed = targets.count { item -> runCatching { libraryManager.trashItem(item) }.isSuccess }
+                        Toast.makeText(context, "已移入回收站 $removed/${targets.size} 项", Toast.LENGTH_SHORT).show()
                     }
-                }) { Text("确认删除") }
+                }) { Text("移入回收站") }
             },
             dismissButton = { TextButton(onClick = { deleteTargets = emptyList() }) { Text("取消") } }
         )

@@ -21,8 +21,8 @@ android {
         applicationId = "com.myreader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 202612131
-        versionName = "4.1.1"
+        versionCode = 202612150
+        versionName = "4.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

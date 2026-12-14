@@ -6,6 +6,7 @@ import codecs
 import copy
 import ctypes
 import errno
+import hashlib
 import html
 import hmac
 import io
@@ -88,7 +89,7 @@ class PcStorageAnalyzer:
                 or path.name.startswith(".upload-") or path.suffix.lower() in (".part", ".tmp"))
 
     @classmethod
-    def analyze(cls, items, storage_dirs, vault_dir):
+    def analyze(cls, items, storage_dirs, vault_dir, *, verify=False):
         roots = [Path(root).absolute() for root in storage_dirs]
         usage = shutil.disk_usage(roots[0])
         buckets = {key: {"key": key, "label": label, "bytes": 0, "count": 0, "color": color}
@@ -128,14 +129,47 @@ class PcStorageAnalyzer:
             if any(safe_path(vault, root) for root in roots):
                 for _, info in _walk_files([vault], include_vault=True):
                     add("VAULT", info.st_size)
-        duplicates = [
-            {"mediaType": media, "sizeBytes": size, "count": len(group), "items": group}
-            for (media, size), group in sorted(sizes.items(), key=lambda entry: (-entry[0][1], entry[0][0]))
-            if len(group) >= 2
-        ]
+        # The cheap scan only returns equal-size candidates. Never offer removal on that basis.
+        paths = {item["id"]: Path(item["_path"]) for item in items if item.get("_path")}
+        duplicates = []
+        for (media, size), group in sorted(sizes.items(), key=lambda entry: (-entry[0][1], entry[0][0])):
+            if len(group) < 2:
+                continue
+            by_hash = defaultdict(list)
+            if verify:
+                seen = set()
+                for summary in group:
+                    file = paths.get(summary["id"])
+                    try:
+                        if not file or not any(safe_path(file, root) for root in roots):
+                            continue
+                        before = file.lstat()
+                        if not stat.S_ISREG(before.st_mode) or before.st_size != size or before.st_nlink > 1:
+                            continue
+                        if getattr(before, "st_file_attributes", 0) & 0x400 or file.resolve() in seen:
+                            continue
+                        seen.add(file.resolve())
+                        digest = hashlib.sha256()
+                        with file.open("rb") as stream:
+                            if not os.path.samestat(before, os.fstat(stream.fileno())):
+                                continue
+                            for chunk in iter(lambda: stream.read(256 * 1024), b""):
+                                digest.update(chunk)
+                        after = file.lstat()
+                        if (os.path.samestat(before, after) and after.st_size == before.st_size
+                                and after.st_mtime_ns == before.st_mtime_ns):
+                            by_hash[digest.hexdigest()].append(summary)
+                    except (OSError, RuntimeError):
+                        continue
+            else:
+                by_hash[""] = group
+            for digest, matches in by_hash.items():
+                if len(matches) >= 2:
+                    duplicates.append({"mediaType": media, "sizeBytes": size, "count": len(matches),
+                                       "items": matches, "verified": bool(digest)})
         largest = sorted(largest, key=lambda item: -item["sizeBytes"])[:15]
         app_bytes = sum(bucket["bytes"] for bucket in buckets.values())
-        return {"freeBytes": usage.free, "totalBytes": usage.total, "deviceFreeBytes": usage.free,
+        return {"duplicatesVerified": verify, "freeBytes": usage.free, "totalBytes": usage.total, "deviceFreeBytes": usage.free,
                 "deviceTotalBytes": usage.total, "appTotalBytes": app_bytes, "appUsedBytes": app_bytes,
                 "buckets": list(buckets.values()), "duplicateGroups": duplicates, "duplicates": duplicates,
                 "largestFiles": largest, "largestPublicItems": largest,

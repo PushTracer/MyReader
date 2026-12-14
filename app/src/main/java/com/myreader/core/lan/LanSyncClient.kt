@@ -821,7 +821,7 @@ class LanSyncClient(
                 } else existing
             } else {
                 val ext = LocalLibraryManager.defaultExtension(type)
-                val localId = existing?.id ?: if (sameId == null && !File(libraryManager.libraryDir, "${remote.id}.$ext").exists()) {
+                val localId = existing?.id ?: if (sameId == null && dao.trashEntry(remote.id) == null && !File(libraryManager.libraryDir, "${remote.id}.$ext").exists()) {
                     remote.id
                 } else UUID.randomUUID().toString()
                 val destFile = File(libraryManager.libraryDir, "$localId.$ext")

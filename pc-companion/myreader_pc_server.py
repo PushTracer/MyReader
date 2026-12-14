@@ -145,7 +145,7 @@ from pc_companion.thumbnails import PcThumbnailManager
 from pc_companion.vault import ApiError, PcVault, RequestBody
 
 
-PC_VERSION = "4.1.0-pc"
+PC_VERSION = "4.2.0-pc"
 STATIC_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static"
 
 
@@ -681,6 +681,7 @@ class PcLibraryIndex(NotesMixin):
             item["metadataUpdatedAt"] = max(
                 [modified] + [mark.get("createdAt", 0) for _, mark in self._store.bookmarks(key)
                               if type(mark.get("createdAt")) is int])
+        item["_deleteStamp"] = (info.st_size, info.st_mtime_ns)
         item["_hasProgress"] = "lastOpenedAt" in progress
         return item
 
@@ -753,33 +754,93 @@ class PcLibraryIndex(NotesMixin):
             except OSError:
                 return None
 
-    def delete_file(self, item_id: str, *, recycle=False) -> bool:
+    def delete_file(self, item_id: str, *, recycle: bool = False) -> bool:
+        def is_reparse_link(info: os.stat_result) -> bool:
+            if stat.S_ISLNK(info.st_mode):
+                return True
+            if os.name == "nt":
+                tag = getattr(info, "st_reparse_tag", 0)
+                if tag in (
+                    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+                    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+                ):
+                    return True
+            return False
+
+        def is_link(target: Path, info: os.stat_result | None = None) -> bool:
+            if target.is_symlink():
+                return True
+            is_junction = getattr(target, "is_junction", None)
+            if callable(is_junction) and is_junction():
+                return True
+            return is_reparse_link(target.lstat() if info is None else info)
+
+        def has_link_ancestor(target: Path) -> bool:
+            cur = target.parent
+            while cur != cur.parent and self._is_scan_path(cur):
+                if is_link(cur):
+                    return True
+                cur = cur.parent
+            return False
+
         with self._lock:
+            item = self._items_by_id.get(item_id)
             path = self._indexed_path(item_id)
-            if path is None:
+            if item is None or path is None:
                 return False
+            try:
+                before = path.lstat()
+                if not self._is_scan_path(path) or is_link(path, before) or has_link_ancestor(path):
+                    return False
+            except FileNotFoundError:
+                return False
+            if item.get("_deleteStamp") != (before.st_size, before.st_mtime_ns):
+                raise OSError("File changed since scan; refresh the library")
             if recycle:
                 if sys.platform != "win32":
                     raise ValueError("Windows Recycle Bin is unavailable")
-                from send2trash import send2trash
-
+                if not stat.S_ISREG(before.st_mode):
+                    return False
                 _COMIC_ZIP_POOL.invalidate(path)
-                send2trash(str(path))
-                with self._store.transaction():
-                    self._store.clear_item_data(item_id)
-                self._items_by_id.pop(item_id)
+                try:
+                    from send2trash import send2trash
+
+                    send2trash(str(path))
+                except OSError:
+                    raise
+                except Exception as exc:
+                    raise OSError("Windows Recycle Bin failed") from exc
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise OSError("File still exists after moving to Recycle Bin")
+                self._items_by_id.pop(item_id, None)
                 self._bump_library_version()
                 return True
-            with staged_path(path.parent) as backup:
-                _COMIC_ZIP_POOL.invalidate(path)
-                path.replace(backup)
-                try:
-                    with self._store.transaction():
-                        self._store.clear_item_data(item_id)
-                except Exception:
-                    backup.replace(path)
-                    raise
-            self._items_by_id.pop(item_id)
+            if stat.S_ISDIR(before.st_mode):
+                raise IsADirectoryError("Cannot permanently delete directory")
+            if not stat.S_ISREG(before.st_mode):
+                return False
+            # Never use the auto-cleaned upload staging context for original files.
+            _COMIC_ZIP_POOL.invalidate(path)
+            backup = path.with_name(".myreader-delete-" + secrets.token_hex(16))
+            path.rename(backup)
+            try:
+                staged = backup.lstat()
+                if (is_link(backup, staged) or not stat.S_ISREG(staged.st_mode)
+                        or not os.path.samestat(before, staged)
+                        or (staged.st_size, staged.st_mtime_ns) != (before.st_size, before.st_mtime_ns)):
+                    raise OSError("Target changed during delete")
+                with self._store.transaction():
+                    self._store.clear_item_data(item_id)
+                    backup.unlink()
+            except Exception:
+                if os.path.lexists(backup) and not os.path.lexists(path):
+                    backup.rename(path)
+                raise
+            self._items_by_id.pop(item_id, None)
             self._bump_library_version()
             return True
 
@@ -2024,11 +2085,11 @@ class PcLibraryIndex(NotesMixin):
             if not self._store.execute("DELETE FROM novel_sources WHERE id=?", (source_id,)):
                 raise ApiError(404, "Book source not found")
 
-    def storage_report(self):
+    def storage_report(self, *, verify=False):
         with self._lock:
             items = [dict(item) for item in self._items_by_id.values()]
             roots, vault_dir = self.scan_dirs, self.vault.directory
-        return PcStorageAnalyzer.analyze(items, roots, vault_dir)
+        return PcStorageAnalyzer.analyze(items, roots, vault_dir, verify=verify)
 
     def clean_cache(self):
         with self._lock:
@@ -2565,7 +2626,7 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                 case ("tasks",):
                     result = {"tasks": index.tasks.list_tasks()}
                 case ("storage", "analyze"):
-                    result = index.storage_report()
+                    result = index.storage_report(verify=query.get("verify") == "1")
                 case ("storage", "location"):
                     result = index.storage_location()
                 case ("novel", "sources"):

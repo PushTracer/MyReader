@@ -92,6 +92,7 @@ fun ToolsHubScreen(
     val stats by statsManager.summary.collectAsState()
     val currentStoragePath by libraryManager.currentStoragePath.collectAsState()
     val runningCount = remember(tasks) { tasks.count { it.status == TaskStatus.RUNNING } }
+    val failedCount = tasks.count { it.status == TaskStatus.FAILED }
     var showTaskCenter by remember { mutableStateOf(false) }
     var showStorageLocationSheet by remember { mutableStateOf(false) }
 
@@ -149,7 +150,7 @@ fun ToolsHubScreen(
                         )
                         Spacer(Modifier.width(5.dp))
                         Text(
-                            text = if (runningCount > 0) "任务 ($runningCount)" else "任务中心",
+                            text = if (runningCount > 0) "任务 ($runningCount)" else if (failedCount > 0) "待检查 ($failedCount)" else "任务中心",
                             style = MaterialTheme.typography.labelLarge
                         )
                     }

@@ -394,6 +394,29 @@ class LibraryDatabaseMigrationTest {
         }
     }
 
+    @Test
+    fun v5TrashIsReversibleAndDoesNotLoseReadingState() {
+        val (connection, db) = openRealSqlite("trash_v5.db")
+        connection.use {
+            db.execSQL("CREATE TABLE library_items (id TEXT NOT NULL PRIMARY KEY,title TEXT NOT NULL,filePath TEXT NOT NULL)")
+            db.execSQL("INSERT INTO library_items VALUES ('first','Book','/tmp/first')")
+            MyReaderDatabase.MIGRATION_1_4.migrate(db)
+            db.execSQL("UPDATE library_items SET lastPosition=123, progress=0.5")
+            db.execSQL("INSERT INTO bookmarks (itemId,label,position,excerpt,note,createdAt) VALUES ('first','chapter',123,'excerpt','test',1000)")
+            MyReaderDatabase.MIGRATION_4_5.migrate(db)
+            val visible = "SELECT count(*) FROM library_items WHERE isPrivate=0 AND id NOT IN (SELECT itemId FROM library_trash)"
+            assertEquals("1", db.queryScalar(visible))
+            db.execSQL("INSERT INTO library_trash VALUES ('first',1000,'/tmp/first',4096,5)")
+            MyReaderDatabase.MIGRATION_4_5.migrate(db)
+            assertEquals("0", db.queryScalar(visible))
+            assertEquals("1", db.queryScalar("SELECT count(*) FROM bookmarks WHERE itemId='first'"))
+            db.execSQL("DELETE FROM library_trash WHERE itemId='first'")
+            assertEquals("1", db.queryScalar(visible))
+            assertEquals("123", db.queryScalar("SELECT lastPosition FROM library_items WHERE id='first'"))
+            assertEquals("test", db.queryScalar("SELECT note FROM bookmarks WHERE itemId='first'"))
+        }
+    }
+
     private fun SupportSQLiteDatabase.queryScalar(sql: String, args: Array<Any?> = emptyArray()): String? {
         return query(sql, args).use { cursor ->
             if (cursor.moveToFirst()) cursor.getString(0) else null

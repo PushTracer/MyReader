@@ -156,11 +156,69 @@ class MyReaderCoreEnginesTest {
     }
 
     @Test
-    fun storageDuplicates_groupBySizeAndMediaTypeAndIgnoreUniqueFiles() {
+    fun interruptedTaskRestoresOnlyGenericStateAndClearsOnRestart() = runTest {
+        val journal = File(tempFolder.root, "job.log")
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val first = BackgroundTaskManager(dispatcher, journal)
+        val blocker = CompletableDeferred<Unit>()
+        val id = first.enqueue("confidential-title", TaskKind.IMPORT_VAULT, "private-uri") {
+            blocker.await()
+            "complete"
+        }
+        testScheduler.runCurrent()
+        val snapshot = journal.readText()
+        assertTrue(snapshot.contains(id))
+        assertFalse(snapshot.contains("confidential-title"))
+        assertFalse(snapshot.contains("private-uri"))
+        val restartLog = File(tempFolder.root, "restart.log").apply { writeText(snapshot) }
+        val restarted = BackgroundTaskManager(dispatcher, restartLog)
+        testScheduler.runCurrent()
+        val old = restarted.tasks.value.single()
+        assertEquals(TaskStatus.FAILED, old.status)
+        assertEquals(TaskKind.IMPORT_VAULT, old.kind)
+        assertTrue(old.detail.contains("重新"))
+        assertFalse(restartLog.exists())
+        first.cancelTask(id)
+        testScheduler.runCurrent()
+        assertFalse(journal.exists())
+        restarted.shutdown()
+        first.shutdown()
+    }
+
+    @Test
+    fun malformedTaskJournalDoesNotPreventNewWork() = runTest {
+        val file = tempFolder.newFile().apply { writeText("broken data") }
+        val manager = BackgroundTaskManager(StandardTestDispatcher(testScheduler), file)
+        manager.enqueue("new", TaskKind.IMPORT_LIBRARY) { "ok" }
+        testScheduler.advanceUntilIdle()
+        assertEquals(TaskStatus.COMPLETED, manager.tasks.value.single().status)
+        assertFalse(file.exists())
+        manager.shutdown()
+    }
+
+    @Test
+    fun sharedPathsLinksAndDirectoriesAreNotDuplicates() = kotlinx.coroutines.runBlocking {
+        fun entry(id: String, file: File) = LibraryItemEntity(
+            id = id, title = id, filePath = file.path, mediaType = "PDF", fileSizeBytes = 4096
+        )
+        val file = tempFolder.newFile().apply { writeBytes(ByteArray(4096)) }
+        val other = tempFolder.newFile().apply { writeBytes(ByteArray(4096)) }
+        val link = File(tempFolder.root, "symlink")
+        java.nio.file.Files.createSymbolicLink(link.toPath(), file.toPath())
+        val private = File(tempFolder.newFolder("vault"), "private.mrv").apply { writeBytes(ByteArray(4096)) }
+        val found = StorageAnalyzer.detectDuplicates(listOf(
+            entry("first", file), entry("alias", file), entry("other", other), entry("symlink", link),
+            entry("dir", tempFolder.root), entry("private", private)
+        ))
+        assertTrue(found.isEmpty())
+    }
+
+    @Test
+    fun storageDuplicates_groupByContentAndMediaTypeAndIgnoreUniqueFiles() = kotlinx.coroutines.runBlocking {
         fun item(id: String, type: MediaType, size: Long, openedAt: Long) = LibraryItemEntity(
             id = id,
             title = id,
-            filePath = File(tempFolder.root, id).absolutePath,
+            filePath = File(tempFolder.root, id).apply { writeBytes(ByteArray(size.toInt())) }.absolutePath,
             mediaType = type.name,
             fileSizeBytes = size,
             lastOpenedAt = openedAt
@@ -172,6 +230,8 @@ class MyReaderCoreEnginesTest {
         val newerVideo = item("newer-video", MediaType.VIDEO, 8192L, 4L)
         val groups = StorageAnalyzer.detectDuplicates(listOf(
             olderPdf,
+            item("different-content", MediaType.PDF, 4096L, 7L).also { File(it.filePath).writeBytes(ByteArray(4096) { 42 }) },
+            item("private", MediaType.PDF, 4096L, 8L).copy(isPrivate = true),
             olderVideo,
             item("same-size-image", MediaType.IMAGE, 4096L, 5L),
             item("unique-pdf", MediaType.PDF, 2048L, 6L),

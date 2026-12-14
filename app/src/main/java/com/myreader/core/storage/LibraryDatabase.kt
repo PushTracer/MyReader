@@ -136,31 +136,58 @@ data class BookSourceEntity(
     }
 }
 
+@Entity(tableName = "library_trash")
+data class LibraryTrashEntry(
+    @PrimaryKey val itemId: String,
+    val removedAt: Long,
+    val originalPath: String,
+    val fileBytes: Long,
+    val modifiedAt: Long
+)
+
 @Dao
 interface LibraryDao {
-    @Query("SELECT * FROM library_items WHERE isPrivate = 0 ORDER BY lastOpenedAt DESC")
+    @Query("SELECT * FROM library_items WHERE isPrivate = 0")
+    suspend fun getAllPublicIncludingTrash(): List<LibraryItemEntity>
+
+    @Query("SELECT * FROM library_items WHERE id = :id")
+    suspend fun getByIdIncludingTrash(id: String): LibraryItemEntity?
+
+    @Query("SELECT l.* FROM library_items l JOIN library_trash t ON t.itemId = l.id WHERE l.isPrivate = 0 ORDER BY t.removedAt DESC")
+    fun observeTrash(): Flow<List<LibraryItemEntity>>
+
+    @Query("SELECT * FROM library_trash WHERE itemId = :id")
+    suspend fun trashEntry(id: String): LibraryTrashEntry?
+
+    @Insert
+    suspend fun markTrashed(entry: LibraryTrashEntry)
+
+    @Query("DELETE FROM library_trash WHERE itemId = :id")
+    suspend fun unmarkTrashed(id: String)
+
+    @Query("SELECT * FROM library_items WHERE isPrivate = 0 AND id NOT IN (SELECT itemId FROM library_trash) ORDER BY lastOpenedAt DESC")
     fun observePublicItems(): Flow<List<LibraryItemEntity>>
 
     @Query("SELECT * FROM library_items WHERE isPrivate = 1 ORDER BY lastOpenedAt DESC")
     fun observePrivateItems(): Flow<List<LibraryItemEntity>>
 
-    @Query("SELECT * FROM library_items WHERE isPrivate = 0 AND mediaType = :type ORDER BY lastOpenedAt DESC")
+    @Query("SELECT * FROM library_items WHERE isPrivate = 0 AND id NOT IN (SELECT itemId FROM library_trash) AND mediaType = :type ORDER BY lastOpenedAt DESC")
     fun observePublicByType(type: String): Flow<List<LibraryItemEntity>>
 
-    @Query("SELECT * FROM library_items WHERE id = :id LIMIT 1")
+    @Query("SELECT * FROM library_items WHERE id = :id AND id NOT IN (SELECT itemId FROM library_trash) LIMIT 1")
     suspend fun getById(id: String): LibraryItemEntity?
 
-    @Query("SELECT * FROM library_items WHERE isPrivate = 0")
+    @Query("SELECT * FROM library_items WHERE isPrivate = 0 AND id NOT IN (SELECT itemId FROM library_trash)")
     suspend fun getAllPublicSnapshot(): List<LibraryItemEntity>
 
-    @Query("SELECT COUNT(*) FROM library_items WHERE isPrivate = 0")
+    @Query("SELECT COUNT(*) FROM library_items WHERE isPrivate = 0 AND id NOT IN (SELECT itemId FROM library_trash)")
     suspend fun getPublicCount(): Int
 
     @Query(
         """
         SELECT library_items.* FROM library_items
         JOIN library_items_fts ON library_items.rowid = library_items_fts.docid
-        WHERE library_items.isPrivate = 0
+        WHERE library_items.isPrivate = 0 AND library_items.id NOT IN (SELECT itemId FROM library_trash)
           AND library_items_fts MATCH :ftsQuery
         ORDER BY library_items.lastOpenedAt DESC
         """
@@ -170,7 +197,7 @@ interface LibraryDao {
     @Query(
         """
         SELECT * FROM library_items
-        WHERE isPrivate = 0
+        WHERE isPrivate = 0 AND id NOT IN (SELECT itemId FROM library_trash)
           AND (title LIKE '%' || :keyword || '%' ESCAPE '\'
                OR folderTag LIKE '%' || :keyword || '%' ESCAPE '\')
         ORDER BY lastOpenedAt DESC
@@ -178,7 +205,7 @@ interface LibraryDao {
     )
     suspend fun searchPublicFallback(keyword: String): List<LibraryItemEntity>
 
-    @Query("SELECT * FROM library_items WHERE isPrivate = 0 ORDER BY lastOpenedAt DESC LIMIT 1")
+    @Query("SELECT * FROM library_items WHERE isPrivate = 0 AND id NOT IN (SELECT itemId FROM library_trash) ORDER BY lastOpenedAt DESC LIMIT 1")
     suspend fun getLatestOpenedPublicItem(): LibraryItemEntity?
 
     @Query("SELECT * FROM library_items WHERE isPrivate = 1 ORDER BY lastOpenedAt DESC")
@@ -202,7 +229,7 @@ interface LibraryDao {
     @Query("UPDATE library_items SET filePath = :newFilePath WHERE id = :id")
     suspend fun updateFilePath(id: String, newFilePath: String)
 
-    @Query("UPDATE library_items SET folderTag = :targetFolder WHERE folderTag = :oldFolder AND isPrivate = 0")
+    @Query("UPDATE library_items SET folderTag = :targetFolder WHERE folderTag = :oldFolder AND isPrivate = 0 AND id NOT IN (SELECT itemId FROM library_trash)")
     suspend fun moveAllBetweenFolders(oldFolder: String, targetFolder: String)
 
     @Delete
@@ -224,7 +251,7 @@ interface BookmarkDao {
 
     @Query("""
         SELECT b.* FROM bookmarks b
-        WHERE NOT EXISTS (
+        WHERE b.itemId NOT IN (SELECT itemId FROM library_trash) AND NOT EXISTS (
             SELECT 1 FROM library_items item WHERE item.id = b.itemId AND item.isPrivate = 1
         ) AND b.excerpt NOT GLOB 'myreader:ink:1:gcm:*'
         ORDER BY b.createdAt DESC
@@ -233,14 +260,14 @@ interface BookmarkDao {
 
     @Query("""
         SELECT b.* FROM bookmarks b JOIN library_items item ON item.id = b.itemId
-        WHERE item.isPrivate = 0 AND b.excerpt NOT GLOB 'myreader:ink:1:gcm:*'
+        WHERE item.isPrivate = 0 AND item.id NOT IN (SELECT itemId FROM library_trash) AND b.excerpt NOT GLOB 'myreader:ink:1:gcm:*'
         ORDER BY b.createdAt DESC
     """)
     fun observePublicClippings(): Flow<List<BookmarkEntity>>
 
     @Query("""
         UPDATE bookmarks SET note = :note WHERE id = :id AND EXISTS (
-            SELECT 1 FROM library_items item WHERE item.id = bookmarks.itemId AND item.isPrivate = 0
+            SELECT 1 FROM library_items item WHERE item.id = bookmarks.itemId AND item.isPrivate = 0 AND item.id NOT IN (SELECT itemId FROM library_trash)
         )
     """)
     suspend fun updatePublicNote(id: Long, note: String)
@@ -294,11 +321,12 @@ interface BookSourceDao {
 @Database(
     entities = [
         LibraryItemEntity::class,
+        LibraryTrashEntry::class,
         LibraryItemFtsEntity::class,
         BookmarkEntity::class,
         BookSourceEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = true
 )
 abstract class MyReaderDatabase : RoomDatabase() {
@@ -568,7 +596,19 @@ abstract class MyReaderDatabase : RoomDatabase() {
             }
         }
 
+        // Versions 1..3 already have lossless paths to v4. No existing table is modified.
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS library_trash (" +
+                        "itemId TEXT NOT NULL PRIMARY KEY, removedAt INTEGER NOT NULL, " +
+                        "originalPath TEXT NOT NULL, fileBytes INTEGER NOT NULL, modifiedAt INTEGER NOT NULL)"
+                )
+            }
+        }
+
         val ALL_MIGRATIONS = arrayOf(
+            MIGRATION_4_5,
             MIGRATION_1_2,
             MIGRATION_2_3,
             MIGRATION_1_3,
@@ -585,7 +625,6 @@ abstract class MyReaderDatabase : RoomDatabase() {
                     "myreader.db"
                 )
                     .addMigrations(*ALL_MIGRATIONS)
-                    .fallbackToDestructiveMigrationOnDowngrade()
                     .build()
                     .also { INSTANCE = it }
             }

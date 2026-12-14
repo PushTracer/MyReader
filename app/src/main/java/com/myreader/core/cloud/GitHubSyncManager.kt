@@ -359,7 +359,7 @@ class GitHubSyncManager(
                     } else null
                     currentCoroutineContext().ensureActive()
                     val (entity, previous) = database.withTransaction {
-                        val old = dao.getById(id)
+                        val old = dao.getByIdIncludingTrash(id)
                         check(old == null || old.isPrivate) { "本地书架已有相同 ID 的公开文件" }
                         val keepProgress = old != null && old.lastOpenedAt > item.uploadedAt
                         val local = LibraryItemEntity(
@@ -383,7 +383,7 @@ class GitHubSyncManager(
                     if (!committed) {
                         // A cancellation can arrive just as Room commits. Preserve files referenced by the row.
                         withContext(NonCancellable) {
-                            val savedPath = runCatching { dao.getById(id)?.filePath }
+                            val savedPath = runCatching { dao.getByIdIncludingTrash(id)?.filePath }
                             if (savedPath.isSuccess && savedPath.getOrNull() != destination.absolutePath) {
                                 destination.delete()
                                 thumbDestination.delete()

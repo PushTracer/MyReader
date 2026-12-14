@@ -513,7 +513,7 @@ class PrivacyVaultManager(
 
     private suspend fun referencedNames(except: String? = null): Set<String> {
         val dao = database.libraryDao()
-        val rows = database.withTransaction { dao.getAllPrivateSnapshot() + dao.getAllPublicSnapshot() }
+        val rows = database.withTransaction { dao.getAllPrivateSnapshot() + dao.getAllPublicIncludingTrash() }
         return buildSet {
             for (row in rows) {
                 if (row.id == except) continue

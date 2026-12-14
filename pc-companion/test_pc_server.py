@@ -608,6 +608,37 @@ class PcServerTests(HttpTests):
         self.assertEqual(404, self.request("DELETE", "/api/file/unknown")[0])
         self.assertEqual(404, self.request("DELETE", "/api/file/%2e%2e%2foutside.txt")[0])
 
+    def test_changed_file_keeps_catalog_and_disk(self):
+        item, path, _ = self.add_sample()
+        path.write_bytes(b"replaced")
+        self.assertEqual(409, self.request("DELETE", "/api/file/" + item["id"])[0])
+        self.assertEqual(b"replaced", path.read_bytes())
+
+    def test_content_verification_distinguishes_same_length_and_identical_files(self):
+        for name, content in [("one.pdf", b"data"), ("two.pdf", b"else"), ("three.pdf", b"data")]:
+            (self.root / name).write_bytes(content)
+        self.index.rescan()
+        result = self.json_request("GET", "/api/storage/analyze?verify=1")
+        self.assertTrue(result["duplicatesVerified"])
+        group, = result["duplicates"]
+        self.assertTrue(group["verified"])
+        self.assertEqual({"one", "three"}, {i["title"] for i in group["items"]})
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows Recycle Bin")
+    def test_recycling_requires_actual_move_and_preserves_restored_bookmarks(self):
+        item = self.upload("recover.txt", b"book", **{
+            "X-Bookmarks-Json": quote_plus(json.dumps([{"label": "Page", "position": 1}]))})
+        path = Path(item["savedPath"])
+        route = "/api/file/" + item["id"] + "?recycle=1"
+        with patch("send2trash.send2trash", return_value=None):
+            self.assertEqual(409, self.request("DELETE", route)[0])
+        self.assertTrue(path.exists())
+        with patch("send2trash.send2trash", side_effect=lambda source: Path(source).unlink()):
+            self.assertEqual(200, self.request("DELETE", route)[0])
+        path.write_bytes(b"book")
+        self.index.rescan()
+        self.assertEqual(1, len(self.json_request("GET", "/api/bookmarks/" + item["id"])))
+
     def test_delete_refuses_indexed_path_redirected_outside_storage(self):
         nested = self.root / "nested"
         nested.mkdir()
@@ -1846,7 +1877,7 @@ class DesktopApiTests(HttpTests):
 
     def test_wikisource_classics_search_catalog_text_and_save(self):
         source = {"sourceId": "builtin_novel_wikisource_zh"}
-        self.assertEqual("4.1.0-pc", self.json_request("GET", "/api/info")["version"])
+        self.assertEqual("4.2.0-pc", self.json_request("GET", "/api/info")["version"])
         with patch.object(pc_engines, "_public_fetch") as fetch:
             for simplified, traditional, page in (
                 ("水浒传", "水滸傳", "水滸傳_(120回本)"), ("红楼梦", "紅樓夢", "紅樓夢"),

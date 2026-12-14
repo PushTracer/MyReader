@@ -78,12 +78,67 @@ fun StorageSenseScreen(
     var scanning by remember { mutableStateOf(true) }
     var cleaning by remember { mutableStateOf(false) }
 
-    fun refresh() {
+    var review by remember { mutableStateOf<DuplicateGroup?>(null) }
+    var checked by remember { mutableStateOf(false) }
+    var removing by remember { mutableStateOf<LibraryItemEntity?>(null) }
+    var scanJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+
+    fun refresh(deep: Boolean = false) {
+        scanJob?.cancel()
         scanning = true
-        scope.launch {
-            report = analyzer.analyze()
-            scanning = false
+        checked = false
+        scanJob = scope.launch {
+            try {
+                report = analyzer.analyze(deep)
+                checked = deep
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                Toast.makeText(context, "存储扫描未完成，请重试", Toast.LENGTH_LONG).show()
+            } finally {
+                if (kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive == true) scanning = false
+            }
         }
+    }
+
+    fun move(items: List<LibraryItemEntity>, group: DuplicateGroup? = null) {
+        if (cleaning) return
+        cleaning = true
+        scope.launch {
+            var count = 0
+            try {
+                if (group != null) analyzer.verifyDuplicates(group)
+                for (item in items) {
+                    libraryManager.trashItem(item, group?.sha256)
+                    count++
+                }
+                Toast.makeText(context, "已移入回收站 $count 项", Toast.LENGTH_SHORT).show()
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                Toast.makeText(context, "已移入 $count 项，其余未处理，请重新扫描", Toast.LENGTH_LONG).show()
+            } finally {
+                cleaning = false
+                refresh()
+            }
+        }
+    }
+
+    review?.let { group ->
+        DuplicateReview(group, { review = null }) { keep ->
+            review = null
+            val ordered = group.items.sortedByDescending { it.id == keep }
+            move(ordered.drop(1), group.copy(items = ordered))
+        }
+    }
+    removing?.let { item ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { removing = null },
+            title = { Text("移入回收站？") },
+            text = { Text("「${item.title}」可以恢复。只有永久删除独占的本地文件才会释放空间。") },
+            confirmButton = { Button(onClick = { removing = null; move(listOf(item)) }) { Text("移入回收站") } },
+            dismissButton = { OutlinedButton(onClick = { removing = null }) { Text("取消") } }
+        )
     }
 
     LaunchedEffect(Unit) { refresh() }
@@ -126,7 +181,10 @@ fun StorageSenseScreen(
                 return@Column
             }
 
-            if (data == null) return@Column
+            if (data == null) {
+                OutlinedButton(onClick = { refresh() }) { Text("重新扫描") }
+                return@Column
+            }
 
             LazyColumn(
                 contentPadding = PaddingValues(18.dp),
@@ -237,7 +295,7 @@ fun StorageSenseScreen(
                                             cleaning = false
                                             Toast.makeText(
                                                 context,
-                                                "已清理 ${LocalLibraryManager.formatBytes(freed)} 缓存与孤立残余",
+                                                "已清理 ${LocalLibraryManager.formatBytes(freed)} 缓存",
                                                 Toast.LENGTH_SHORT
                                             ).show()
                                             refresh()
@@ -267,11 +325,23 @@ fun StorageSenseScreen(
                     }
                 }
 
-                // 2. Duplicate Files Detection Section
-                if (data.duplicateGroups.isNotEmpty()) {
+                item { LibraryTrashPanel(libraryManager) { refresh() } }
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("内容去重", style = MaterialTheme.typography.titleMedium)
+                        Text("仅对同类型、同大小的文件核对完整 SHA-256。大文件检查可能需要几分钟。", style = MaterialTheme.typography.bodySmall)
+                        if (scanning || cleaning) androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
+                        OutlinedButton(
+                            onClick = { if (scanning) { scanJob?.cancel(); scanning = false } else refresh(true) },
+                            enabled = !cleaning, modifier = Modifier.fillMaxWidth()
+                        ) { Text(if (scanning) "停止检查" else if (checked) "再次检查" else "检查重复文件") }
+                        if (checked && data.duplicateGroups.isEmpty()) Text("未找到内容一致的可处理文件")
+                    }
+                }
+                if (checked && data.duplicateGroups.isNotEmpty()) {
                     item {
                         Text(
-                            text = "疑似重复文件 (${data.duplicateGroups.size} 组)",
+                            text = "内容一致 (${data.duplicateGroups.size} 组)",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -290,29 +360,23 @@ fun StorageSenseScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "${group.items.first().title} 等 ${group.items.size} 份同大小文件",
+                                        text = "${group.items.first().title} 等 ${group.items.size} 份相同内容",
                                         style = MaterialTheme.typography.bodyLarge,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "单份 ${LocalLibraryManager.formatBytes(group.sizeBytes)} · 删除多余副本可省 ${LocalLibraryManager.formatBytes(wasteBytes)}",
+                                        text = "单份 ${LocalLibraryManager.formatBytes(group.sizeBytes)} · 副本共计 ${LocalLibraryManager.formatBytes(wasteBytes)}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                                 OutlinedButton(
-                                    onClick = {
-                                        scope.launch {
-                                            // Keep the most recently opened copy; delete duplicates
-                                            group.items.drop(1).forEach { dup -> libraryManager.deleteItem(dup) }
-                                            Toast.makeText(context, "已清理多余副本，释放 ${LocalLibraryManager.formatBytes(wasteBytes)}", Toast.LENGTH_SHORT).show()
-                                            refresh()
-                                        }
-                                    },
+                                    enabled = !scanning && !cleaning,
+                                    onClick = { review = group },
                                     shape = RoundedCornerShape(10.dp)
-                                ) { Text("去重") }
+                                ) { Text("选择保留项") }
                             }
                         }
                     }
@@ -375,13 +439,8 @@ fun StorageSenseScreen(
                                     Spacer(Modifier.width(4.dp))
                                 }
                                 IconButton(
-                                    onClick = {
-                                        scope.launch {
-                                            libraryManager.deleteItem(item)
-                                            Toast.makeText(context, "已删除「${item.title}」", Toast.LENGTH_SHORT).show()
-                                            refresh()
-                                        }
-                                    }
+                                    enabled = !cleaning && !scanning,
+                                    onClick = { removing = item }
                                 ) {
                                     Icon(Icons.Rounded.DeleteOutline, "删除", Modifier.size(20.dp))
                                 }

@@ -8,6 +8,10 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import androidx.room.withTransaction
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.catch
+import java.nio.file.Files
 import com.myreader.feature.comic.ComicArchiveEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -353,6 +357,8 @@ class LocalLibraryManager(
                                 lastReport = copied
                             }
                         }
+                        check(totalBytes <= 0L || copied == totalBytes) { "源文件长度不符，请重新导入" }
+                        output.fd.sync()
                         if (copied != lastReport) onProgress(copied, totalBytes)
                     }
                 } ?: error("无法读取所选文件")
@@ -396,7 +402,10 @@ class LocalLibraryManager(
             createdAt = System.currentTimeMillis(),
             lastOpenedAt = System.currentTimeMillis()
         )
-        database.libraryDao().upsert(entity)
+        database.withTransaction {
+            check(database.libraryDao().trashEntry(id) == null) { "文件已在回收站中" }
+            database.libraryDao().upsert(entity)
+        }
         entity
     }
 
@@ -415,14 +424,81 @@ class LocalLibraryManager(
         return file.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
 
-    suspend fun deleteItem(item: LibraryItemEntity) = withContext(Dispatchers.IO) {
-        runCatching {
-            val target = File(item.filePath)
-            if (target.isDirectory) target.deleteRecursively() else target.delete()
+    val trashItems get() = database.libraryDao().observeTrash().catch { emit(emptyList()) }
+
+    // Soft deletion keeps the row, file and annotations in place as one Room transaction.
+    suspend fun trashItem(item: LibraryItemEntity, expectedSha256: String? = null) = withContext(Dispatchers.IO) {
+        val dao = database.libraryDao()
+        val file = File(item.filePath)
+        check(!item.isPrivate && !Files.isSymbolicLink(file.toPath()))
+        val stamp = LibraryTrashEntry(item.id, System.currentTimeMillis(), item.filePath, file.length(), file.lastModified())
+        if (expectedSha256 != null) {
+            val job = coroutineContext
+            check(ContentFingerprint.sha256(file) { job.ensureActive() } == expectedSha256) { "文件内容已变化，请重新检查" }
         }
-        item.coverPath?.let { runCatching { File(it).delete() } }
-        database.bookmarkDao().deleteForItem(item.id)
-        database.libraryDao().delete(item)
+        database.withTransaction {
+            val current = checkNotNull(dao.getById(item.id)) { "项目已被移动" }
+            check(!current.isPrivate && current.filePath == item.filePath && current.createdAt == item.createdAt)
+            check(stamp.fileBytes == file.length() && stamp.modifiedAt == file.lastModified())
+            dao.markTrashed(stamp)
+        }
+    }
+
+    suspend fun restoreItem(item: LibraryItemEntity) = withContext(Dispatchers.IO) {
+        val dao = database.libraryDao()
+        database.withTransaction {
+            val current = checkNotNull(dao.getByIdIncludingTrash(item.id))
+            val stamp = checkNotNull(dao.trashEntry(item.id))
+            check(!current.isPrivate && current.filePath == stamp.originalPath && current.filePath == item.filePath)
+            dao.unmarkTrashed(item.id)
+        }
+    }
+
+    suspend fun purgeItem(item: LibraryItemEntity) = removePublicFile(item, fromTrash = true)
+
+    // Only for confirmed LAN offload which explicitly requests freeing local storage.
+    suspend fun deleteItem(item: LibraryItemEntity) = removePublicFile(item, fromTrash = false)
+
+    private suspend fun removePublicFile(item: LibraryItemEntity, fromTrash: Boolean) = withContext(Dispatchers.IO) {
+        val dao = database.libraryDao()
+        val roots = buildSet {
+            add(defaultLibraryDir.canonicalFile)
+            context.getExternalFilesDirs("library").filterNotNull().forEach { add(it.canonicalFile) }
+        }
+        coroutineContext.ensureActive()
+        withContext(NonCancellable) {
+            database.withTransaction {
+                val current = checkNotNull(dao.getByIdIncludingTrash(item.id))
+                val stamp = dao.trashEntry(item.id)
+                check((stamp != null) == fromTrash && !current.isPrivate && !item.isPrivate)
+                check(current.filePath == item.filePath && current.createdAt == item.createdAt)
+                val file = File(current.filePath)
+                val others = dao.getAllPublicIncludingTrash() + dao.getAllPrivateSnapshot()
+                val shared = others.filter { it.id != item.id }.flatMap {
+                    listOfNotNull(it.filePath, it.coverPath)
+                }.map { File(it).canonicalFile }.toSet()
+                val cover = current.coverPath?.let { File(it) }
+                // External files, user directories and shared paths are only unlinked from the shelf.
+                if (file.canonicalFile !in shared && file.parentFile?.canonicalFile?.let(roots::contains) == true && !file.name.startsWith(".")) {
+                    check(!Files.isSymbolicLink(file.toPath()))
+                    if (stamp != null) check(stamp.originalPath == file.path)
+                    if (file.isFile) {
+                        if (stamp != null) check(stamp.fileBytes == file.length() && stamp.modifiedAt == file.lastModified()) {
+                            "文件已被替换，请先恢复并检查"
+                        }
+                        Files.delete(file.toPath())
+                    } else {
+                        check(fromTrash && (file.isDirectory || Files.notExists(file.toPath())))
+                    }
+                } else check(fromTrash) { "已保留外部文件或共享副本" }
+                if (cover != null && cover.parentFile?.canonicalFile == coversDir.canonicalFile &&
+                    !Files.isSymbolicLink(cover.toPath()) && cover.isFile && cover.canonicalFile !in shared
+                ) runCatching { Files.deleteIfExists(cover.toPath()) }
+                database.bookmarkDao().deleteForItem(item.id)
+                dao.unmarkTrashed(item.id)
+                dao.delete(current)
+            }
+        }
     }
 
     fun resolveDisplayName(uri: Uri): String? {

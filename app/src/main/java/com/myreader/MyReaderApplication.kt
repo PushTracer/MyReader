@@ -51,7 +51,9 @@ class AppContainer(application: Application) {
     val lanSyncServer: LanSyncServer = LanSyncServer(database, privacyVaultManager, application,
         lanFingerprints, lanMetadataStore)
     val lanSyncClient: LanSyncClient = LanSyncClient(application, database, libraryManager, readingStatsManager)
-    val backgroundTaskManager: BackgroundTaskManager = BackgroundTaskManager {
+    val backgroundTaskManager: BackgroundTaskManager = BackgroundTaskManager(
+        journalFile = java.io.File(application.noBackupFilesDir, "interrupted-tasks.log")
+    ) {
         TaskForegroundService.start(application)
     }
     val storageAnalyzer: StorageAnalyzer = StorageAnalyzer(application, database)
