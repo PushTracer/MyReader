@@ -137,6 +137,20 @@ def check_ui(base, index):
         click("#btn-cover-visibility")
         find(".poster-open").first.click()
         find("#reader-overlay").wait_for()
+        click("#txt-search-btn")
+        page.fill("#book-search-q", "审查用例")
+        page.keyboard.press("Enter")
+        find("#book-search-res .list-row").first.wait_for()
+        assert find("#book-search-res .list-row").count() > 1
+        page.fill("#book-search-q", "测试末段")
+        page.keyboard.press("Enter")
+        find("#book-search-res button").first.click()
+        page.wait_for_function("""() => {
+            const view = document.querySelector('.novel-page-content');
+            const scroll = document.querySelector('.novel-scroll-shell');
+            return view?.textContent.includes('测试末段') || scroll?.scrollTop > 0;
+        }""")
+        capture("novel-hit")
         click("#txt-typo-btn")
         find("#modal-overlay").wait_for()
         back()
@@ -205,7 +219,7 @@ def main(check=check_ui):
         library.mkdir()
         for name in ("一座城市的记忆", "阅读计划与写作练习 第三卷 校订增补版", "The Art of Reading",
                      "临窗笔记", "读书手记", "周末计划"):
-            (library / (name + ".txt")).write_text("序言\n" + "审查用例。" * 500, encoding="utf-8")
+            (library / (name + ".txt")).write_text("序言\n" + "审查用例。" * 500 + "测试末段", encoding="utf-8")
         with patch.dict(os.environ, MYREADER_CONFIG_FILE=str(config)):
             index = PcLibraryIndex(library, [], "MyReader", config_file=config)
             handler = make_handler(index, 0, static_dir=Path(__file__).resolve().parent / "static")

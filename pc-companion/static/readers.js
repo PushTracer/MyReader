@@ -442,7 +442,7 @@ export const readers = (() => {
       tocEl.querySelectorAll('.toc-item').forEach((el, i) => el.classList.toggle('active', i === currentChapter));
     }
 
-    async function loadChapter(idx, toLastPage = false) {
+    async function loadChapter(idx, toLastPage = false, matchOffset = null) {
       if (!chapters.length) return;
       const target = Math.max(0, Math.min(idx, chapters.length - 1));
       const request = ++chapterRequest;
@@ -459,7 +459,34 @@ export const readers = (() => {
       chapterHtml = String(item.mediaType).toUpperCase() === 'EPUB' && typeof data.html === 'string' ? data.html : null;
       landLastPage = toLastPage;
       pageIdx = 0;
+      const offset = Number.isSafeInteger(matchOffset) && matchOffset >= 0 && matchOffset <= chapterBody.length
+        ? applyPurify(chapterBody.slice(0, matchOffset)).length : null;
+      if (offset != null && chapterHtml === null && prefs.horizontalPaging) {
+        const clean = applyPurify(chapterBody);
+        const pages = paginateChapterText(chapterTitle, clean, computePageBudget());
+        const prefix = chapterTitle ? chapterTitle + '\n\n' : '';
+        const full = prefix + clean.replace(/\r\n?/g, '\n').trim();
+        const at = prefix.length + clean.slice(0, offset).replace(/\r\n?/g, '\n').trimStart().length;
+        let cursor = 0;
+        for (let i = 0; i < pages.length; ++i) {
+          const start = full.indexOf(pages[i], cursor);
+          if (start < 0) break;
+          cursor = start + pages[i].length;
+          pageIdx = i;
+          if (cursor > at) break;
+        }
+      }
       renderView();
+      if (offset != null && !prefs.horizontalPaging && chapterHtml === null) {
+        const shell = stage.querySelector('.novel-scroll-shell');
+        const node = shell?.querySelector('h2 + div')?.firstChild;
+        if (node?.nodeType === Node.TEXT_NODE && offset < node.length) {
+          const range = document.createRange();
+          range.setStart(node, offset);
+          range.setEnd(node, offset + 1);
+          shell.scrollTop += range.getBoundingClientRect().top - shell.getBoundingClientRect().top - 48;
+        }
+      }
 
       const progress = chapters.length > 0 ? (currentChapter + 1) / chapters.length : 0;
       ctx.saveProgress(item.id, currentChapter, chapters.length, progress);
@@ -605,21 +632,36 @@ export const readers = (() => {
     overlay.querySelector('#txt-search-btn').onclick = () => {
       ctx.openModal('全文搜索', `
         <div style="display:flex;gap:8px;">
-          <input id="book-search-q" class="text-input" style="flex:1;" placeholder="输入关键词回车搜索…" />
+          <input maxlength="250" id="book-search-q" class="text-input" style="flex:1;" placeholder="输入关键词回车搜索…" />
           <button class="btn primary" id="book-search-go">搜索</button>
         </div>
         <div id="book-search-res" class="list-table" style="max-height:360px;overflow-y:auto;"></div>
       `, (m) => {
+        const input = m.querySelector('#book-search-q');
+        const list = m.querySelector('#book-search-res');
+        list.setAttribute('aria-live', 'polite');
+        let request;
+        input.oninput = () => { request?.abort(); list.replaceChildren(); };
+        input.focus();
         const go = async () => {
-          const q = m.querySelector('#book-search-q').value.trim();
+          const q = input.value.trim();
           if (!q) return;
+          request?.abort();
+          const active = request = new AbortController();
+          list.textContent = '正在搜索…';
           const searchUrl = ctx.vaultPreviewSessionId
             ? `/api/vault/preview-reader/${encodeURIComponent(ctx.vaultPreviewSessionId)}/text/search?q=${encodeURIComponent(q)}&charset=${encodeURIComponent(prefs.charset)}`
             : ctx.remotePeer
             ? `/api/lan/proxy/reader/text/search?${proxyParams(ctx.remotePeer, item.id, { q, charset: prefs.charset })}`
             : `/api/reader/text/${encodeURIComponent(item.id)}/search?q=${encodeURIComponent(q)}&charset=${encodeURIComponent(prefs.charset)}`;
-          const res = await ctx.api(searchUrl);
-          const list = m.querySelector('#book-search-res');
+          let res;
+          try {
+            res = await ctx.api(searchUrl, { signal: active.signal });
+          } catch {
+            if (m.isConnected && !active.signal.aborted) list.textContent = '搜索失败，请检查文件或连接后重试';
+            return;
+          }
+          if (!m.isConnected || active.signal.aborted) return;
           if (!res.matches?.length) {
             list.innerHTML = '<div class="muted">未找到匹配内容</div>';
             return;
@@ -630,11 +672,14 @@ export const readers = (() => {
                 <div style="font-weight:600;">${escHtml(hit.chapterTitle)}</div>
                 <div class="muted">${escHtml(hit.snippet)}</div>
               </div>
-              <span class="btn sm">跳转</span>
+              <button class="btn sm">跳转</button>
             </div>
           `).join('');
-          list.querySelectorAll('.list-row').forEach(row => {
-            row.onclick = () => { ctx.closeModal(); loadChapter(Number(row.dataset.ch)).catch(chapterError); };
+          list.querySelectorAll('.list-row').forEach((row, index) => {
+            row.onclick = () => {
+              ctx.closeModal();
+              loadChapter(Number(row.dataset.ch), false, res.matches[index].charOffset).catch(chapterError);
+            };
           });
         };
         m.querySelector('#book-search-go').onclick = go;

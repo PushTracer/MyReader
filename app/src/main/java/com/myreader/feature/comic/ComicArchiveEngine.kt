@@ -210,13 +210,17 @@ class ComicArchiveEngine(private val archiveFile: File, document: ReaderDocument
     suspend fun prefetchAround(
         index: Int,
         maxWidthPx: Int,
-        autoCropMargins: Boolean = false
+        autoCropMargins: Boolean = false,
+        paired: Boolean = false
     ) = withContext(Dispatchers.IO) {
-        if (AppMemoryManager.isHeapTight()) return@withContext
-        for (delta in listOf(1, -1)) {
-            val target = index + delta
-            if (target in 0 until pageCount) {
-                runCatching { renderPage(target, maxWidthPx, autoCropMargins) }
+        for (target in com.myreader.core.ui.adjacentPages(index, paired, pageCount)) {
+            if (isClosed || AppMemoryManager.isHeapTight()) return@withContext
+            try {
+                renderPage(target, maxWidthPx, autoCropMargins)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // A broken neighbour must not interrupt reading the visible page.
             }
         }
     }

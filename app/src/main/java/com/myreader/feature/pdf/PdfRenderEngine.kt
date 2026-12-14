@@ -129,9 +129,9 @@ class PdfRenderEngine(
         return null
     }
 
-    suspend fun prefetchAround(currentPage: Int, targetWidthPx: Int, autoCropMargins: Boolean) {
+    suspend fun prefetchAround(currentPage: Int, targetWidthPx: Int, autoCropMargins: Boolean, paired: Boolean = false) {
         if (AppMemoryManager.isHeapTight()) return
-        val candidates = listOf(currentPage + 1, currentPage - 1)
+        val candidates = com.myreader.core.ui.adjacentPages(currentPage, paired, pageCount)
         for (idx in candidates) {
             if (isClosed || AppMemoryManager.isHeapTight()) return
             if (idx in 0 until pageCount) {

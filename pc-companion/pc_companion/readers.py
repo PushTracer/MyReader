@@ -999,9 +999,13 @@ class TextBookParser:
         needle = re.compile(re.escape(query), re.I)
         hits = []
         for i, (title, text, _) in enumerate(chapters):
+            previous = offset = 0
             for match in needle.finditer(text):
+                # JS and Android use UTF-16 code units, including for supplementary characters.
+                offset += len(text[previous:match.start()].encode("utf-16-le", errors="surrogatepass")) // 2
+                previous = match.start()
                 snippet = text[max(0, match.start() - 45):match.end() + 65]
-                hits.append({"chapterIndex": i, "chapterTitle": title, "snippet": " ".join(snippet.split())})
+                hits.append({"chapterIndex": i, "chapterTitle": title, "charOffset": offset, "snippet": " ".join(snippet.split())})
                 if len(hits) >= limit:
                     return hits
         return hits

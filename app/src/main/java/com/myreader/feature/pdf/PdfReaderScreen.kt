@@ -651,7 +651,7 @@ fun PdfReaderScreen(
                             LaunchedEffect(primary, secondary, ready) {
                                 if (!ready) return@LaunchedEffect
                                 delay(160)
-                                activeEngine.prefetchAround(primary.index, renderW, cropPages)
+                                activeEngine.prefetchAround(primary.index, renderW, cropPages, paired)
                             }
 
                             LaunchedEffect(primary, ready, isDual, scale, panOffset, viewportSize, useFullPage) {

@@ -50,6 +50,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import com.myreader.core.ui.pageForMatch
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -227,7 +230,7 @@ private fun buildHighlightedAnnotated(text: String, bookmarks: List<BookmarkEnti
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun TextReaderScreen(
     item: LibraryItemEntity,
@@ -255,6 +258,7 @@ fun TextReaderScreen(
     var indexing by remember { mutableStateOf(true) }
     var readError by remember(item.id) { mutableStateOf<String?>(null) }
     var currentChapterIndex by remember(item.id) { mutableIntStateOf(item.lastPosition.toInt().coerceAtLeast(0)) }
+    var pendingHit by remember(item.id) { mutableStateOf<TextSearchHit?>(null) }
     var chapterText by remember { mutableStateOf("") }
     var chapterDirection by remember { mutableIntStateOf(1) }
 
@@ -505,13 +509,26 @@ fun TextReaderScreen(
         )
     }
 
+    LaunchedEffect(currentChapterIndex, loadedChapter, richBlocks, pendingHit) {
+        val hit = pendingHit ?: return@LaunchedEffect
+        if (hit.chapterIndex != currentChapterIndex) pendingHit = null
+        else if (!horizontalPaging && loadedChapter == currentChapterIndex && richBlocks.isNotEmpty()) {
+            androidx.compose.runtime.withFrameNanos { }
+            val fraction = hit.charOffset.toFloat() / chapterText.length.coerceAtLeast(1)
+            scrollState.scrollTo((scrollState.maxValue * fraction.coerceIn(0f, 1f)).toInt())
+            pendingHit = null
+        }
+    }
+
     // Anchor reflow to the first visible character when the rail, font or column count changes.
     var previousPages by remember(item.id, currentChapterIndex) { mutableStateOf<List<String>>(emptyList()) }
-    LaunchedEffect(chapterPages, currentChapterIndex, loadedChapter, pageStep, horizontalPaging, bodyAreaSize) {
+    LaunchedEffect(chapterPages, currentChapterIndex, loadedChapter, pageStep, horizontalPaging, bodyAreaSize, pendingHit) {
         if (!horizontalPaging || loadedChapter != currentChapterIndex || bodyAreaSize.width <= 80 || bodyAreaSize.height <= 80) {
             return@LaunchedEffect
         }
+        val hit = pendingHit?.takeIf { it.chapterIndex == currentChapterIndex }
         val target = when {
+            hit != null -> pageForMatch(chapterPages, currentTitle, displayChapterText, hit.charOffset)
             landOnLastPageAfterChapterLoad -> chapterPages.lastIndex
             previousPages.isNotEmpty() && previousPages != chapterPages -> {
                 var offset = previousPages.take(currentPageInChapter).sumOf { it.length }
@@ -526,6 +543,7 @@ fun TextReaderScreen(
         landOnLastPageAfterChapterLoad = false
         currentPageInChapter = target / pageStep * pageStep
         previousPages = chapterPages
+        pendingHit = null
     }
 
     fun nextChapter() {
@@ -864,8 +882,23 @@ fun TextReaderScreen(
                                 }
                             }
                         } else {
+                            val requester = remember { BringIntoViewRequester() }
+                            var layout by remember { mutableStateOf<androidx.compose.ui.text.TextLayoutResult?>(null) }
+                            LaunchedEffect(pendingHit, layout, loadedChapter) {
+                                val hit = pendingHit ?: return@LaunchedEffect
+                                val lines = layout ?: return@LaunchedEffect
+                                if (hit.chapterIndex != chapIdx || loadedChapter != chapIdx || currentChapterIndex != chapIdx) return@LaunchedEffect
+                                val length = lines.layoutInput.text.length
+                                if (length > 0) {
+                                    androidx.compose.runtime.withFrameNanos { }
+                                    requester.bringIntoView(lines.getBoundingBox(hit.charOffset.coerceIn(0, length - 1)))
+                                }
+                                pendingHit = null
+                            }
                             SelectionContainer {
                                 Text(
+                                    modifier = Modifier.bringIntoViewRequester(requester),
+                                    onTextLayout = { layout = it },
                                     text = buildHighlightedAnnotated(
                                         ChineseScriptConverter.convert(bodyText.ifBlank { "（本章暂无内容）" }, scriptMode),
                                         chapBookmarks
@@ -1187,41 +1220,159 @@ fun TextReaderScreen(
 
     // Full-Text Search Dialog
     if (showSearchDialog) {
+        val maxSearchHits = 50
         var query by remember { mutableStateOf("") }
         var hits by remember { mutableStateOf<List<TextSearchHit>>(emptyList()) }
         var searching by remember { mutableStateOf(false) }
+        var hasSearched by remember { mutableStateOf(false) }
+        var searchError by remember { mutableStateOf<String?>(null) }
+        var searchJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+        var searchToken by remember { mutableIntStateOf(0) }
+        var dialogActive by remember { mutableStateOf(true) }
+
+        DisposableEffect(Unit) {
+            onDispose {
+                dialogActive = false
+                searchToken++
+                searchJob?.cancel()
+                searchJob = null
+            }
+        }
+
+        fun dismissSearch() {
+            dialogActive = false
+            searchToken++
+            searchJob?.cancel()
+            searchJob = null
+            showSearchDialog = false
+        }
+
+        fun startSearch() {
+            val trimmed = query.trim()
+            searchJob?.cancel()
+            searchJob = null
+            val token = ++searchToken
+            if (trimmed.isEmpty()) {
+                hits = emptyList()
+                searching = false
+                hasSearched = false
+                searchError = "请输入关键词"
+                return
+            }
+            hits = emptyList()
+            searchError = null
+            hasSearched = false
+            searching = true
+            val activeRules = purifyRules.toList()
+            searchJob = scope.launch {
+                try {
+                    val result = engine.searchText(
+                        query = trimmed,
+                        maxHits = maxSearchHits,
+                        purifyRules = activeRules
+                    )
+                    if (dialogActive && searchToken == token) {
+                        hits = result
+                        hasSearched = true
+                        searchError = null
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    if (dialogActive && searchToken == token) {
+                        hits = emptyList()
+                        hasSearched = true
+                        searchError = "检索失败，请检查文件是否可读后重试"
+                    }
+                } finally {
+                    if (dialogActive && searchToken == token) {
+                        searching = false
+                        searchJob = null
+                    }
+                }
+            }
+        }
 
         AlertDialog(
-            onDismissRequest = { showSearchDialog = false },
+            onDismissRequest = { dismissSearch() },
             title = { Text("全文检索") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = query,
-                            onValueChange = { query = it },
+                            onValueChange = {
+                                if (query != it) {
+                                    searchToken++
+                                    searchJob?.cancel()
+                                    searching = false
+                                    hasSearched = false
+                                    searchError = null
+                                    hits = emptyList()
+                                    query = it.take(250)
+                                }
+                            },
                             placeholder = { Text("输入关键词") },
                             singleLine = true,
+                            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                                imeAction = androidx.compose.ui.text.input.ImeAction.Search
+                            ),
+                            keyboardActions = androidx.compose.foundation.text.KeyboardActions(
+                                onSearch = { startSearch() }
+                            ),
                             modifier = Modifier.weight(1f)
                         )
-                        Button(onClick = {
-                            searching = true
-                            scope.launch {
-                                hits = engine.searchText(query)
-                                searching = false
-                            }
-                        }) { Text("搜") }
+                        Button(onClick = { startSearch() }) { Text("搜") }
                     }
-                    if (searching) CircularProgressIndicator(Modifier.size(22.dp))
+                    if (searching) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                            Text(
+                                "正在检索全文…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    val currentError = searchError
+                    if (currentError != null) {
+                        Text(
+                            currentError,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    } else if (!searching && hasSearched && hits.isEmpty()) {
+                        Text(
+                            "未找到匹配内容",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else if (!searching && hits.isNotEmpty()) {
+                        Text(
+                            if (hits.size >= maxSearchHits) {
+                                "共找到 ${hits.size} 条结果（最多显示 $maxSearchHits 条）"
+                            } else {
+                                "共找到 ${hits.size} 条结果"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     LazyColumn(modifier = Modifier.height(220.dp)) {
-                        items(hits) { hit ->
+                        itemsIndexed(hits, key = { idx, hit -> "${hit.chapterIndex}:${hit.charOffset}:$idx" }) { _, hit ->
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
+                                        autoScrollActive = false
+                                        landOnLastPageAfterChapterLoad = false
+                                        pendingHit = hit
                                         currentPageInChapter = 0
                                         currentChapterIndex = hit.chapterIndex
-                                        showSearchDialog = false
+                                        dismissSearch()
                                     }
                                     .padding(vertical = 8.dp)
                             ) {
@@ -1233,7 +1384,7 @@ fun TextReaderScreen(
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = { showSearchDialog = false }) { Text("关闭") } }
+            confirmButton = { TextButton(onClick = { dismissSearch() }) { Text("关闭") } }
         )
     }
 

@@ -4,6 +4,7 @@ import com.myreader.core.storage.ReaderArchive
 import com.myreader.core.storage.ReaderDocument
 import com.myreader.core.storage.readBoundedBytes
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
@@ -51,7 +52,8 @@ data class BookChapterRef(
 data class TextSearchHit(
     val chapterIndex: Int,
     val chapterTitle: String,
-    val snippet: String
+    val snippet: String,
+    val charOffset: Int = 0
 )
 
 data class PurificationRule(
@@ -152,18 +154,43 @@ class TextBookEngine(
         }.getOrNull()
     }
 
-    suspend fun searchText(query: String, maxHits: Int = 50): List<TextSearchHit> = withContext(Dispatchers.IO) {
-        if (query.isBlank()) return@withContext emptyList()
+    suspend fun searchText(
+        query: String,
+        maxHits: Int = 50,
+        purifyRules: List<PurificationRule> = emptyList()
+    ): List<TextSearchHit> = withContext(Dispatchers.IO) {
+        val needle = query.trim()
+        if (needle.isEmpty() || maxHits <= 0) return@withContext emptyList()
+        val limit = maxHits.coerceAtMost(50)
         val hits = mutableListOf<TextSearchHit>()
-        for (chap in chapters) {
-            if (hits.size >= maxHits) break
-            val content = loadChapterContent(chap.index)
-            val pos = content.indexOf(query, ignoreCase = true)
-            if (pos >= 0) {
+        val chapterSnapshot = chapters
+        for (chap in chapterSnapshot) {
+            ensureActive()
+            if (hits.size >= limit) break
+            val content = loadChapterContent(chap.index, purifyRules)
+            ensureActive()
+            var fromIndex = 0
+            while (hits.size < limit && fromIndex <= content.length - needle.length) {
+                ensureActive()
+                val pos = content.indexOf(needle, startIndex = fromIndex, ignoreCase = true)
+                if (pos < 0) break
                 val start = (pos - 22).coerceAtLeast(0)
-                val end = (pos + query.length + 38).coerceAtMost(content.length)
-                val snippet = content.substring(start, end).replace('\n', ' ')
-                hits.add(TextSearchHit(chap.index, chap.title, "…$snippet…"))
+                val end = (pos + needle.length + 38).coerceAtMost(content.length)
+                val snippet = content.substring(start, end)
+                    .replace('\r', ' ')
+                    .replace('\n', ' ')
+                    .trim()
+                val prefix = if (start > 0) "…" else ""
+                val suffix = if (end < content.length) "…" else ""
+                hits.add(
+                    TextSearchHit(
+                        chapterIndex = chap.index,
+                        chapterTitle = chap.title,
+                        snippet = "$prefix$snippet$suffix",
+                        charOffset = pos
+                    )
+                )
+                fromIndex = pos + needle.length
             }
         }
         hits

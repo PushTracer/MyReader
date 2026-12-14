@@ -297,7 +297,7 @@ fun ComicReaderScreen(
             LaunchedEffect(primary, secondary, ready) {
                 if (!ready) return@LaunchedEffect
                 delay(160)
-                activeEngine.prefetchAround(primary.index, renderW, autoCropMargins)
+                activeEngine.prefetchAround(primary.index, renderW, autoCropMargins, paired)
             }
 
             Box(
