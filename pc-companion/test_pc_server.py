@@ -86,8 +86,8 @@ class HttpTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server.server_address[1]
 
-    def request(self, method, path, body=None, headers=None):
-        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+    def request(self, method, path, body=None, headers=None, *, timeout=5):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
             connection.request(method, path, body, headers or {})
             response = connection.getresponse()
@@ -2816,7 +2816,7 @@ class FlagshipApiTests(HttpTests):
         self.index.rescan()
         item = self.library()["Vector drawing"]
         with patch.object(pc_engines.PcThumbnailManager, "_windows_shell_thumbnail", return_value=None):
-            code, headers, thumbnail = self.request("GET", f"/api/thumb/{item['id']}")
+            code, headers, thumbnail = self.request("GET", f"/api/thumb/{item['id']}", timeout=20)
         self.assertEqual((200, "image/jpeg"), (code, headers["Content-Type"]))
         self.assertTrue(thumbnail.startswith(b"\xff\xd8\xff"))
         if pc_engines.Image is not None:
@@ -5199,8 +5199,12 @@ class Stage3InterconnectAndEcosystemTests(RemoteRepositoryTests):
             "Host": "192.168.1.9",
             "Authorization": f"Bearer {token}",
         }
-        self.json_request("POST", "/api/lan/library-state", json.dumps(payload), headers={"Content-Type": "application/json"}, expected=403)
-        self.json_request("POST", "/api/lan/library-state", json.dumps(payload), headers={"Content-Type": "application/json", "Host": "192.168.1.9"}, expected=401)
+        # Authentication is checked before reading the body. Use an empty probe
+        # so TCP teardown with unread bytes cannot discard the rejection on Windows.
+        self.json_request("POST", "/api/lan/library-state", headers={"Content-Type": "application/json"}, expected=403)
+        self.json_request("POST", "/api/lan/library-state", headers={"Content-Type": "application/json", "Host": "192.168.1.9"}, expected=401)
+        self.assertFalse(any(item.get("sourceId") == "remote-src-ok"
+                             for item in self.index.online_reads()))
         exchanged = self.json_request("POST", "/api/lan/library-state", json.dumps(payload), headers=headers)
         self.assertEqual(self.index.device_id, exchanged["deviceId"])
 

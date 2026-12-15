@@ -25,7 +25,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 202612160
-        versionName = if (previewBuild) "5.1.0-preview.1" else "5.1.0"
+        versionName = if (previewBuild) "5.1.0-preview.2" else "5.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
