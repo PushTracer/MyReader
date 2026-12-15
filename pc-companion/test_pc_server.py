@@ -1975,7 +1975,7 @@ class DesktopApiTests(HttpTests):
 
     def test_wikisource_classics_search_catalog_text_and_save(self):
         source = {"sourceId": "builtin_novel_wikisource_zh"}
-        self.assertEqual("5.0.1-pc", self.json_request("GET", "/api/info")["version"])
+        self.assertEqual("5.1.0-pc", self.json_request("GET", "/api/info")["version"])
         with patch.object(pc_engines, "_public_fetch") as fetch:
             for simplified, traditional, page in (
                 ("水浒传", "水滸傳", "水滸傳_(120回本)"), ("红楼梦", "紅樓夢", "紅樓夢"),
