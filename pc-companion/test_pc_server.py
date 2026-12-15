@@ -5502,11 +5502,22 @@ class Stage3InterconnectAndEcosystemTests(RemoteRepositoryTests):
     def test_webdav_and_opds_remote_libraries_browse_cache_and_xxe_rejection(self):
         epub_bytes = b"PK\x03\x04fake-epub-content"
 
+        connection_state = {"drop": False}
+
         class MockRemoteHandler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
 
             def do_PROPFIND(self):
+                # Windows can reset a mock socket if it closes with unread POST data.
+                size = int(self.headers.get("Content-Length", "0"))
+                request_body = self.rfile.read(size)
+                if not request_body or b"<propfind" not in request_body or self.headers.get("Depth") != "1":
+                    self.send_error(400)
+                    return
+                if connection_state["drop"]:
+                    self.close_connection = True
+                    return
                 if self.path.startswith("/dav"):
                     xml_body = """<?xml version="1.0" encoding="utf-8"?>
 <d:multistatus xmlns:d="DAV:">
@@ -5582,6 +5593,10 @@ class Stage3InterconnectAndEcosystemTests(RemoteRepositoryTests):
         self.assertNotIn("password", listed["sources"][0])
         self.assertNotIn("protectedPassword", listed["sources"][0])
 
+        connection_state["drop"] = True
+        failure = self.post("/api/remote-libraries/browse", {"id": dav["id"]}, expected=502)
+        self.assertEqual("The remote host or request timed out or was unavailable", failure["error"])
+        connection_state["drop"] = False
         dav_browse = self.post("/api/remote-libraries/browse", {"id": dav["id"]})
         titles = [(entry["kind"], entry["title"]) for entry in dav_browse["items"]]
         self.assertEqual([("folder", "Books"), ("book", "Novel")], titles)
