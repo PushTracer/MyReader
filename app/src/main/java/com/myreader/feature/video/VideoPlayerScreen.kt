@@ -153,6 +153,81 @@ import kotlin.math.abs
 private val SpeedOptions = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f)
 
 @OptIn(UnstableApi::class)
+private fun classifyPlaybackError(
+    error: androidx.media3.common.PlaybackException,
+    isRemoteStream: Boolean
+): Pair<String, String> {
+    var cause: Throwable? = error.cause
+    var hasNetworkCause = false
+    var hasFileAccessCause = false
+    var depth = 0
+    while (cause != null && depth < 8) {
+        when (cause) {
+            is java.io.FileNotFoundException,
+            is java.lang.SecurityException -> hasFileAccessCause = true
+            is java.net.SocketException,
+            is java.net.SocketTimeoutException,
+            is java.net.UnknownHostException,
+            is javax.net.ssl.SSLException -> hasNetworkCause = true
+        }
+        cause = cause.cause
+        depth++
+    }
+    return when (error.errorCode) {
+        androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+        androidx.media3.common.PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+        androidx.media3.common.PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE,
+        androidx.media3.common.PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED ->
+            "网络连接异常" to "视频加载失败，请检查网络连接后重试"
+
+        androidx.media3.common.PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
+        androidx.media3.common.PlaybackException.ERROR_CODE_IO_NO_PERMISSION,
+        androidx.media3.common.PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ->
+            "文件无法访问" to "视频文件不存在或无读取权限，请确认文件状态后重试"
+
+        androidx.media3.common.PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FAILED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+        androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED ->
+            "视频解码失败" to "当前视频编码或格式不受支持，可尝试重新加载"
+
+        androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED -> when {
+            hasFileAccessCause -> "文件无法访问" to "视频文件不存在或无读取权限，请确认文件状态后重试"
+            hasNetworkCause || isRemoteStream -> "网络连接异常" to "视频加载失败，请检查网络连接后重试"
+            else -> "文件无法访问" to "视频文件不存在或无读取权限，请确认文件状态后重试"
+        }
+
+        androidx.media3.common.PlaybackException.ERROR_CODE_TIMEOUT ->
+            if (isRemoteStream || hasNetworkCause) {
+                "网络连接异常" to "视频加载超时，请检查网络连接后重试"
+            } else {
+                "视频播放失败" to "播放响应超时，请稍后重试"
+            }
+
+        else -> when {
+            error.errorCode in 3000..5999 ->
+                "视频解码失败" to "当前视频编码或格式不受支持，可尝试重新加载"
+            hasFileAccessCause ->
+                "文件无法访问" to "视频文件不存在或无读取权限，请确认文件状态后重试"
+            hasNetworkCause || (isRemoteStream && error.errorCode in 2000..2999) ->
+                "网络连接异常" to "视频加载失败，请检查网络连接后重试"
+            !isRemoteStream && error.errorCode in 2000..2999 ->
+                "文件无法访问" to "视频文件不存在或无读取权限，请确认文件状态后重试"
+            else ->
+                "视频播放失败" to "播放过程中发生异常，请尝试重试"
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
 @Composable
 fun VideoPlayerScreen(
     item: LibraryItemEntity,
@@ -310,35 +385,84 @@ fun VideoPlayerScreen(
         onRemoteProgressUpdate?.invoke(pos, dur, prog)
     }
 
+    val isRemoteStream = !remoteStreamUrl.isNullOrBlank() || remoteEncryptedStreamSpec != null
     val exoPlayer = remember(item.id, remoteStreamUrl, remoteEncryptedStreamSpec, documentUri) {
         ExoPlayer.Builder(context).build().apply {
-            applyMediaSource(this, subtitleUri)
-            prepare()
             setPlaybackSpeed(SpeedOptions[speedIndex])
-            val minimumResumePosition = if (persistLocalProgress) 2000L else 0L
-            if (item.lastPosition > minimumResumePosition) {
-                seekTo(item.lastPosition)
-            }
-            playWhenReady = true
         }
     }
 
-    var appliedSubtitleUri by remember(exoPlayer) { mutableStateOf(subtitleUri) }
+    var playbackError by remember(exoPlayer) { mutableStateOf<Pair<String, String>?>(null) }
+    var retryPositionMs by remember(exoPlayer) { mutableLongStateOf(item.lastPosition.coerceAtLeast(0L)) }
+    var isBuffering by remember(exoPlayer) { mutableStateOf(false) }
+    var showBufferingIndicator by remember(exoPlayer) { mutableStateOf(false) }
+
     LaunchedEffect(exoPlayer, subtitleUri) {
-        if (subtitleUri == appliedSubtitleUri) return@LaunchedEffect
-        appliedSubtitleUri = subtitleUri
-        val savedPos = exoPlayer.currentPosition.coerceAtLeast(currentPosMs)
-        val wasPlaying = exoPlayer.playWhenReady
-        applyMediaSource(exoPlayer, subtitleUri)
-        exoPlayer.prepare()
-        if (savedPos > 0L) {
-            exoPlayer.seekTo(savedPos)
+        val initial = exoPlayer.mediaItemCount == 0
+        val savedPos = if (initial) {
+            item.lastPosition.takeIf { !persistLocalProgress || it > 2000L } ?: 0L
+        } else exoPlayer.currentPosition.coerceAtLeast(currentPosMs)
+        val wasPlaying = initial || exoPlayer.playWhenReady
+        try {
+            applyMediaSource(exoPlayer, subtitleUri)
+            if (savedPos > 0L) exoPlayer.seekTo(savedPos)
+            exoPlayer.prepare()
+            exoPlayer.playWhenReady = wasPlaying
+        } catch (_: Exception) {
+            retryPositionMs = savedPos
+            playbackError = "无法加载视频" to "请检查文件权限、解锁状态或远程连接"
         }
-        exoPlayer.setPlaybackSpeed(SpeedOptions[speedIndex])
-        exoPlayer.playWhenReady = wasPlaying
+    }
+
+    LaunchedEffect(isBuffering, playbackError) {
+        if (isBuffering && playbackError == null) {
+            delay(600L)
+            showBufferingIndicator = true
+        } else {
+            showBufferingIndicator = false
+        }
+    }
+
+    fun retryPlayback() {
+        val resumePos = retryPositionMs.takeIf { it > 0L }
+            ?: exoPlayer.currentPosition.takeIf { it > 0L }
+            ?: currentPosMs.coerceAtLeast(0L)
+        retryPositionMs = resumePos
+        currentPosMs = resumePos
+        playbackError = null
+        showBufferingIndicator = false
+        runCatching {
+            applyMediaSource(exoPlayer, subtitleUri)
+            if (resumePos > 0L) {
+                exoPlayer.seekTo(resumePos)
+            }
+            exoPlayer.prepare()
+            exoPlayer.setPlaybackSpeed(SpeedOptions[speedIndex])
+            exoPlayer.playWhenReady = true
+        }.onFailure {
+            isBuffering = false
+            playbackError = if (isRemoteStream) {
+                "网络连接异常" to "视频加载失败，请检查网络连接后重试"
+            } else {
+                "文件无法访问" to "视频文件不存在或无读取权限，请确认文件状态后重试"
+            }
+        }
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
+    val keyguardManager = remember(context) {
+        runCatching { context.getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager }.getOrNull()
+    }
+    val windowInfo = androidx.compose.ui.platform.LocalWindowInfo.current
+    var isActivityResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
+    }
+    var isKeyguardLocked by remember {
+        mutableStateOf(runCatching { keyguardManager?.isKeyguardLocked == true }.getOrDefault(false))
+    }
+    LaunchedEffect(isActivityResumed, windowInfo.isWindowFocused) {
+        isKeyguardLocked = runCatching { keyguardManager?.isKeyguardLocked == true }.getOrDefault(false)
+    }
     // Android 12+ handles automatic PiP as part of the home gesture.
     if (android.os.Build.VERSION.SDK_INT >= 31 && activity != null) {
         DisposableEffect(activity, isPlaying, showTracksSheet, item.isPrivate) {
@@ -373,12 +497,22 @@ fun VideoPlayerScreen(
         }
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> {
+                    isActivityResumed = true
+                    isKeyguardLocked = runCatching { keyguardManager?.isKeyguardLocked == true }.getOrDefault(false)
+                }
                 Lifecycle.Event.ON_PAUSE -> {
-                    val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    isActivityResumed = false
+                    val pos = if (playbackError != null) {
+                        retryPositionMs.takeIf { it > 0L } ?: currentPosMs.coerceAtLeast(0L)
+                    } else {
+                        exoPlayer.currentPosition.coerceAtLeast(0L)
+                    }
                     val dur = exoPlayer.duration.takeIf { it > 1000L } ?: durationMs
                     flushProgressAsync(pos, dur)
                 }
                 Lifecycle.Event.ON_STOP -> {
+                    isActivityResumed = false
                     val inPip = (activity as? MainActivity)?.isInPictureInPictureMode == true
                     if (!inPip && !backgroundAudioEnabled && exoPlayer.isPlaying) {
                         exoPlayer.pause()
@@ -419,18 +553,62 @@ fun VideoPlayerScreen(
                 currentTracks = tracks
             }
 
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                isBuffering = playbackState == androidx.media3.common.Player.STATE_BUFFERING
+                if (playbackState == androidx.media3.common.Player.STATE_READY) {
+                    playbackError = null
+                    retryPositionMs = 0L
+                    val dur = exoPlayer.duration
+                    if (dur > 1000L) {
+                        durationMs = dur
+                    }
+                }
+            }
+
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                val preservedPos = exoPlayer.currentPosition.takeIf { it > 0L } ?: currentPosMs.coerceAtLeast(0L)
+                retryPositionMs = preservedPos
+                currentPosMs = preservedPos
+                isBuffering = false
+                showBufferingIndicator = false
+                gestureBanner = null
+                longPressBoost = false
+                playbackError = classifyPlaybackError(error, isRemoteStream)
+            }
+
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
                 if (!playing) {
-                    val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    val pos = if (playbackError != null) {
+                        retryPositionMs.takeIf { it > 0L } ?: currentPosMs.coerceAtLeast(0L)
+                    } else {
+                        exoPlayer.currentPosition.coerceAtLeast(0L)
+                    }
                     val dur = exoPlayer.duration.takeIf { it > 1000L } ?: durationMs
                     flushProgressAsync(pos, dur)
                 }
             }
         }
         exoPlayer.addListener(listener)
+        isBuffering = exoPlayer.playbackState == androidx.media3.common.Player.STATE_BUFFERING
+        if (exoPlayer.playbackState == androidx.media3.common.Player.STATE_READY) {
+            playbackError = null
+            retryPositionMs = 0L
+        }
+        exoPlayer.playerError?.let { err ->
+            val preservedPos = exoPlayer.currentPosition.takeIf { it > 0L } ?: currentPosMs.coerceAtLeast(0L)
+            retryPositionMs = preservedPos
+            currentPosMs = preservedPos
+            isBuffering = false
+            showBufferingIndicator = false
+            playbackError = classifyPlaybackError(err, isRemoteStream)
+        }
         onDispose {
-            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val pos = if (playbackError != null) {
+                retryPositionMs.takeIf { it > 0L } ?: currentPosMs.coerceAtLeast(0L)
+            } else {
+                exoPlayer.currentPosition.coerceAtLeast(0L)
+            }
             val dur = exoPlayer.duration.takeIf { it > 1000L } ?: durationMs.coerceAtLeast(1L)
             flushProgressAsync(pos, dur)
             exoPlayer.removeListener(listener)
@@ -447,6 +625,10 @@ fun VideoPlayerScreen(
         var lastRemotePushAt = 0L
         var lastRemotePos = -1L
         while (true) {
+            if (playbackError != null) {
+                delay(400)
+                continue
+            }
             currentPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
             val loopTarget = abLoop.shouldLoopBack(currentPosMs)
             if (loopTarget != null) {
@@ -794,6 +976,81 @@ fun VideoPlayerScreen(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
+                }
+            }
+        }
+
+        val suppressStatusOverlay = isMiniWindow ||
+            (activity?.isInPictureInPictureMode == true) ||
+            settingsOpen ||
+            !isActivityResumed ||
+            isKeyguardLocked
+
+        if (showBufferingIndicator && playbackError == null && gestureBanner == null && !suppressStatusOverlay) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.76f),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.align(Alignment.Center)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    androidx.compose.material3.CircularProgressIndicator(
+                        color = Color(0xFF4BE3D4),
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = "正在缓冲…",
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            }
+        }
+
+        val activePlaybackError = playbackError
+        if (activePlaybackError != null && !suppressStatusOverlay) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.84f),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 24.dp)
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp)
+                ) {
+                    Text(
+                        text = activePlaybackError.first,
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = activePlaybackError.second,
+                        color = Color.White.copy(alpha = 0.85f),
+                        style = MaterialTheme.typography.bodyMedium,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    androidx.compose.material3.Button(
+                        onClick = { retryPlayback() },
+                        colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF4BE3D4),
+                            contentColor = Color.Black
+                        )
+                    ) {
+                        Text(
+                            text = "重试",
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
         }

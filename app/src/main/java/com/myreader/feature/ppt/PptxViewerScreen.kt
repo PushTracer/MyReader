@@ -125,7 +125,8 @@ fun PptxViewerScreen(
     val activity = context as? Activity
     val skin = LocalSkinConfig.current
 
-    val engine = remember(item.id, resolvedFile.absolutePath) { PptxEngine(resolvedFile, document) }
+    var loadAttempt by remember(item.id) { mutableStateOf(0) }
+    val engine = remember(item.id, resolvedFile.absolutePath, document, loadAttempt) { PptxEngine(resolvedFile, document) }
     var presentation by remember(engine) { mutableStateOf<PptxPresentation?>(null) }
     var loading by remember { mutableStateOf(true) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
@@ -166,7 +167,10 @@ fun PptxViewerScreen(
                 currentSlideIndex = currentSlideIndex.coerceIn(0, (pres.slides.size - 1).coerceAtLeast(0))
                 errorMsg = null
             }
-            .onFailure { errorMsg = it.message }
+            .onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                errorMsg = "无法打开演示文稿，请检查格式和访问权限"
+            }
         loading = false
     }
 
@@ -367,7 +371,8 @@ fun PptxViewerScreen(
                                 modifier = Modifier.align(Alignment.Center).padding(24.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
-                                Text("无法打开演示文稿：${errorMsg ?: "空幻灯片"}", color = MaterialTheme.colorScheme.error)
+                                Text(errorMsg ?: "演示文稿没有可显示的幻灯片", color = MaterialTheme.colorScheme.error)
+                                androidx.compose.material3.TextButton(onClick = { loadAttempt++ }) { Text("重新加载") }
                             }
                         }
 

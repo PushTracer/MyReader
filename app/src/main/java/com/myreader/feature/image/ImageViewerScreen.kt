@@ -147,6 +147,8 @@ fun ImageViewerScreen(
     var showSearch by remember { mutableStateOf(false) }
     var showNotes by remember { mutableStateOf(false) }
     var inkEnabled by remember { mutableStateOf(false) }
+    var attempts by remember(activeItem.id, activeFile, remoteImageUrl) { mutableIntStateOf(0) }
+    var loadFailed by remember(activeItem.id, activeFile, remoteImageUrl, attempts) { mutableStateOf(false) }
     var imageAspect by remember(activeItem.id, activeFile, remoteImageUrl) { mutableStateOf<Float?>(null) }
     val notes = rememberTabletNotes(activeItem.id)
     var exifSummary by remember { mutableStateOf<ImageExifSummary?>(null) }
@@ -339,6 +341,7 @@ fun ImageViewerScreen(
                 ),
             contentAlignment = Alignment.Center
         ) {
+            androidx.compose.runtime.key(activeItem.id, attempts) {
             AsyncImage(
                 model = ImageRequest.Builder(context)
                     .data(remoteImageUrl?.takeIf { it.isNotBlank() } ?: document?.uri ?: activeFile)
@@ -354,7 +357,9 @@ fun ImageViewerScreen(
                     .crossfade(false)
                     .build(),
                 contentDescription = activeItem.title,
+                onError = { loadFailed = true },
                 onSuccess = { state ->
+                    loadFailed = false
                     val drawable = state.result.drawable
                     if (drawable.intrinsicWidth > 0 && drawable.intrinsicHeight > 0) {
                         imageAspect = drawable.intrinsicWidth.toFloat() / drawable.intrinsicHeight
@@ -377,6 +382,15 @@ fun ImageViewerScreen(
                         } ?: Modifier
                     )
             )
+            }
+            if (loadFailed) {
+                androidx.compose.material3.Surface(shape = MaterialTheme.shapes.large) {
+                    Column(Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(if (remoteImageUrl.isNullOrBlank()) "图片无法打开，请检查格式和访问权限" else "图片加载失败，请检查共享和网络连接")
+                        androidx.compose.material3.TextButton(onClick = { attempts++ }) { Text("重新加载") }
+                    }
+                }
+            }
         }
         AnimatedVisibility(
             visible = showHud,

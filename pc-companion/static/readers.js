@@ -1318,6 +1318,10 @@ export const readers = (() => {
       </div>
       <div class="reader-body">
         <div class="reader-viewport" id="img-viewport" style="background:#07080b;">
+          <div class="video-retry hidden" id="img-failure">
+            <span role="status">图片无法打开，请检查原件或共享状态</span>
+            <button class="btn sm" id="img-retry">重新加载</button>
+          </div>
           <div class="swipe-stage" id="img-stage">
             <img id="img-el" class="image-stage-img" alt="" />
           </div>
@@ -1342,7 +1346,13 @@ export const readers = (() => {
       imgEl.style.transform = `translate3d(${panX}px, ${panY}px, 0) scale(${scale}) rotate(${rot}deg)`;
     }
 
+    const failure = overlay.querySelector('#img-failure');
+    imgEl.addEventListener('error', () => failure.classList.remove('hidden'));
+    imgEl.addEventListener('load', () => failure.classList.add('hidden'));
+    overlay.querySelector('#img-retry').onclick = renderImg;
+
     function renderImg() {
+      failure.classList.add('hidden');
       const cur = list[idx];
       scale = 1; panX = 0; panY = 0; rot = 0;
       imgEl.src = overrideUrl || (ctx.remotePeer
@@ -1410,7 +1420,10 @@ export const readers = (() => {
     overlay.querySelector('#img-bg').onclick = () => { dark = !dark; viewport.style.background = dark ? '#07080b' : 'var(--bg)'; };
     overlay.querySelector('#img-exif').onclick = async () => {
       if (overrideUrl) { ctx.toast('加密/预览图片无外置 EXIF'); return; }
-      const info = await ctx.api(`/api/reader/image/${encodeURIComponent(list[idx].id)}/exif`);
+      const id = list[idx].id;
+      const info = await ctx.api(`/api/reader/image/${encodeURIComponent(id)}/exif`).catch(() => null);
+      if (id !== list[idx].id || !imgEl.isConnected) return;
+      if (!info) { ctx.toast('暂时无法读取图片信息'); return; }
       ctx.openModal('图片信息与 EXIF', `
         <div class="list-table">
           <div class="list-row"><span>分辨率</span><strong>${info.width || '-'} × ${info.height || '-'}</strong></div>
@@ -1802,10 +1815,10 @@ export const readers = (() => {
       <div class="video-shell" id="vid-shell">
         <div class="speed-2x-pill hidden" id="vid-2x-pill">${ctx.icon('play', 15)} 2.0x 临时倍速中</div>
         <video id="vid-el" controls autoplay playsinline preload="metadata"></video>
-        ${ctx.remotePeer ? `<div class="video-retry hidden">
-          <span role="status">无法继续播放远程视频</span>
+        <div class="video-retry hidden">
+          <span role="status">无法继续播放视频</span>
           <button class="btn sm" id="vid-retry">${ctx.icon('refresh', 15)} 重试</button>
-        </div>` : ''}
+        </div>
       </div>
     `;
 
@@ -1857,6 +1870,8 @@ export const readers = (() => {
           retryPanel.classList.add('hidden');
           video.load();
         } else {
+          retryPanel.querySelector('[role=status]').textContent = video.error?.code === MediaError.MEDIA_ERR_NETWORK
+            ? '连接中断，请检查共享或网络' : '请检查文件是否完整、格式是否支持';
           retryPanel.classList.remove('hidden');
         }
       }
@@ -1864,7 +1879,10 @@ export const readers = (() => {
 
     if (retryPanel) {
       const retry = () => {
-        if (video.currentTime > 0) resumeSeconds = video.currentTime;
+        if (usingTranscode && localStreamBase) {
+          transcodeStart += Math.max(0, video.currentTime || 0);
+          video.src = `${localStreamBase}?start=${encodeURIComponent(transcodeStart.toFixed(1))}`;
+        } else if (video.currentTime > 0) resumeSeconds = video.currentTime;
         retryPanel.classList.add('hidden');
         video.load();
       };

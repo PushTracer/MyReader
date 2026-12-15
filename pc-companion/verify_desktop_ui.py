@@ -231,6 +231,27 @@ def check_ui(base, index):
         find(".gallery-card .type-title").first.wait_for()
         assert find("html").get_attribute("data-skin") == "obsidian_dark"
         capture("recent-900")
+        image_attempts = []
+
+        def image_route(route):
+            image_attempts.append(1)
+            if len(image_attempts) == 1:
+                route.fulfill(status=404, body="gone")
+            else:
+                route.fulfill(status=200, content_type="image/svg+xml",
+                              body='<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle r="12" cx="16" cy="16" /></svg>')
+
+        page.route("**/api/file/retry-sample", image_route)
+        page.evaluate("""() => {
+          window.MyReaderReaders.openImageReader({id:'retry-sample',title:'加载重试'}, [],
+            { overlay: document.querySelector('#reader-overlay'), icon: () => '', onClose: () => {} });
+        }""")
+        find("#img-retry").wait_for()
+        capture("image-retry")
+        click("#img-retry")
+        page.wait_for_function("document.querySelector('#img-el').naturalWidth === 32")
+        assert len(image_attempts) == 2 and find("#img-retry").is_hidden()
+        click("#img-back")
         assert not errors, errors
         browser.close()
         print("DESKTOP_UI_OK")

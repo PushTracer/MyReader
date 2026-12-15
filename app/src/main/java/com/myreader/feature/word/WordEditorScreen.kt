@@ -232,7 +232,10 @@ private fun WordEditorContent(
         changeBlocks(newBlocks)
     }
 
-    LaunchedEffect(item.id, resolvedFile, document) {
+    var loadAttempt by remember(item.id) { mutableStateOf(0) }
+    LaunchedEffect(item.id, resolvedFile, document, loadAttempt) {
+        loading = true
+        errorMsg = null
         try {
             val version = if (canEdit) withContext(Dispatchers.IO) { resolvedFile.wordRevision() } else null
             val parsed = DocxEngine.parseDocx(resolvedFile, document).getOrThrow()
@@ -518,7 +521,10 @@ private fun WordEditorContent(
 
             if (errorMsg != null) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("解析失败：$errorMsg", color = MaterialTheme.colorScheme.error)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("无法打开 Word 文档，请检查文件格式和访问权限", color = MaterialTheme.colorScheme.error)
+                        androidx.compose.material3.TextButton(onClick = { loadAttempt++ }) { Text("重新加载") }
+                    }
                 }
                 return@Column
             }
