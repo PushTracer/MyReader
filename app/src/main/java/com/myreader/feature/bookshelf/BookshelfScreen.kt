@@ -312,6 +312,7 @@ fun BookshelfScreen(
     val selectedFolder = location.folder.takeIf { activeRepo == null }
     val selectedRemoteFolder = location.folder.takeIf { activeRepo != null }
     val selectedFilter = location.filter
+    val smart = if (activeRepo == null) location.smart else SmartShelf.ALL
     val searchExpanded = location.searchExpanded
     val searchQuery = location.query
     val listMode = state.listMode
@@ -344,7 +345,7 @@ fun BookshelfScreen(
     }
 
     var peerHandoff by remember { mutableStateOf<Pair<SavedLanRepository, LanHandoffItem>?>(null) }
-    val home = activeRepo == null && selectedFolder == null && selectedFilter == null && !searchExpanded
+    val home = activeRepo == null && selectedFolder == null && selectedFilter == null && !searchExpanded && smart == SmartShelf.ALL
     val recommendations = home && catalog != null && state.showRecommendations
     val recentHero = remember(allItems) {
         allItems.firstOrNull { (it.progress > 0f || it.lastPosition > 0L) && it.progress < 1f }
@@ -401,6 +402,7 @@ fun BookshelfScreen(
         when {
             selectionMode -> exitSelection()
             searchExpanded -> location.closeSearch()
+            smart != SmartShelf.ALL -> location.smart = SmartShelf.ALL
             selectedFilter != null -> location.filter = null
             location.folder != null -> location.folder = null
             activeRepo != null -> switchRepo(null)
@@ -444,17 +446,20 @@ fun BookshelfScreen(
         ftsMatchedIds = hits
     }
 
-    val filteredItems = remember(allItems, selectedFolder, selectedFilter, searchQuery, ftsMatchedIds) {
+    val filteredItems = remember(allItems, selectedFolder, selectedFilter, searchQuery, ftsMatchedIds, smart) {
         val trimmed = searchQuery.trim()
-        allItems.filter { item ->
+        val now = System.currentTimeMillis()
+        val matches = allItems.filter { item ->
             val matchFolder = selectedFolder == null || item.folderTag.trim() == selectedFolder
             val matchType = selectedFilter == null || item.resolvedType() == selectedFilter
             val matchQuery = trimmed.isBlank() ||
                 (ftsMatchedIds?.contains(item.id) == true) ||
                 item.title.contains(trimmed, ignoreCase = true) ||
                 item.folderTag.contains(trimmed, ignoreCase = true)
-            matchFolder && matchType && matchQuery
+            matchFolder && matchType && matchQuery &&
+                smart.matches(item.progress, item.createdAt, item.lastOpenedAt, item.folderTag, now)
         }
+        if (smart == SmartShelf.SERIES) smartSeries(matches) else matches
     }
 
     val filteredRemoteItems = remember(remoteCatalog, selectedRemoteFolder, selectedFilter, searchQuery) {
@@ -518,6 +523,7 @@ fun BookshelfScreen(
         location.closeSearch()
         location.folder = null
         location.filter = null
+        location.smart = SmartShelf.ALL
     }
 
     var unavailable by remember(location) { mutableStateOf<LibraryItemEntity?>(null) }
@@ -581,7 +587,7 @@ fun BookshelfScreen(
             runCatching { shortcutFocus.requestFocus() }
         }
     }
-    LaunchedEffect(location, location.folder, selectedFilter, searchQuery) { location.resetIfChanged() }
+    LaunchedEffect(location, location.folder, selectedFilter, searchQuery, smart) { location.resetIfChanged() }
     val density = state.density
     val fontScale = LocalDensity.current.fontScale
     BoxWithConstraints(
@@ -794,7 +800,17 @@ fun BookshelfScreen(
                             }
                         }
                     }
-                    if (!selectionMode && recommendations) {
+                    if (!selectionMode && activeRepo == null) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(SmartShelf.entries) { choice ->
+                                    MinimalFilterPill(label = choice.label, selected = choice == smart,
+                                        onClick = { location.smart = choice })
+                                }
+                            }
+                        }
+                    }
+                    if (!selectionMode && recommendations && smart == SmartShelf.ALL) {
                         if (activeRepo == null && onlineResume != null) {
                             item(span = { GridItemSpan(maxLineSpan) }) {
                                 Surface(onClick = { onResumeOnline(onlineResume.key) },
@@ -951,15 +967,15 @@ fun BookshelfScreen(
                             item(span = { GridItemSpan(maxLineSpan) }) {
                                 EmptyShelfCard(
                                     title = when {
-                                        searchQuery.isNotBlank() || selectedFilter != null -> "没有匹配的文件"
+                                        searchQuery.isNotBlank() || selectedFilter != null || smart != SmartShelf.ALL -> "没有匹配的文件"
                                         selectedFolder != null -> "文件夹「$selectedFolder」为空"
                                         else -> "书库为空"
                                     },
-                                    subtitle = if (searchQuery.isNotBlank() || selectedFilter != null) "试试其他关键词或格式。"
+                                    subtitle = if (searchQuery.isNotBlank() || selectedFilter != null || smart != SmartShelf.ALL) "试试其他关键词、格式或阅读状态。"
                                         else "从本机导入文件，或在左上角切换书库。",
-                                    actionLabel = if (searchQuery.isNotBlank() || selectedFilter != null) "清除筛选" else "导入文件",
+                                    actionLabel = if (searchQuery.isNotBlank() || selectedFilter != null || smart != SmartShelf.ALL) "清除筛选" else "导入文件",
                                     onAction = {
-                                        if (searchQuery.isNotBlank() || selectedFilter != null) clearFilters()
+                                        if (searchQuery.isNotBlank() || selectedFilter != null || smart != SmartShelf.ALL) clearFilters()
                                         else multiImportLauncher.launch(arrayOf("*/*"))
                                     }
                                 )

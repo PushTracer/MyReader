@@ -3,6 +3,7 @@ import { openAssistantSettings } from './modules/assistant.mjs';
 import { ICONS, icon } from './modules/icons.mjs';
 import { openNotesCenter } from './modules/notes.mjs';
 import { SKINS } from './modules/skins.mjs';
+import { SMART_SHELVES, applySmartShelf } from './modules/smart_shelf.mjs';
 import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
 
 /**
@@ -48,6 +49,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     folders: [],
     category: 'ALL',
     folderFilter: '',
+    smartShelf: 'all',
     sortBy: 'recent',
     searchQuery: '',
     view: 'grid',
@@ -609,16 +611,16 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   function selectRepository(repoKey) {
     if (repoKey !== state.activeRepoKey) {
       remoteRequest++;
-      const { category, folderFilter, sortBy, searchQuery } = state;
+      const { category, folderFilter, sortBy, searchQuery, smartShelf } = state;
       repositoryViews.set(state.activeRepoKey, {
-        category, folderFilter, sortBy, searchQuery,
+        category, folderFilter, sortBy, searchQuery, smartShelf,
         scroll: restoreScroll ?? $('#tab-bookshelf').scrollTop
       });
       state.activeRepoKey = repoKey;
       state.activeRepoDeviceId = peerDeviceId(state.lanPeers.find(peer => peerKey(peer) === repoKey));
       state.batch = { active: false, ids: new Set(), busy: false };
       const { scroll, ...filters } = repositoryViews.get(repoKey) ||
-        { scroll: 0, category: 'ALL', folderFilter: '', sortBy: 'recent', searchQuery: '' };
+        { scroll: 0, category: 'ALL', folderFilter: '', sortBy: 'recent', searchQuery: '', smartShelf: 'all' };
       Object.assign(state, filters);
       $('#global-search').value = state.searchQuery;
       restoreScroll = scroll;
@@ -1585,7 +1587,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   }
 
   function shelfResume() {
-    if (state.batch.active || state.activeRepoKey !== 'local' || state.searchQuery.trim() || state.category !== 'ALL' || state.folderFilter) {
+    if (state.batch.active || state.activeRepoKey !== 'local' || state.searchQuery.trim() || state.category !== 'ALL' || state.folderFilter || state.smartShelf !== 'all') {
       return {};
     }
     const handoff = state.handoff?.available ? state.handoff : null;
@@ -1802,16 +1804,18 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     const peer = getActivePeer();
     const items = peer ? state.remoteCatalog : state.catalog;
     const query = state.searchQuery.trim().toLowerCase();
-    const unfiltered = !query && state.category === 'ALL' && !state.folderFilter;
+    const smartShelf = peer ? 'all' : state.smartShelf;
+    const unfiltered = !query && state.category === 'ALL' && !state.folderFilter && smartShelf === 'all';
     const focus = host.contains(document.activeElement) ? document.activeElement : null;
-    const list = items.filter(item => {
+    const matched = items.filter(item => {
       const type = normalizeMediaType(item.mediaType);
       const category = type === 'TEXT' || type === 'EPUB' ? 'NOVEL' : type;
       return (state.category === 'ALL' || state.category === category)
         && (!state.folderFilter || folderName(item) === state.folderFilter)
         && (!query || [item.title, folderName(item), type, coverType(item)[0]].some(v => String(v || '').toLowerCase().includes(query)));
     });
-    list.sort((a, b) => {
+    const list = applySmartShelf(matched, smartShelf);
+    if (smartShelf !== 'series') list.sort((a, b) => {
       if (state.sortBy === 'name') return (a.title || '').localeCompare(b.title || '', 'zh-CN');
       if (state.sortBy === 'size') return (b.fileSizeBytes || 0) - (a.fileSizeBytes || 0);
       if (state.sortBy === 'progress') return (b.progress || 0) - (a.progress || 0);
@@ -1853,8 +1857,13 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
               ${folders.map(f => `<option value="${esc(f)}" ${state.folderFilter === f ? 'selected' : ''}>${esc(f)}</option>`).join('')}
             </select>${icon('chevron-down', 13)}
           </label>
+          ${peer ? '' : `<label class="filter-select">
+            <select id="smart-shelf" aria-label="动态书架">
+              ${SMART_SHELVES.map(([key, label]) => `<option value="${key}" ${smartShelf === key ? 'selected' : ''}>${label}</option>`).join('')}
+            </select>${icon('chevron-down', 13)}
+          </label>`}
           <label class="filter-select">
-            <select id="sort-select" aria-label="排序">
+            <select id="sort-select" aria-label="排序" ${smartShelf === 'series' ? 'disabled' : ''}>
               ${[['recent', '最近阅读'], ['name', '名称'], ['size', '文件大小'], ['progress', '阅读进度']].map(([key, label]) =>
                 `<option value="${key}" ${state.sortBy === key ? 'selected' : ''}>${label}</option>`).join('')}
             </select>${icon('chevron-down', 13)}
@@ -1954,12 +1963,19 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           state.searchQuery = $('#global-search').value = '';
           state.category = 'ALL';
           state.folderFilter = '';
+          state.smartShelf = 'all';
           renderBookshelf();
           $('#global-search').focus();
           break;
       }
     };
     host.querySelector('#folder-filter').onchange = e => { state.folderFilter = e.target.value; host.scrollTop = 0; renderBookshelf(); };
+    const smartControl = host.querySelector('#smart-shelf');
+    if (smartControl) smartControl.onchange = e => {
+      state.smartShelf = e.target.value;
+      host.scrollTop = 0;
+      renderBookshelf();
+    };
     host.querySelector('#sort-select').onchange = e => { state.sortBy = e.target.value; host.scrollTop = 0; renderBookshelf(); };
     if (focus?.id) document.getElementById(focus.id)?.focus({ preventScroll: true });
     if (focus?.dataset.cat) host.querySelector(`[data-cat="${focus.dataset.cat}"]`)?.focus({ preventScroll: true });
@@ -5116,13 +5132,14 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   }
 
   function renderShelfLocation(shelf, peer) {
-    $('#shelf-location').classList.toggle('hidden', !shelf || (!peer && !state.folderFilter && state.category === 'ALL'));
+    $('#shelf-location').classList.toggle('hidden', !shelf || (!peer && !state.folderFilter && state.category === 'ALL' && state.smartShelf === 'all'));
     if (!shelf) return;
     $('#location-local').classList.toggle('hidden', !peer);
     const path = $('#location-path');
     const segments = [['repo', peer ? peer.deviceName || peer.host : TAB_TITLES.bookshelf]];
     if (state.folderFilter) segments.push(['folder', state.folderFilter]);
     if (state.category !== 'ALL') segments.push(['format', CATEGORIES.find(([id]) => id === state.category)?.[1] || state.category]);
+    if (!peer && state.smartShelf !== 'all') segments.push(['smart', SMART_SHELVES.find(([id]) => id === state.smartShelf)?.[1] || '动态书架']);
     const key = JSON.stringify(segments);
     if (path.dataset.key === key) return;
     path.dataset.key = key;
@@ -5148,7 +5165,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       primary.innerHTML = `${icon(peer ? state.remoteError ? 'refresh' : 'sync' : 'plus', 17)}<span>${label}</span>`;
     }
     $('#workspace-back').classList.toggle('hidden', shelf && !peer && !state.batch.active &&
-      !state.searchQuery && !state.folderFilter && state.category === 'ALL');
+      !state.searchQuery && !state.folderFilter && state.category === 'ALL' && state.smartShelf === 'all');
     renderShelfLocation(shelf, peer);
     renderRepositories();
   }
@@ -5314,8 +5331,14 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   function applyShelfProgress({ id, lastPosition, totalUnits, progress, lastOpenedAt }) {
     const item = localItemsById.get(id);
     if (!item || lastOpenedAt < item.lastOpenedAt) return;
+    const filteredByProgress = state.tab === 'bookshelf' && ['active', 'unfinished', 'downloaded'].includes(state.smartShelf);
+    const matchedBefore = filteredByProgress && applySmartShelf([item], state.smartShelf).length;
     Object.assign(item, { lastPosition, totalUnits, progress, lastOpenedAt });
     if (state.activeRepoKey !== 'local') return;
+    if (filteredByProgress && matchedBefore !== applySmartShelf([item], state.smartShelf).length) {
+      renderBookshelf();
+      return;
+    }
     const card = localCardsById.get(id);
     if (!card) return;
     const pct = percent(progress);
@@ -5557,8 +5580,9 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       $('#novel-query').focus();
     } else if (state.tab !== 'bookshelf') switchTab('bookshelf');
     else if (state.batch.active) toggleBatch();
-    else if (state.searchQuery || state.category !== 'ALL' || state.folderFilter) {
+    else if (state.searchQuery || state.category !== 'ALL' || state.folderFilter || state.smartShelf !== 'all') {
       if (state.searchQuery) state.searchQuery = $('#global-search').value = '';
+      else if (state.smartShelf !== 'all') state.smartShelf = 'all';
       else if (state.category !== 'ALL') state.category = 'ALL';
       else state.folderFilter = '';
       $('#tab-bookshelf').scrollTop = 0;
@@ -5585,7 +5609,8 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       const level = e.target.closest('button')?.dataset.level;
       if (!level) return;
       if (level === 'repo') state.folderFilter = '';
-      state.category = 'ALL';
+      if (level !== 'smart') state.category = 'ALL';
+      state.smartShelf = 'all';
       $('#tab-bookshelf').scrollTop = 0;
       renderBookshelf();
       const path = $('#location-path');

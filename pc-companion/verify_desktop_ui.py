@@ -360,6 +360,26 @@ def check_ui(base, index):
         assert not network_attempts, network_attempts
         click(".online-reader-close")
         print("POSITION_HISTORY_UI_OK")
+
+        # A virtual series respects the folder and format filters; originals
+        # stay in place and an incidental title number does not define a series.
+        for title in ("Atlas Vol. 10", "Atlas Vol. 2", "Atlas 2026"):
+            (index.primary_dir / (title + ".txt")).write_text("Virtual shelf fixture", encoding="utf-8")
+        index.rescan()
+        page.reload(wait_until="domcontentloaded")
+        click('[data-cat="NOVEL"]')
+        page.select_option("#smart-shelf", "series")
+        expected_titles = ["Atlas Vol. 2", "Atlas Vol. 10"]
+        page.wait_for_function("""titles =>
+            JSON.stringify([...document.querySelectorAll('.gallery-card .type-title')].map(el => el.textContent.trim()))
+            === JSON.stringify(titles)
+        """, arg=expected_titles)
+        assert all((index.primary_dir / (title + ".txt")).exists() for title in (*expected_titles, "Atlas 2026"))
+        assert find("#location-path [data-level=smart]").inner_text() == "按系列筛选"
+        click('#location-path [data-level="smart"]')
+        assert find("#smart-shelf").input_value() == "all"
+        assert find('[data-cat="NOVEL"]').get_attribute("aria-pressed") == "true"
+        print("SMART_SHELF_UI_OK")
         assert not errors, errors
         browser.close()
         print("DESKTOP_UI_OK")
