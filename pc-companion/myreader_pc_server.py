@@ -148,7 +148,7 @@ from pc_companion.vault import ApiError, PcVault, RequestBody
 from pc_companion.profile import PREVIEW_BUILD
 
 
-PC_VERSION = "5.5.0-preview.1-pc" if PREVIEW_BUILD else "5.5.0-pc"
+PC_VERSION = "5.5.1-preview.1-pc" if PREVIEW_BUILD else "5.5.1-pc"
 STATIC_DIR = (Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static").resolve()
 
 
@@ -3246,12 +3246,14 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                                                disposition='attachment; filename="MyReader_Notes_Incremental.zip"')
                     shutil.copyfileobj(archive, self.wfile, 128 * 1024)
                 return
-            if parts in (("assistant", "ask"), ("assistant", "settings")):
+            if parts in (("assistant", "ask"), ("assistant", "settings"), ("assistant", "preview")):
                 self._assistant_browser()
                 if self.headers.get_content_type() != "application/json":
                     raise ApiError(415, "Use application/json")
                 if parts[1] == "settings":
                     result = index.assistant.settings(self._json_body(16 * 1024))
+                elif parts[1] == "preview":
+                    result = index.assistant.preview_library(self._json_body(16 * 1024), index)
                 else:
                     result = index.assistant.ask(self._json_body(96 * 1024), index)
                 self._send_json(200, result)

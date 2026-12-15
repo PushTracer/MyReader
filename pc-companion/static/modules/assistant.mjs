@@ -205,29 +205,77 @@ export function openReaderAssistant(ctx, item, selection, unit, textBook = true,
   });
 }
 
-export function openLibraryQuestion(ctx) {
-  ctx.openModal('跨书库笔记问答', `
+export function openLibraryQuestion(ctx, activeScope = {}) {
+  const filtered = Object.values(activeScope).some(Boolean);
+  ctx.openModal('笔记问答', `
     <form class="reading-assistant-form">
       <label>问题<input name="question" class="text-input" required maxlength="1500" /></label>
-      <p class="muted">发送时会选取本机公开书库中的相关文字笔记。视频截图与私密库内容不会发送。</p>
-      <button type="submit" class="btn primary">发送问题和相关笔记</button>
+      ${filtered ? '<label><input name="onlyFiltered" type="checkbox" checked /> 仅用当前筛选的笔记</label>' : ''}
+      <p class="muted">先在本机预览选中的公开笔记；只有确认发送才会请求模型。图片与私密库不发送。</p>
+      <div data-qa-preview hidden>
+        <p class="muted" data-qa-provider></p>
+        <pre class="assistant-result" data-qa-evidence></pre>
+      </div>
+      <button type="submit" class="btn primary">预览相关笔记（仅本机）</button>
       <div role="status" class="assistant-result" aria-live="polite"></div>
-      <ol class="assistant-sources"></ol>
+      <div class="assistant-actions" data-qa-sources></div>
     </form>`, card => {
-    const form = card.querySelector('form');
-    const status = form.querySelector('[role=status]');
-    const sources = form.querySelector('ol');
+    const form = card.querySelector('form'), status = form.querySelector('[role=status]');
+    const sources = form.querySelector('[data-qa-sources]'), preview = form.querySelector('[data-qa-preview]');
+    const button = form.querySelector('[type=submit]'), question = form.elements.question;
+    const useFilter = form.elements.onlyFiltered;
+    let reviewed = null;
+    let busy = false;
+    const reset = () => {
+      reviewed = null;
+      preview.hidden = true;
+      sources.replaceChildren();
+      status.textContent = '';
+      button.textContent = '预览相关笔记（仅本机）';
+      button.disabled = false;
+    };
+    form.oninput = reset;
     form.onsubmit = async event => {
       event.preventDefault();
-      sources.replaceChildren();
-      const result = await send(ctx.api, { operation: 'library-qa', question: form.elements.question.value.trim() },
-        status, form.querySelector('[type=submit]'));
-      if (!result) return;
-      status.textContent = result.answer;
-      for (const source of result.sources) {
-        const line = document.createElement('li');
-        line.textContent = source.label ? `${source.itemTitle} · ${source.label}` : source.itemTitle;
-        sources.append(line);
+      if (busy) return;
+      const q = question.value.trim();
+      if (!q) return;
+      const scope = useFilter?.checked ? activeScope : {};
+      busy = question.disabled = button.disabled = true;
+      if (useFilter) useFilter.disabled = true;
+      try {
+        if (!reviewed) {
+          const candidate = await ctx.api('/api/assistant/preview', {
+            method: 'POST', body: JSON.stringify({ question: q, scope })
+          });
+          preview.hidden = false;
+          form.querySelector('[data-qa-provider]').textContent = candidate.endpoint
+            ? `发送目标：${new URL(candidate.endpoint).host} / ${candidate.model}` : '尚未配置模型';
+          form.querySelector('[data-qa-evidence]').textContent = candidate.notes.map(row =>
+            `[${row.number}] ${row.book} · ${row.label}\n${row.excerpt}\n${row.note}`).join('\n\n') || '没有符合范围的相关笔记。';
+          if (candidate.notes.length && candidate.endpoint) {
+            reviewed = candidate;
+            button.textContent = '发送问题和预览中的笔记';
+          }
+        } else {
+          const result = await send(ctx.api, {
+            operation: 'library-qa', question: q, scope, evidenceDigest: reviewed.digest
+          }, status, button);
+          if (!result) {
+            reviewed = null;
+            button.textContent = '预览相关笔记（仅本机）';
+            return;
+          }
+          status.textContent = result.answer;
+          renderReaderCitations(sources, result.answer, result.sources.map(source => ({
+            ...source, label: source.label ? `${source.itemTitle} · ${source.label}` : source.itemTitle
+          })), ctx.openSource || null);
+        }
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        busy = question.disabled = button.disabled = false;
+        if (useFilter) useFilter.disabled = false;
       }
     };
   });

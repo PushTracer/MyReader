@@ -152,7 +152,9 @@ export async function openNotesCenter(ctx) {
         list.innerHTML = filtered.map(note => noteRow(note, ctx)).join('') || '<p class="muted">没有符合筛选条件的笔记。</p>';
       }
       search.oninput = book.onchange = tag.onchange = render;
-      card.querySelector('[data-ask]').onclick = () => openLibraryQuestion(ctx);
+      card.querySelector('[data-ask]').onclick = () => openLibraryQuestion(ctx, {
+        book: book.value, tag: tag.value, text: search.value
+      });
       list.onclick = async event => {
         const topic = event.target.closest('[data-note-topic]');
         if (topic) {

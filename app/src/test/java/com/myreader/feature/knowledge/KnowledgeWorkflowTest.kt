@@ -106,6 +106,9 @@ class KnowledgeWorkflowTest {
         assertEquals(1, filterClippings(rows, query = "黑暗森林", bookId = "b1", tag = "世界观").size)
         assertTrue(filterClippings(rows, query = "不存在", bookId = null, tag = null).isEmpty())
 
+        val scoped = filterClippings(rows, "", "b1", null)
+        assertEquals("b1", noteReferences(scoped, "黑暗森林").single().note?.book?.id)
+        assertTrue(noteReferences(filterClippings(rows, "", "b2", null), "secret").isEmpty())
         val evidence = noteEvidence(rows, "黑暗森林 世界观")
         assertTrue(evidence.contains("[1] 三体"))
         assertTrue(evidence.contains("宇宙就是一座黑暗森林。"))

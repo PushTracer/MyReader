@@ -432,6 +432,28 @@ def check_ui(base, index):
         with ZipFile(delta_download.value.path()) as delta_zip:
             assert delta_zip.namelist() == ["manifest.json"]
         print("NOTE_INCREMENTAL_UI_OK")
+        # Same-origin local preview is real. Stop the mock at the outbound model
+        # boundary and verify that only reviewed publicly scoped excerpts leave it.
+        index.assistant.settings({"baseUrl": "http://127.0.0.1:11434/v1", "model": "local-test"})
+        from json import loads
+        with patch("pc_companion.assistant._completion", return_value="依据 [1]，不采信 [999]。") as provider:
+            click("[data-ask]")
+            assert find('input[name="onlyFiltered"]').is_checked()
+            page.fill('input[name="question"]', "原文定位的第一章")
+            page.get_by_role("button", name="预览相关笔记（仅本机）", exact=True).click()
+            find("[data-qa-evidence]").get_by_text("原文定位的第一章。", exact=False).wait_for()
+            assert not provider.called
+            page.get_by_role("button", name="发送问题和预览中的笔记", exact=True).click()
+            find("[data-qa-sources] button").first.wait_for()
+            assert find("[data-qa-sources] button").count() == 1
+            sent = loads(provider.call_args.args[3][-1]["content"])
+            assert len(sent["notes"]) == 1 and sent["notes"][0]["excerpt"] == "原文定位的第一章。"
+            find("[data-qa-sources] button").click()
+            find("#reader-overlay").get_by_text("原文定位的第一章。", exact=False).last.wait_for()
+            click("#txt-back")
+            find(".note-row").filter(has_text="旧摘录").wait_for()
+            assert index._items_by_id[source_item["id"]]["lastPosition"] == 1
+        print("NOTES_QA_SCOPE_UI_OK")
         click("#modal-close-btn")
         print("NOTE_SOURCE_UI_OK")
 

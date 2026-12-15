@@ -78,7 +78,8 @@ internal class ReadingAssistant(context: Context) {
         }
 
     suspend fun answer(
-        action: AssistantAction, question: String, evidence: String, cite: Boolean = false, expectedEndpoint: String? = null
+        action: AssistantAction, question: String, evidence: String, cite: Boolean = false,
+        expectedEndpoint: String? = null, expectedModel: String? = null
     ): String {
         require(evidence.isNotBlank()) { "当前没有可供分析的内容" }
         val request = withContext(Dispatchers.IO) {
@@ -89,6 +90,7 @@ internal class ReadingAssistant(context: Context) {
             }
             val model = runCatching { store.getString("model", "") }.getOrNull().orEmpty()
             check(model.isNotBlank()) { "请先配置模型" }
+            if (expectedModel != null && model != expectedModel) throw IOException("模型已变化，请重新预览资料后发送")
             val key = runCatching { store.getString("key", "") }.getOrNull().orEmpty()
             val citePrompt = if (cite) " 使用 [1] 等资料编号标注依据；不要编造不存在的编号。" else ""
             val messages = JSONArray()

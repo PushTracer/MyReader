@@ -152,14 +152,38 @@ class Stage6KnowledgeAndModulesTests(unittest.TestCase):
             }, headers=same_origin)
             self.assertIn("qwen2.5:7b", ans["answer"])
 
-        # Cross-library Q&A uses personal notes with [1] citation
-        qa = self._json("POST", "/api/assistant/ask", {
-            "operation": "library-qa", "question": "黎明前的星空有什么描写？", "send": True,
+        # Cross-library Q&A previews exact local material, then sends only
+        # the matching snapshot through an explicitly approved request.
+        note_query = {"question": "黎明前的星空有什么描写？", "scope": {"tag": "科幻"}}
+        before = len(received)
+        preview = self._json("POST", "/api/assistant/preview", note_query, headers=same_origin)
+        self.assertEqual(before, len(received))
+        self.assertEqual(1, len(preview["notes"]))
+        excluded = self._json("POST", "/api/assistant/preview", {
+            **note_query, "scope": {"tag": "不相关"}
         }, headers=same_origin)
+        self.assertEqual([], excluded["notes"])
+        self._json("POST", "/api/assistant/ask", {
+            "operation": "library-qa", **note_query, "scope": {}, "send": True, "evidenceDigest": excluded["digest"],
+        }, expected=400, headers=same_origin)
+        self.assertEqual(before, len(received))
+        qa = self._json("POST", "/api/assistant/ask", {
+            "operation": "library-qa", **note_query, "send": True, "evidenceDigest": preview["digest"],
+        }, headers=same_origin)
+        self.assertEqual(preview["notes"], json.loads(received[-1][1]["messages"][-1]["content"])["notes"])
         self.assertIn("[1]", qa["answer"])
         self.assertEqual(1, len(qa["sources"]))
         self.assertEqual(story_id, qa["sources"][0]["itemId"])
+        self.assertEqual("TEXT", qa["sources"][0]["mediaType"])
         self.assertEqual("/v1/chat/completions", received[0][0])
+        self._json("POST", f"/api/notes/{story_id}", {
+            "kind": "clipping", "position": 1, "label": "新笔记",
+            "excerpt": "黎明前的星空", "tags": ["科幻"],
+        })
+        self._json("POST", "/api/assistant/ask", {
+            "operation": "library-qa", **note_query, "send": True, "evidenceDigest": preview["digest"],
+        }, expected=400, headers=same_origin)
+        self.assertEqual(before + 1, len(received))
 
         # Vault isolation: vault items cannot be sent to assistant
         vault_dir = self.root / ".myreader_vault"

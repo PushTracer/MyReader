@@ -53,6 +53,8 @@ internal fun ReadingAssistantDialog(
     actions: List<AssistantAction>,
     onDismiss: () -> Unit,
     onOpenReference: ((AssistantReference) -> Unit)? = null,
+    scopeDescription: String? = null,
+    verifyPrepared: suspend (AssistantEvidence) -> Boolean = { true },
     evidence: suspend (AssistantAction, String, Boolean) -> AssistantEvidence
 ) {
     val context = LocalContext.current
@@ -135,10 +137,12 @@ internal fun ReadingAssistantDialog(
                     })
                     Text("允许查看完整范围（可能剧透）", style = MaterialTheme.typography.bodySmall)
                 }
+                if (scopeDescription != null) Text(scopeDescription, style = MaterialTheme.typography.bodySmall)
                 val destination = settings?.endpoint.orEmpty()
+                val model = settings?.model.orEmpty()
                 Text(
                     if (destination.isBlank()) "使用前请配置 API 地址和模型。"
-                    else "发送时会将本次资料交给 ${assistantUrl(destination).host}。",
+                    else "发送目标：${assistantUrl(destination).host} / $model",
                     style = MaterialTheme.typography.bodySmall
                 )
                 if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
@@ -179,9 +183,16 @@ internal fun ReadingAssistantDialog(
                                         previewShown = true
                                     }
                                 } else {
-                                    answer = assistant.answer(action, question, reviewed.text,
-                                        cite = reviewed.references.isNotEmpty(), expectedEndpoint = destination)
-                                    previewShown = false
+                                    if (!verifyPrepared(reviewed)) {
+                                        prepared = null
+                                        previewShown = false
+                                        error = "有笔记不再可用，请重新预览资料"
+                                    } else {
+                                        answer = assistant.answer(action, question, reviewed.text,
+                                            cite = reviewed.references.isNotEmpty(), expectedEndpoint = destination,
+                                            expectedModel = model)
+                                        previewShown = false
+                                    }
                                 }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
@@ -331,7 +342,9 @@ internal fun NotebookScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = onBack) { Text("返回") }
                 Text("笔记中心", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-                TextButton(onClick = { asking = true }) { Text("跨书问答") }
+                TextButton(onClick = { asking = true }) {
+                    Text(if (bookId != null || tag != null || query.isNotBlank()) "问筛选笔记" else "跨书问答")
+                }
             }
             OutlinedTextField(
                 query, { query = it }, label = { Text("搜索书名、原文、批注或标签") },
@@ -423,8 +436,25 @@ internal fun NotebookScreen(
         )
     }
     if (asking) {
-        ReadingAssistantDialog("个人笔记问答", listOf(AssistantAction.NOTES), { asking = false }) { _, question, _ ->
-            withContext(Dispatchers.Default) { AssistantEvidence(noteEvidence(all, question)) }
+        val filtered = bookId != null || tag != null || query.isNotBlank()
+        ReadingAssistantDialog(
+            "个人笔记问答", listOf(AssistantAction.NOTES), { asking = false },
+            onOpenReference = { reference ->
+                reference.note?.let {
+                    asking = false
+                    onOpenSource(it)
+                }
+            },
+            scopeDescription = if (filtered) "仅使用当前筛选的公开笔记。" else "使用本机公开笔记；不会发送截图或私密内容。",
+            verifyPrepared = { reviewed ->
+                withContext(Dispatchers.IO) {
+                    reviewed.references.mapNotNull { it.note?.book?.id }.distinct().all { book ->
+                        database.libraryDao().getById(book)?.isPrivate == false
+                    }
+                }
+            }
+        ) { _, question, _ ->
+            withContext(Dispatchers.Default) { prepareAssistantEvidence(noteReferences(shown, question)) }
         }
     }
 }

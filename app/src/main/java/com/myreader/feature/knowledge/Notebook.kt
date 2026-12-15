@@ -59,7 +59,7 @@ internal fun filterClippings(rows: List<Clipping>, query: String, bookId: String
     }
 }
 
-internal fun noteEvidence(rows: List<Clipping>, question: String): String {
+internal fun noteReferences(rows: List<Clipping>, question: String): List<AssistantReference> {
     val keywords = terms.findAll(question.take(1000)).flatMap { match ->
         val word = match.value
         if (word.any { Character.UnicodeScript.of(it.code) == Character.UnicodeScript.HAN } && word.length > 2) {
@@ -69,11 +69,14 @@ internal fun noteEvidence(rows: List<Clipping>, question: String): String {
     return rows.asSequence().filter { it.excerpt.isNotBlank() || it.mark.note.isNotBlank() }
         .map { row -> row to keywords.count { row.text.contains(it, ignoreCase = true) } }
         .filter { it.second > 0 }.sortedByDescending { it.second }.take(12)
-        .mapIndexed { index, (row, _) ->
-            "[${index + 1}] ${row.book.title} · ${row.title} · ${row.location}\n" +
-                "${row.excerpt.take(650)}\n${row.mark.note.take(650)}"
-        }.joinToString("\n\n")
+        .map { (row, _) ->
+            AssistantReference("${row.book.title} · ${row.title} · ${row.location}",
+                "${row.excerpt.take(650)}\n${row.mark.note.take(650)}", row.mark.position, row)
+        }.toList()
 }
+
+internal fun noteEvidence(rows: List<Clipping>, question: String): String =
+    prepareAssistantEvidence(noteReferences(rows, question)).text
 
 private fun stableId(value: String): String = MessageDigest.getInstance("SHA-256")
     .digest(value.toByteArray()).take(16).joinToString("") { "%02x".format(it.toInt() and 0xff) }
