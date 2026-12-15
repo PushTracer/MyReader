@@ -5415,13 +5415,23 @@ class Stage3InterconnectAndEcosystemTests(RemoteRepositoryTests):
                 request.reply_json({
                     "deviceId": "vault-phone-1",
                     "deviceName": "Vault Phone",
+                    "authRequired": True,
                     "port": request.server.server_port,
                     "itemCount": 1,
                     "isPcHost": False,
                 })
             elif path == "/api/handshake":
+                # A mock peer must consume the complete request before closing;
+                # otherwise Windows can reset the connection with unread bytes.
+                payload = json.loads(request.rfile.read(int(request.headers["Content-Length"])))
+                if not payload.get("peerToken"):
+                    request.reply(400)
+                    return
                 request.reply_json({"ok": True, "deviceId": "vault-phone-1", "authToken": "vault-peer-token"})
             elif path == "/api/vault/catalog":
+                if request.headers.get("Authorization") != "Bearer vault-peer-token":
+                    request.reply(401)
+                    return
                 request.reply_json([{"id": "v1", "title": "Secret.pdf", "mediaType": "PDF"}])
             elif path == "/api/vault/file/v1":
                 if not mode["mrv1"]:
@@ -5438,7 +5448,9 @@ class Stage3InterconnectAndEcosystemTests(RemoteRepositoryTests):
                 request.reply(404)
 
         phone_port = self.start_phone(serve_vault_phone)
-        self.post("/api/lan/peers/add", {"host": "127.0.0.1", "port": phone_port})
+        peer = self.post("/api/lan/peers/add", {"host": "127.0.0.1", "port": phone_port})
+        self.assertEqual("vault-phone-1", peer["deviceId"])
+        self.assertEqual("vault-phone-1", self.index.lan.paired_device(("127.0.0.1", phone_port)))
 
         base_q = urlencode({"host": "127.0.0.1", "port": phone_port, "itemId": "v1"})
         self.json_request("GET", f"/api/lan/vault/catalog?{base_q}", expected=403)
