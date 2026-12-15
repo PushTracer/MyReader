@@ -45,6 +45,9 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import com.myreader.feature.knowledge.AssistantAction
+import com.myreader.feature.knowledge.AssistantEvidence
+import com.myreader.feature.knowledge.AssistantReference
+import com.myreader.feature.knowledge.prepareAssistantEvidence
 import com.myreader.feature.knowledge.ReadingAssistantDialog
 import com.myreader.feature.knowledge.recapIndices
 import androidx.compose.foundation.verticalScroll
@@ -998,19 +1001,28 @@ fun PdfReaderScreen(
 
         if (showAssistant && !item.isPrivate && !passwordProtected) {
             ReadingAssistantDialog(
-                "AI 伴读", AssistantAction.entries.filter { it != AssistantAction.NOTES }, { showAssistant = false }
-            ) { action, input ->
-                when (action) {
-                    AssistantAction.DEFINE, AssistantAction.TRANSLATE -> input
-                    AssistantAction.RECAP -> recapIndices(currentPage, pageTexts.size)
-                        .joinToString("\n\n") { pageTexts[it].take(1300) }
-                    AssistantAction.CHAPTER, AssistantAction.CHARACTERS -> pageTexts.getOrNull(currentPage).orEmpty()
-                    AssistantAction.BOOK -> {
-                        val indices = if (pageTexts.size <= 20) pageTexts.indices.toList()
-                        else List(20) { (pageTexts.lastIndex.toLong() * it / 19).toInt() }
-                        indices.joinToString("\n\n") { "第 ${it + 1} 页\n" + pageTexts[it].take(1150) }
+                "AI 伴读", AssistantAction.entries.filter { it != AssistantAction.NOTES }, { showAssistant = false },
+                onOpenReference = { reference ->
+                    reference.position?.toInt()?.takeIf { it in 0 until totalPages }?.let {
+                        showAssistant = false
+                        jumpToPage(it)
                     }
-                    AssistantAction.NOTES -> ""
+                }
+            ) { action, input, includeUnread ->
+                if (action == AssistantAction.DEFINE || action == AssistantAction.TRANSLATE) AssistantEvidence(input)
+                else {
+                    val indices = when {
+                        action == AssistantAction.CHAPTER -> if (includeUnread) listOf(currentPage) else emptyList()
+                        includeUnread && action == AssistantAction.BOOK && pageTexts.size > 16 ->
+                            List(16) { (pageTexts.lastIndex.toLong() * it / 15).toInt() }
+                        includeUnread && action == AssistantAction.BOOK -> pageTexts.indices.toList()
+                        includeUnread && action == AssistantAction.CHARACTERS ->
+                            recapIndices(currentPage + 1, pageTexts.size).toList()
+                        else -> recapIndices(currentPage, pageTexts.size).toList()
+                    }
+                    prepareAssistantEvidence(indices.mapNotNull { index ->
+                        pageTexts.getOrNull(index)?.let { AssistantReference("第 ${index + 1} 页", it.take(1300), index.toLong()) }
+                    })
                 }
             }
         }

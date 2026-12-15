@@ -88,30 +88,70 @@ async function send(api, body, status, button) {
   }
 }
 
-function readContext(passages) {
-  return passages.slice().sort((a, b) => a.unit - b.unit)
-    .map(({ unit, text }) => `[${unit + 1}]\n${text}`).join('\n\n').slice(0, 16000);
+export function readEvidence(passages, current, { here = false, textBook = true } = {}) {
+  const eligible = passages.filter(row => Number.isSafeInteger(row.unit) && row.unit >= 0 &&
+    (here ? row.unit === current : row.unit <= current) && typeof row.text === 'string' && row.text.trim());
+  const references = [];
+  let content = '';
+  for (const row of eligible.sort((a, b) => a.unit - b.unit)) {
+    const number = references.length + 1;
+    const label = textBook ? `章节 ${row.unit + 1}` : `第 ${row.unit + 1} 页`;
+    const heading = (content ? '\n\n' : '') + `[${number}] ${label}\n`;
+    const remaining = 16000 - content.length - heading.length;
+    if (remaining < 24) break;
+    const excerpt = row.text.slice(0, remaining);
+    content += heading + excerpt;
+    references.push({ number, label, position: row.unit, excerpt });
+  }
+  return { text: content, references };
 }
 
-export function openReaderAssistant(ctx, item, selection, unit, textBook = true) {
+export function answerCitations(answer, count) {
+  return [...new Set([...String(answer).matchAll(/\[([1-9][0-9]{0,3})\]/g)]
+    .map(match => Number(match[1])).filter(number => number <= count))];
+}
+
+function renderReaderCitations(container, answer, references, onOpen) {
+  container.replaceChildren();
+  if (!references.length) return;
+  const cited = answerCitations(answer, references.length);
+  const heading = document.createElement('p');
+  heading.textContent = cited.length ? '模型引用的资料（不代表已证实）' : '回答没有有效引用；以下为提供的资料';
+  container.append(heading);
+  for (const number of cited.length ? cited : references.map(row => row.number)) {
+    const row = references[number - 1];
+    const link = document.createElement(onOpen ? 'button' : 'span');
+    if (onOpen) {
+      link.type = 'button';
+      link.className = 'btn sm';
+      link.onclick = () => onOpen(row);
+    }
+    link.textContent = `[${number}] ${row.label}`;
+    container.append(link);
+  }
+}
+
+export function openReaderAssistant(ctx, item, selection, unit, textBook = true, onJump = null) {
   const passages = readBooks.get(item.id) || [];
-  const chapter = readContext(passages.filter(entry => entry.unit === unit));
-  const book = readContext(passages);
+  const chapter = readEvidence(passages, unit, { here: true, textBook });
+  const book = readEvidence(passages, unit, { textBook });
+  const selected = { text: selection.slice(0, 3000), references: [] };
   const options = [
-    ['definition', selection.slice(0, 3000)], ['translation', selection.slice(0, 3000)],
-    ['recap', book], ['chapter-outline', textBook ? chapter : ''], ['book-outline', book],
+    ['definition', selected], ['translation', selected],
+    ['recap', book], ['chapter-outline', textBook ? chapter : { text: '', references: [] }], ['book-outline', book],
     ['relationships', book]
   ];
   ctx.openModal('阅读助手', `
     <form class="reading-assistant-form">
       <button type="button" class="btn" data-mark>将所选文字记录为已读</button>
       <label>操作<select name="operation" class="select-input">
-        ${options.map(([op, text]) => `<option value="${op}" ${text ? '' : 'disabled'}>${actions[op]}</option>`).join('')}
+        ${options.map(([op, payload]) => `<option value="${op}" ${payload.text ? '' : 'disabled'}>${actions[op]}</option>`).join('')}
       </select></label>
-      <p class="muted">回顾、大纲和人物关系只使用本次打开应用后手动记录的已读片段。</p>
-      <details><summary>查看将发送给模型的文字</summary><pre class="assistant-result" data-preview></pre></details>
-      <button type="submit" class="btn primary">发送给已配置的模型</button>
+      <p class="muted">回顾、大纲和人物关系只使用本次打开应用后手动记录、且不在当前位置之后的片段。</p>
+      <details open><summary>查看将发送给模型的文字</summary><pre class="assistant-result" data-preview></pre></details>
+      <button type="submit" class="btn primary">发送预览中的文字</button>
       <div role="status" class="assistant-result" aria-live="polite"></div>
+      <div class="assistant-actions" data-citations></div>
     </form>`, card => {
     const form = card.querySelector('form');
     const mark = card.querySelector('[data-mark]');
@@ -119,12 +159,18 @@ export function openReaderAssistant(ctx, item, selection, unit, textBook = true)
     const status = form.querySelector('[role=status]');
     const operation = form.elements.operation;
     const payloads = new Map(options);
-    operation.value = options.find(([, text]) => text)?.[0] || '';
+    const citations = card.querySelector('[data-citations]');
+    operation.value = options.find(([, payload]) => payload.text)?.[0] || '';
     const preview = () => {
-      button.disabled = !payloads.get(operation.value);
-      card.querySelector('[data-preview]').textContent = payloads.get(operation.value) || '请先选择或记录已读文字。';
+      const text = payloads.get(operation.value)?.text;
+      button.disabled = !text;
+      card.querySelector('[data-preview]').textContent = text || '请先选择或记录已读文字。';
     };
-    operation.onchange = preview;
+    operation.onchange = () => {
+      citations.replaceChildren();
+      status.textContent = '';
+      preview();
+    };
     preview();
     mark.disabled = !selection;
     mark.onclick = () => {
@@ -136,15 +182,22 @@ export function openReaderAssistant(ctx, item, selection, unit, textBook = true)
       readBooks.set(item.id, updated);
       if (readBooks.size > 24) readBooks.delete(readBooks.keys().next().value);
       ctx.toast('已记录选中的文字');
-      openReaderAssistant(ctx, item, selection, unit, textBook);
+      openReaderAssistant(ctx, item, selection, unit, textBook, onJump);
     };
     form.onsubmit = async event => {
       event.preventDefault();
-      const text = payloads.get(operation.value);
-      if (!text) return;
+      const payload = payloads.get(operation.value);
+      if (!payload?.text) return;
       operation.disabled = mark.disabled = true;
-      const result = await send(ctx.api, { operation: operation.value, itemId: item.id, text }, status, button);
-      if (result) status.textContent = result.answer;
+      citations.replaceChildren();
+      const result = await send(ctx.api, { operation: operation.value, itemId: item.id, text: payload.text }, status, button);
+      if (result) {
+        status.textContent = result.answer;
+        renderReaderCitations(citations, result.answer, payload.references, onJump ? source => {
+          ctx.closeModal();
+          onJump(source.position);
+        } : null);
+      }
       operation.disabled = false;
       mark.disabled = !selection;
       preview();

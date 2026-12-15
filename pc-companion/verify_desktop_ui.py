@@ -435,6 +435,59 @@ def check_ui(base, index):
         click("#modal-close-btn")
         print("NOTE_SOURCE_UI_OK")
 
+        # Reference only marked text before/by the current location. The provider
+        # is a local test response and invents one invalid citation.
+        click('[data-tab="bookshelf"]')
+        find(".gallery-card").filter(has_text="笔记原文素材").locator('button.poster-open').click()
+
+        def mark_visible(phrase):
+            assert page.evaluate("""phrase => {
+                const stage = document.querySelector('#txt-stage');
+                const walker = document.createTreeWalker(stage, NodeFilter.SHOW_TEXT);
+                let node = walker.nextNode();
+                while (node && !node.data.includes(phrase)) node = walker.nextNode();
+                if (!node) return false;
+                // Supply the user's selection from a real rendered text node;
+                // programmatic Selection is unreliable on headless Edge.
+                const originalSelection = document.getSelection;
+                document.getSelection = () => ({
+                    rangeCount: 1, isCollapsed: false, anchorNode: node, focusNode: node,
+                    toString: () => phrase
+                });
+                try { document.querySelector('#txt-assistant').click(); }
+                finally { document.getSelection = originalSelection; }
+                return true;
+            }""", phrase)
+            click("[data-mark]")
+            click("#modal-close-btn")
+
+        find("#txt-stage").get_by_text("书库的当前章节。", exact=False).first.wait_for()
+        mark_visible("书库的当前章节。")
+        page.locator("#txt-slider").evaluate("el => { el.value = '0'; el.dispatchEvent(new Event('change')); }")
+        find("#txt-stage").get_by_text("原文定位的第一章。", exact=False).first.wait_for()
+        mark_visible("原文定位的第一章。")
+        click("#txt-assistant")
+        page.select_option('select[name="operation"]', "recap")
+        assert "原文定位的第一章。" in find("[data-preview]").inner_text()
+        assert "书库的当前章节。" not in find("[data-preview]").inner_text()
+        assistant_requests = []
+
+        def fake_assistant(route):
+            assistant_requests.append(route.request.post_data_json)
+            route.fulfill(json={"answer": "依据 [1]，不是 [999]。", "sources": []})
+
+        page.route("**/api/assistant/ask", fake_assistant)
+        assert not assistant_requests
+        page.get_by_role("button", name="发送预览中的文字", exact=True).click()
+        find("[data-citations] button").get_by_text("[1] 章节 1", exact=True).wait_for()
+        assert find("[data-citations] button").count() == 1
+        assert assistant_requests[0]["text"] == find("[data-preview]").inner_text()
+        find("[data-citations] button").click()
+        assert find("#modal-overlay").is_hidden()
+        click("#txt-back")
+        page.unroute("**/api/assistant/ask", fake_assistant)
+        print("ASSISTANT_SCOPE_UI_OK")
+
         # Simulate the native window interface, not the app logic. The real
         # desktop UI must store only local IDs and restore on explicit request.
         page.add_init_script("""window.pywebview = {api: { toggle_fullscreen() {

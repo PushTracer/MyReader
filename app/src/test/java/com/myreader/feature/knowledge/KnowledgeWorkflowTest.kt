@@ -152,6 +152,21 @@ class KnowledgeWorkflowTest {
     }
 
     @Test
+    fun structuredAssistantEvidenceIncludesCitableLocationsButNotInventedNumbers() {
+        val evidence = prepareAssistantEvidence(listOf(
+            AssistantReference("First", "history", 0),
+            AssistantReference("Empty", "", 1),
+            AssistantReference("Second", "2".repeat(MAX_ASSISTANT_CONTEXT), 2),
+            AssistantReference("Excluded", "future", 3)
+        ))
+        assertEquals(listOf(0L, 2L), evidence.references.map { it.position })
+        assertTrue(evidence.text.length <= MAX_ASSISTANT_CONTEXT)
+        assertTrue(evidence.text.contains("[2] Second"))
+        assertFalse(evidence.text.contains("future"))
+        assertEquals(listOf(2, 1), citedAssistantReferences("[2] [999] [1] [2] [0] [01]", evidence.references.size))
+    }
+
+    @Test
     fun notebookIncrementalZipUsesStableTopicLinksAndListsRemovedNotesWithoutCopyingUnchanged() {
         val sampleBook = book("book-1", "测试笔记本")
         val rows = (1L..2L).map { id ->

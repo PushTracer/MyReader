@@ -144,6 +144,9 @@ import com.myreader.core.storage.ReaderDocument
 import kotlinx.coroutines.CancellationException
 import com.myreader.core.storage.MediaType
 import com.myreader.feature.knowledge.AssistantAction
+import com.myreader.feature.knowledge.AssistantEvidence
+import com.myreader.feature.knowledge.AssistantReference
+import com.myreader.feature.knowledge.prepareAssistantEvidence
 import com.myreader.feature.knowledge.ReadingAssistantDialog
 import com.myreader.feature.knowledge.recapIndices
 import com.myreader.core.storage.MyReaderDatabase
@@ -1508,30 +1511,39 @@ fun TextReaderScreen(
         ReadingAssistantDialog(
             "AI 伴读",
             AssistantAction.entries.filter { it != AssistantAction.NOTES },
-            { showAssistant = false }
-        ) { action, input ->
-            when (action) {
-                AssistantAction.DEFINE, AssistantAction.TRANSLATE -> input
-                AssistantAction.CHAPTER, AssistantAction.CHARACTERS -> chapterText.take(24_000)
-                AssistantAction.RECAP -> {
-                    val earlier = recapIndices(currentChapterIndex, chapters.size, limit = 12).map { index ->
-                        chapters[index].title.take(180) + "\n" + engine.loadChapterContent(index, purifyRules).takeLast(1500)
+            { showAssistant = false },
+            onOpenReference = { reference ->
+                reference.position?.toInt()?.takeIf { it in chapters.indices }?.let { chapter ->
+                    showAssistant = false
+                    if (currentChapterIndex != chapter) {
+                        currentPageInChapter = 0
+                        currentChapterIndex = chapter
                     }
-                    val pagesRead = if (horizontalPaging) {
-                        chapterPages.take(currentPageInChapter).joinToString("\n").takeLast(3500)
-                    } else ""
-                    (earlier + pagesRead).joinToString("\n\n")
                 }
-                AssistantAction.BOOK -> {
-                    val catalog = chapters.joinToString("\n") { it.title.take(100) }.take(5000)
-                    val samples = if (chapters.size <= 16) chapters.indices.toList()
-                    else List(16) { (chapters.lastIndex.toLong() * it / 15).toInt() }
-                    val excerpts = samples.map { index ->
-                        chapters[index].title.take(160) + "\n" + engine.loadChapterContent(index, purifyRules).take(950)
-                    }
-                    catalog + "\n\n" + excerpts.joinToString("\n\n")
+            }
+        ) { action, input, includeUnread ->
+            if (action == AssistantAction.DEFINE || action == AssistantAction.TRANSLATE) AssistantEvidence(input)
+            else {
+                val position = currentChapterIndex
+                val currentText = if (loadedChapter != position) "" else if (includeUnread) chapterText.take(16_000)
+                    else if (horizontalPaging) chapterPages.take(currentPageInChapter).joinToString("\n").takeLast(3500)
+                    else ""
+                val current = chapters.getOrNull(position)?.let { chapter ->
+                    AssistantReference(chapter.title, currentText, position.toLong())
                 }
-                AssistantAction.NOTES -> ""
+                val indices = when {
+                    action == AssistantAction.CHAPTER -> emptyList()
+                    includeUnread && action == AssistantAction.BOOK && chapters.size > 16 ->
+                        List(16) { (chapters.lastIndex.toLong() * it / 15).toInt() }
+                    includeUnread && action == AssistantAction.BOOK -> chapters.indices.toList()
+                    else -> recapIndices(position, chapters.size, limit = 12).toList()
+                }
+                val samples = indices.filter { it != position }.map { index ->
+                    val body = engine.loadChapterContent(index, purifyRules)
+                    val brief = if (action == AssistantAction.RECAP) body.takeLast(1400) else body.take(1100)
+                    AssistantReference(chapters[index].title, brief, index.toLong())
+                }
+                prepareAssistantEvidence((samples + listOfNotNull(current)).sortedBy { it.position })
             }
         }
     }

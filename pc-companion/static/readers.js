@@ -598,7 +598,8 @@ export const readers = (() => {
 
     ctx.closeReader = close;
     bindSelectionButton(overlay.querySelector('#txt-assistant'), () => {
-      openReaderAssistant(ctx, item, selectedText(stage), currentChapter);
+      openReaderAssistant(ctx, item, selectedText(stage), currentChapter, true,
+        position => loadChapter(position).catch(chapterError));
     });
     bindSelectionButton(overlay.querySelector('#txt-clip'), () => {
       const excerpt = selectedText(stage).slice(0, 8000);
@@ -1146,7 +1147,8 @@ export const readers = (() => {
       openNoteEditor(ctx, item, { kind: 'annotation', position: page - 1, label: `? ${page} ?`, excerpt });
     });
     bindSelectionButton($('pdf-assistant'), () => {
-      if (!initializing) openReaderAssistant(ctx, item, selectedText(stage), selectionPage() - 1, false);
+      if (!initializing) openReaderAssistant(ctx, item, selectedText(stage), selectionPage() - 1,
+        false, position => goToPage(position + 1));
     });
     $('pdf-back').onclick = close;
     $('pdf-prev').onclick = () => stepPage(-1);
