@@ -303,13 +303,31 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     scheduleFrame();
   }
 
-  let settingsSave = Promise.resolve();
+  let settingsSave = null;
+  let pendingSettings = null;
+
+  async function flushSettings() {
+    try {
+      while (pendingSettings) {
+        const patch = pendingSettings;
+        pendingSettings = null;
+        try {
+          await api('/api/settings', { method: 'POST', body: JSON.stringify(patch) });
+        } catch {
+          toast('设置保存失败，请重试');
+        }
+      }
+    } finally {
+      settingsSave = null;
+    }
+  }
+
   function updateSettings(patch) {
     state.settings = Object.assign({}, state.settings, patch);
     applySettingsToDom();
-    settingsSave = settingsSave.then(() => api('/api/settings', {
-      method: 'POST', body: JSON.stringify(patch)
-    })).catch(() => toast('设置保存失败，请重试'));
+    // Keep the latest value per field while a previous slider change is saving.
+    pendingSettings = Object.assign(pendingSettings || {}, patch);
+    if (!settingsSave) settingsSave = Promise.resolve().then(flushSettings);
     return settingsSave;
   }
 

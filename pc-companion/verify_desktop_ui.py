@@ -178,6 +178,29 @@ def check_ui(base, index):
         find("#st-clean:enabled").wait_for()
         capture("tools")
         click("#btn-open-skin-studio")
+        scale_writes = []
+
+        def record_scale(request):
+            if request.url.endswith("/api/settings") and request.method == "POST":
+                patch = request.post_data_json
+                if "fontScale" in patch:
+                    scale_writes.append(patch["fontScale"])
+
+        page.on("request", record_scale)
+        with page.expect_response(lambda response: response.url.endswith("/api/settings")
+                                  and response.request.method == "POST"
+                                  and response.request.post_data_json.get("fontScale") == 1.05) as saved_scale:
+            find("#skin-fs").evaluate("""slider => {
+                for (const value of [...Array(20).fill([0.9, 1.15]).flat(), 1.05]) {
+                    slider.value = value;
+                    slider.dispatchEvent(new Event('input'));
+                }
+            }""")
+        assert saved_scale.value.ok
+        page.remove_listener("request", record_scale)
+        assert 1 <= len(scale_writes) <= 2 and scale_writes[-1] == 1.05, scale_writes
+        print("SETTINGS_BURST_OK", len(scale_writes))
+        assert find("#skin-fs-lbl").inner_text() == "105%"
         click('[data-skin-pick="obsidian_dark"]')
         click('[data-fx="particles"]')
         with page.expect_download() as exported:
@@ -251,6 +274,7 @@ def check_ui(base, index):
         page.reload(wait_until="domcontentloaded")
         find(".gallery-card .type-title").first.wait_for()
         assert find("html").get_attribute("data-skin") == "obsidian_dark"
+        assert find("html").evaluate("el => el.style.getPropertyValue('--font-scale')") == "1.05"
         capture("recent-900")
         image_attempts = []
 

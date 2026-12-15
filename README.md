@@ -1,12 +1,22 @@
 # MyReader — 双端原生全能阅读器与个人知识库
 
 面向手机、折叠屏、平板与 Windows/macOS/Linux 桌面的双端高性能阅读与个人知识库应用：
-- **Android 端 (`app/`)**：Android 8.0+ (API 26+)，Kotlin + Jetpack Compose + Material 3 + Room (v4 + FTS4) + Media3。
+- **Android 端 (`app/`)**：Android 8.0+ (API 26+)，Kotlin + Jetpack Compose + Material 3 + Room (v5 + FTS4) + Media3。
 - **PC 桌面端 (`pc-companion/`)**：Python 服务端（SQLite WAL + 模块化 `pc_companion` 内部包）+ Edge WebView2 单实例托盘壳 + 原生 ES Modules 前端。
 
 ---
 
-## 4.1 发现与离线阅读
+## 5.0.0 双端更新
+
+[版本说明与测试记录](docs/5.0.0-release.md) · [隐私空间检查与恢复](docs/Android-4.1.1-vault.md) · [构建与设备验收](qa/README.md)
+
+- [4.2 书库回收站与去重](docs/4.2.0-storage.md) · [4.3 平板布局与高刷](docs/4.3.0-display.md) · [4.4 局域网重连](docs/4.4.0-lan.md)
+- [4.5 章内检索和双页预读](docs/4.5.0-reading.md) · [4.6 小说漫画离线缓存](docs/4.6.0-offline.md) · [4.7 私密文件口令备份](docs/4.7.0-vault.md)
+- [4.8 视频和文档恢复](docs/4.8.0-media.md) · [4.9 自制皮肤和动效](docs/4.9.0-skins.md) · [5.0 画中画、隐私与设置保存](docs/5.0.0-release.md)
+
+升级前单独备份重要原件和私密文件，再使用相同签名的 APK 覆盖安装。遇到签名冲突请保留旧应用和数据。清除数据、卸载或重置密钥可能使私密文件永久无法解密。
+
+## 发现与离线阅读
 
 - 发现页分小说和漫画。小说可从四大名著开始，漫画可打开《小辣椒与胡萝卜》的完整目录。输入书名后可按来源筛选，支持管理多个书源及导入 Legado 规则。
 - Android 支持粘贴作品链接。没有匹配规则的页面按当前类型尝试解析。搜索逐源返回，点失败详情可查看原因。自动检测会试读章节，漫画还会请求首图，使用移动网络时请注意流量。

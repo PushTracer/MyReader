@@ -53,6 +53,7 @@ internal object VaultFiles {
         java.io.DataInputStream(file.inputStream()).use { it.readFully(header) }
         val kind = when {
             bytes == 0L -> VaultFileKind.INCOMPLETE
+            bytes < ChunkedAesCrypto.HEADER_SIZE && file.name.endsWith(".part") -> VaultFileKind.INCOMPLETE
             bytes < ChunkedAesCrypto.HEADER_SIZE -> return null
             else -> {
                 val expected = encryptedSize(ChunkedAesCrypto.parseHeaderInfo(header))

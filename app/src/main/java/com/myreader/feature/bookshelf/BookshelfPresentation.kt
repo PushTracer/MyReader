@@ -256,9 +256,9 @@ internal fun CompactContinueStrip(
 private fun BookSpineCoverBox(
     type: MediaType,
     imageModel: Any?,
+    modifier: Modifier = Modifier,
     title: String? = null,
-    hideCover: Boolean = false,
-    modifier: Modifier = Modifier
+    hideCover: Boolean = false
 ) {
     val generated = !hideCover && imageModel == null && !title.isNullOrBlank()
     val gradient = if (generated) {

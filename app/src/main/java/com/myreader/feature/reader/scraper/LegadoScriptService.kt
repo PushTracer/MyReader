@@ -48,7 +48,7 @@ class LegadoScriptService : Service() {
     }
 }
 
-internal class LegadoScriptClient(private val context: Context) {
+internal class LegadoScriptClient(private val context: android.app.Application) {
     private data class Reply(val id: Int, val done: CountDownLatch = CountDownLatch(1)) {
         @Volatile var values: List<String> = emptyList()
     }

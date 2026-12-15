@@ -62,9 +62,9 @@ import androidx.compose.ui.unit.dp
 @Composable
 fun GlobalTaskFloatingOverlay(
     taskManager: BackgroundTaskManager,
+    modifier: Modifier = Modifier,
     isExpandedScreen: Boolean = false,
-    hasBottomDock: Boolean = false,
-    modifier: Modifier = Modifier
+    hasBottomDock: Boolean = false
 ) {
     val tasks by taskManager.tasks.collectAsState()
     val runningTasks = remember(tasks) { tasks.filter { it.status == TaskStatus.RUNNING } }

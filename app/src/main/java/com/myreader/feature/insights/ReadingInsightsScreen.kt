@@ -334,8 +334,8 @@ fun ReadingInsightsScreen(
 private fun StatKpiCard(
     label: String,
     value: String,
-    highlight: Boolean = false,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    highlight: Boolean = false
 ) {
     Surface(
         shape = RoundedCornerShape(16.dp),

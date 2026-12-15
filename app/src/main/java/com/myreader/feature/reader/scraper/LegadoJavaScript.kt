@@ -19,7 +19,7 @@ internal object LegadoJavaScript {
     @Volatile private var service: LegadoScriptClient? = null
 
     fun initialize(context: AndroidContext) {
-        service = LegadoScriptClient(context.applicationContext)
+        service = (context.applicationContext as? android.app.Application)?.let(::LegadoScriptClient)
     }
 
     private val runtime = object : ContextFactory() {

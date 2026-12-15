@@ -108,6 +108,8 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -463,12 +465,15 @@ fun VideoPlayerScreen(
     LaunchedEffect(isActivityResumed, windowInfo.isWindowFocused) {
         isKeyguardLocked = runCatching { keyguardManager?.isKeyguardLocked == true }.getOrDefault(false)
     }
+    var pipBounds by remember { mutableStateOf<android.graphics.Rect?>(null) }
+    val allowAutoPip = !item.isPrivate && remoteEncryptedStreamSpec == null
     // Android 12+ handles automatic PiP as part of the home gesture.
     if (android.os.Build.VERSION.SDK_INT >= 31 && activity != null) {
-        DisposableEffect(activity, isPlaying, showTracksSheet, item.isPrivate) {
+        DisposableEffect(activity, isPlaying, showTracksSheet, allowAutoPip, pipBounds) {
             runCatching {
                 activity.setPictureInPictureParams(PictureInPictureParams.Builder()
-                    .setAutoEnterEnabled(isPlaying && !showTracksSheet && !item.isPrivate)
+                    .apply { pipBounds?.let { setSourceRectHint(it) } }
+                    .setAutoEnterEnabled(isPlaying && !showTracksSheet && allowAutoPip)
                     .setSeamlessResizeEnabled(true).build())
             }
             onDispose {
@@ -481,7 +486,7 @@ fun VideoPlayerScreen(
     }
     DisposableEffect(lifecycleOwner, exoPlayer, activity) {
         (activity as? MainActivity)?.autoPipParamsProvider = {
-            if (!exoPlayer.isPlaying || showTracksSheet || item.isPrivate) null
+            if (!exoPlayer.isPlaying || showTracksSheet || !allowAutoPip) null
             else {
                 val vs = exoPlayer.videoSize
                 val ratio = if (vs.width > 0 && vs.height > 0) {
@@ -492,7 +497,8 @@ fun VideoPlayerScreen(
                         else -> Rational(vs.width, vs.height)
                     }
                 } else Rational(16, 9)
-                PictureInPictureParams.Builder().setAspectRatio(ratio).build()
+                PictureInPictureParams.Builder().setAspectRatio(ratio)
+                    .apply { pipBounds?.let { setSourceRectHint(it) } }.build()
             }
         }
         val observer = LifecycleEventObserver { _, event ->
@@ -520,7 +526,7 @@ fun VideoPlayerScreen(
                         AudioPlaybackBridge.startOrUpdate(
                             context,
                             AudioNotificationState(
-                                title = if (item.isPrivate) "私密视频" else item.title,
+                                title = if (!allowAutoPip) "私密视频" else item.title,
                                 subtitle = "视频后台听音中",
                                 isPlaying = exoPlayer.isPlaying,
                                 positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
@@ -674,7 +680,7 @@ fun VideoPlayerScreen(
 
     // Throttled keyframe thumbnail extractor during horizontal scrub preview (local unencrypted videos only)
     LaunchedEffect(scrubPreviewPosMs, item.filePath, documentUri, item.isPrivate, remoteStreamUrl) {
-        if (scrubPreviewPosMs < 0L || item.isPrivate || !remoteStreamUrl.isNullOrBlank()) {
+        if (scrubPreviewPosMs < 0L || !allowAutoPip || !remoteStreamUrl.isNullOrBlank()) {
             previewThumbBitmap = null
             return@LaunchedEffect
         }
@@ -805,6 +811,13 @@ fun VideoPlayerScreen(
             },
             modifier = Modifier
                 .fillMaxSize()
+                .onGloballyPositioned { layout ->
+                    if (!systemInPiP) {
+                        val box = layout.boundsInWindow()
+                        val rect = android.graphics.Rect(box.left.toInt(), box.top.toInt(), box.right.toInt(), box.bottom.toInt())
+                        if (!rect.isEmpty && rect != pipBounds) pipBounds = rect
+                    }
+                }
                 .graphicsLayer {
                     scaleX = videoZoom
                     scaleY = videoZoom
@@ -1185,10 +1198,13 @@ fun VideoPlayerScreen(
                                     }
                                 } else Rational(16, 9)
                                 val params = PictureInPictureParams.Builder()
+                                    .apply { pipBounds?.let { setSourceRectHint(it) } }
                                     .setAspectRatio(ratio)
                                     .build()
                                 act.enterPictureInPictureMode(params)
-                            }
+                            }.getOrDefault(false)
+                        }.let { entered ->
+                            if (entered != true) showControls = true
                         }
                     }) {
                         Icon(Icons.Rounded.PictureInPictureAlt, "画中画", tint = Color.White)

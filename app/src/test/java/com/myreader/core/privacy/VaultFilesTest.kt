@@ -20,6 +20,17 @@ class VaultFilesTest {
     private fun file(suffix: String = ".mrv") = File(temp.root, "${UUID.randomUUID()}$suffix")
     private fun scan(vararg references: File) = VaultFiles.scan(temp.root, references.map { it.name }.toSet())
 
+    @Test fun interruptedBackupOnlyOffersConfirmedStagingFiles() {
+        val pending = file(".mrv.part").apply { writeBytes(encrypted.copyOf(12)) }
+        val unknown = file().apply { writeBytes(encrypted.copyOf(12)) }
+        val active = file(".mrv.part").apply { writeBytes(encrypted.copyOf(12)) }
+        val selected = scan(active).fragments
+        assertEquals(pending, selected.single().file)
+        assertEquals(0, VaultFiles.clean(temp.root, setOf(pending.name, active.name), selected) {}.deleted)
+        assertEquals(1, VaultFiles.clean(temp.root, setOf(active.name), selected) {}.deleted)
+        assertTrue(active.exists() && unknown.exists())
+    }
+
     @Test fun killedImportLeavesOnlyUnreferencedTruncatedDataEligibleForCleanup() {
         val partial = file().apply { writeBytes(encrypted.copyOf(80_000)) }
         val cover = file(".thumb.mrv").apply { writeBytes(encrypted) }

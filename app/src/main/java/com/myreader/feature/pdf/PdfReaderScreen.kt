@@ -1050,9 +1050,9 @@ private fun PdfStructurePanel(
     onSearchQueryChange: (String) -> Unit,
     onJumpPage: (Int) -> Unit,
     onDeleteBookmark: (BookmarkEntity) -> Unit,
+    modifier: Modifier = Modifier,
     onSearchFocusChanged: (Boolean) -> Unit = {},
-    isIndexingStructure: Boolean = false,
-    modifier: Modifier = Modifier
+    isIndexingStructure: Boolean = false
 ) {
     var searchHits by remember(pageTexts, searchQuery) {
         mutableStateOf(emptyList<PdfSearchHit>())
