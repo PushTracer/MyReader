@@ -187,6 +187,7 @@ fun WebNovelScreen(
 
     // Inline chapter viewer state (supports both Novel text & Online Comic images!)
     var activeChapterIdx by remember { mutableIntStateOf(-1) }
+    var cachedReaderOnly by remember { mutableStateOf(false) }
     var activeInitialPageOffset by remember { mutableIntStateOf(0) }
     var comicPage by remember { mutableIntStateOf(0) }
     var chapterMedia by remember { mutableStateOf<ScrapedChapterMedia?>(null) }
@@ -224,6 +225,7 @@ fun WebNovelScreen(
     fun leaveReader() {
         chapterJob?.cancel()
         activeChapterIdx = -1
+        cachedReaderOnly = false
         chapterMedia = null
         chapterLoading = false
         chapterError = null
@@ -282,10 +284,16 @@ fun WebNovelScreen(
         searchResults.groupingBy { it.sourceName }.eachCount()
     }
 
-    fun openChapter(index: Int, initialOffset: Int = 0, overrideQuality: String? = null) {
+    fun openChapter(
+        index: Int,
+        initialOffset: Int = 0,
+        overrideQuality: String? = null,
+        cachedOnly: Boolean = cachedReaderOnly
+    ) {
         val chap = catalog.getOrNull(index) ?: return
         val book = activeBook ?: return
         val quality = overrideQuality ?: mangaDexQuality
+        cachedReaderOnly = cachedOnly
         activeChapterIdx = index
         activeInitialPageOffset = initialOffset.coerceAtLeast(0)
         comicPage = activeInitialPageOffset
@@ -296,7 +304,8 @@ fun WebNovelScreen(
         chapterJob = scope.launch {
             try {
                 val media = chapterCache.cached(book, chap.url, quality)
-                    ?: scraper.fetchChapterMedia(chap.url, book.sourceRule, mangaDexQuality = quality).getOrThrow()
+                    ?: if (cachedOnly) error("这一章未完成缓存。返回目录后可选择联网补齐，原续读位置不会改变。")
+                    else scraper.fetchChapterMedia(chap.url, book.sourceRule, mangaDexQuality = quality).getOrThrow()
                 ensureActive()
                 if (book.isComic || media.isComic) {
                     check(media.imageUrls.isNotEmpty()) { "没有可显示的图片，请尝试其他章节或书源" }
@@ -327,6 +336,21 @@ fun WebNovelScreen(
         catalogLoading = true
         val chosenLang = overrideLang ?: mangaDexLang
         catalogJob = scope.launch {
+            val recordKey = autoResumeRecord?.key
+                ?: OnlineReadingStore.buildKey(resolvedBook.sourceId, resolvedBook.bookUrl)
+            val offline = chapterCache.savedCatalog(recordKey, chosenLang)
+            val resumeUrl = autoResumeRecord?.lastChapterUrl.orEmpty()
+            val savedIndex = offline.indexOfFirst { resumeUrl.isNotBlank() && it.url == resumeUrl }
+            if (autoResumeRecord != null && savedIndex >= 0 &&
+                chapterCache.cached(resolvedBook, resumeUrl, mangaDexQuality) != null
+            ) {
+                ensureActive()
+                catalog = offline
+                catalogLoading = false
+                catalogMessage = "已打开本机离线目录，可手动刷新书源"
+                openChapter(savedIndex, autoResumeRecord.lastOffset, cachedOnly = true)
+                return@launch
+            }
             val fetched = try {
                 scraper.fetchCatalog(resolvedBook.bookUrl, resolvedBook.sourceRule, mangaDexLang = chosenLang)
             } catch (e: Exception) {
@@ -334,12 +358,7 @@ fun WebNovelScreen(
             }
             ensureActive()
             val online = fetched.getOrNull().orEmpty()
-            val chapters = online.ifEmpty {
-                chapterCache.savedCatalog(
-                    autoResumeRecord?.key ?: OnlineReadingStore.buildKey(resolvedBook.sourceId, resolvedBook.bookUrl),
-                    chosenLang
-                )
-            }
+            val chapters = online.ifEmpty { offline }
             ensureActive()
             catalog = chapters
             catalogLoading = false
@@ -350,8 +369,8 @@ fun WebNovelScreen(
             }
             if (autoResumeRecord != null && chapters.isNotEmpty() && autoResumeRecord.lastChapterUrl.isNotBlank()) {
                 val index = chapters.indexOfFirst { it.url == autoResumeRecord.lastChapterUrl }
-                if (index >= 0) openChapter(index, autoResumeRecord.lastOffset)
-                else openChapter(autoResumeRecord.lastChapterIndex.coerceIn(0, chapters.lastIndex))
+                if (index >= 0) openChapter(index, autoResumeRecord.lastOffset, cachedOnly = online.isEmpty())
+                else catalogMessage = "原章节不在当前目录中，请选择章节；未改动已保存位置"
             }
         }
     }
@@ -396,10 +415,9 @@ fun WebNovelScreen(
         }
     }
 
-    fun cacheRange(book: ScrapedSearchResult, chapters: List<ScrapedChapter>, record: OnlineReadingRecord, range: IntRange) {
+    fun cacheIndices(book: ScrapedSearchResult, chapters: List<ScrapedChapter>, record: OnlineReadingRecord, indices: List<Int>) {
         val lang = mangaDexLang
         val quality = mangaDexQuality
-        val indices = range.map { it - 1 }
         taskManager.enqueue(title = "离线缓存：《${book.title}》", kind = TaskKind.IMPORT_LIBRARY) { reporter ->
             val count = chapterCache.cacheSelected(record, book, chapters, lang, quality, scraper, indices) { done, total, title ->
                 reporter.update(done.toFloat() / total.coerceAtLeast(1), "$done/$total · $title")
@@ -908,7 +926,7 @@ fun WebNovelScreen(
                     Surface(Modifier.weight(1f).fillMaxHeight(), shape = RoundedCornerShape(18.dp)) {
                         key(selected.sourceId, selected.bookUrl, mangaDexLang) {
                             val revision by chapterCache.cacheRevision.collectAsState()
-                            var cached by remember(catalog, mangaDexQuality) { mutableStateOf(emptySet<Int>()) }
+                            var cached by remember(catalog, mangaDexQuality) { mutableStateOf<Set<Int>?>(null) }
                             LaunchedEffect(revision, catalog, mangaDexQuality) {
                                 if (revision > 0) kotlinx.coroutines.delay(300L)
                                 cached = chapterCache.cachedIndices(selected, catalog, mangaDexQuality)
@@ -929,9 +947,17 @@ fun WebNovelScreen(
                                 },
                                 onToggleFavorite = { toggleSubscription(selected) },
                                 pendingUpdates = record?.let { chapterUpdates[OnlineChapterCache.updateKey(it.key, mangaDexLang)]?.pending } ?: 0,
-                                cached = cached,
+                                cached = cached.orEmpty(),
+                                cacheChecked = cached != null,
                                 onCacheRange = record?.takeIf { it.isFavorite }?.let { rec ->
-                                    { range -> cacheRange(selected, catalog, rec, range) }
+                                    { range -> cacheIndices(selected, catalog, rec, range.map { it - 1 }) }
+                                },
+                                onPrepareOffline = record?.takeIf { it.isFavorite }?.let { rec ->
+                                    { indices -> cacheIndices(selected, catalog, rec, indices) }
+                                },
+                                onOpenOffline = { idx ->
+                                    val offset = record?.takeIf { it.lastChapterUrl == catalog.getOrNull(idx)?.url }?.lastOffset ?: 0
+                                    openChapter(idx, offset, cachedOnly = true)
                                 },
                                 onCacheLatest = record?.takeIf { it.isFavorite }?.let { rec ->
                                     { cacheLatest(selected, catalog, rec) }

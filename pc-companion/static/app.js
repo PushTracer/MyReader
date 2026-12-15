@@ -2302,7 +2302,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     button.disabled = true;
     try {
       await novelPost(`subscriptions/${action}`, { key: readingKey(book), lang });
-      toast(action === 'cache' ? '章节缓存任务已加入队列' : '追更检查已加入队列');
+      toast(action === 'check' ? '追更检查已加入队列' : '章节缓存任务已加入队列');
       await pollTasks();
     } catch (err) {
       toast(err.message);
@@ -2311,16 +2311,59 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     }
   }
 
+  const offlineSnapshot = (book, opts) => api('/api/novel/offline?key=' + encodeURIComponent(book.key), opts);
+
+  function openPreparedReader(book, plan) {
+    if (!plan?.chapters?.length) return false;
+    openOnlineReader({ book, chapters: plan.chapters, offline: true, totalChapters: plan.total }, 0, plan.lastOffset);
+    return true;
+  }
+
+  async function resumeTrackedRead(button, read) {
+    if (!read.isFavorite || !read.lastChapterUrl) return openDiscoveryBook(read, read);
+    button.disabled = true;
+    try {
+      const { plan } = await offlineSnapshot(read);
+      if (!button.isConnected || state.tab !== 'novel') return;
+      if (plan?.chapters?.[0]?.url === read.lastChapterUrl && openPreparedReader(read, plan)) return;
+    } catch { /* Without a usable local cache, use the normal online opening path. */ }
+    finally { button.disabled = false; }
+    if (button.isConnected && state.tab === 'novel') openDiscoveryBook(read, read);
+  }
+
   function openOfflineChapters(book) {
     openModal('离线章节', `
       <p class="muted">${esc(book.title)} · ${esc(book.sourceName || '本机缓存')}</p>
+      <p data-offline-plan class="muted" role="status"></p>
+      <div data-offline-controls class="discovery-modal-actions"></div>
       <input class="text-input" type="search" placeholder="筛选已下载章节" aria-label="筛选已下载章节" />
       <div class="list-table" data-offline-items aria-live="polite">正在检查本机文件…</div>`, async modal => {
       const list = modal.querySelector('[data-offline-items]');
       const input = modal.querySelector('input');
       try {
-        const { items } = await api('/api/novel/offline?key=' + encodeURIComponent(book.key));
+        const { items, plan } = await offlineSnapshot(book);
         if (!modal.isConnected) return;
+        const message = modal.querySelector('[data-offline-plan]');
+        const controls = modal.querySelector('[data-offline-controls]');
+        const unit = book.sourceType === 2 ? '话' : '章';
+        if (plan) {
+          if (plan.through < plan.start) message.textContent = `第 ${plan.start + 1} ${unit} 尚不能离线读`;
+          else if (plan.firstGap == null) message.textContent = '从当前位置可离线读到目录末尾';
+          else message.textContent = `可离线读至第 ${plan.through + 1} ${unit} · 第 ${plan.firstGap + 1} ${unit} 未缓存`;
+          const addAction = (label, onClick) => {
+            const button = document.createElement('button');
+            button.className = 'btn sm';
+            button.textContent = label;
+            button.onclick = () => onClick(button);
+            controls.append(button);
+          };
+          if (plan.chapters.length) addAction('离线续读', () => { closeModal(); openPreparedReader(book, plan); });
+          if (plan.missing > 0) addAction(`只补缺失 ${plan.missing} ${unit}`, button => {
+            runSubscription(button, book, 'prepare');
+          });
+        } else {
+          message.textContent = '没有可核对的续读目录，仍可打开下方已下载的章节';
+        }
         const render = () => {
           const query = input.value.trim().toLowerCase();
           const visible = items.filter(item => item.title.toLowerCase().includes(query));
@@ -2587,7 +2630,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         const read = reads[Number(button.dataset.readIndex)];
         const action = button.dataset.readAction;
         if (action === 'offline') openOfflineChapters(read);
-        else if (action === 'resume') openDiscoveryBook(read, read);
+        else if (action === 'resume') resumeTrackedRead(button, read);
         else if (action === 'check' || action === 'cache') runSubscription(button, read, action);
         else {
           button.disabled = true;
@@ -3159,7 +3202,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       ${comic ? `<div class="online-reading-modes">${segments([['scroll', '条漫竖滑'], ['pages', '左右翻页']],
           scroll ? 'scroll' : 'pages', '漫画阅读模式')}
         <button class="btn" id="online-rtl" type="button" aria-pressed="${rtl}">日漫右向左翻页</button>
-        </div>${mangaDex ? mangaOptions(detail) : ''}` : `<div class="online-typography">
+        </div>${mangaDex && !detail.offline ? mangaOptions(detail) : ''}` : `<div class="online-typography">
           <button class="btn" type="button" data-font="-1" aria-label="缩小字号">A-</button>
           <button class="btn" type="button" data-font="1" aria-label="放大字号">A+</button>
           <label class="manga-option">行距<select class="text-input" data-line-height>
@@ -3188,12 +3231,14 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       clearTimeout(saveTimer);
       if (!ready) return;
       const entry = chapters[chapter];
-      const signature = JSON.stringify([entry.url, chapter, position, chapters.length]);
+      const sourceIndex = detail.offline ? entry.index : chapter;
+      const sourceTotal = detail.offline ? detail.totalChapters : chapters.length;
+      const signature = JSON.stringify([entry.url, sourceIndex, position, sourceTotal]);
       if (signature === lastSaved) return;
       lastSaved = signature;
       changed = true;
       saveOnlineRead(detail, { lastChapterUrl: entry.url, lastChapterTitle: entry.title,
-        lastChapterIndex: chapter, lastOffset: position, totalChapters: chapters.length, lang: detail.lang }).then(() => {
+        lastChapterIndex: sourceIndex, lastOffset: position, totalChapters: sourceTotal, lang: detail.lang }).then(() => {
         saveFailed = false;
       }).catch(err => {
         if (lastSaved === signature) lastSaved = '';
@@ -3303,22 +3348,28 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       const download = pageNav.querySelector('[data-download-current]');
       download.disabled = false;
       download.title = '';
+      download.hidden = Boolean(detail.offline);
       download.innerHTML = `${icon('download', 15)} 下载本${comic ? '话' : '章'}`;
       heading.textContent = chapters[chapter].title;
-      dialog.querySelector('.online-position').textContent = `${chapter + 1} / ${chapters.length}`;
+      dialog.querySelector('.online-position').textContent = detail.offline
+        ? `离线 · ${chapters[chapter].index + 1} / ${detail.totalChapters}` : `${chapter + 1} / ${chapters.length}`;
       dialog.querySelector('[data-step="-1"]').disabled = chapter === 0;
       dialog.querySelector('[data-step="1"]').disabled = chapter + 1 === chapters.length;
       body.innerHTML = '<p class="shelf-loading" role="status"><span class="spinner-dot"></span>正在加载章节…</p>';
       body.setAttribute('aria-busy', 'true');
       body.scrollTop = 0;
       try {
-        const data = await api('/api/novel/chapter-content', {
-          method: 'POST', signal: current.signal,
-          body: JSON.stringify({ chapterUrl: chapters[chapter].url, sourceId: book.sourceId, quality: detail.quality })
-        });
+        const data = detail.offline
+          ? await api('/api/novel/offline-content?' + new URLSearchParams({ key: book.key, chapter: chapters[chapter].url }),
+            { signal: current.signal })
+          : await api('/api/novel/chapter-content', {
+            method: 'POST', signal: current.signal,
+            body: JSON.stringify({ chapterUrl: chapters[chapter].url, sourceId: book.sourceId, quality: detail.quality })
+          });
         if (current.signal.aborted || !dialog.open) return;
         if (comic) {
-          imageUrls = (data.images || []).map(url => novelImageUrl(url, data.referer, book.sourceId));
+          imageUrls = detail.offline ? (data.pageUrls || [])
+            : (data.images || []).map(url => novelImageUrl(url, data.referer, book.sourceId));
           if (!imageUrls.length) throw new Error('这个章节没有返回可显示的图片');
           position = Math.max(0, Math.min(imageUrls.length - 1, Math.trunc(requestedOffset)));
           pageNav.hidden = false;

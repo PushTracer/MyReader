@@ -1916,15 +1916,73 @@ class PcLibraryIndex(NotesMixin):
                 "uncachedChapters": checked.get("uncached", 0),
                 "checkError": checked.get("error", "")}
 
+    OFFLINE_BATCH_CHAPTERS = 12
+
+    def _ready_chapter_cache(self, state):
+        sizes = state.get("cachedSizes", {})
+        ready = {}
+        for url, item_id in state.get("cached", {}).items():
+            path = self._indexed_path(item_id)
+            if path is not None and path.is_file():
+                with suppress(OSError):
+                    size = path.stat().st_size
+                    if size > 0 and (url not in sizes or sizes[url] == size):
+                        ready[url] = item_id
+        return ready
+
     def offline_chapters(self, key):
+        return self.offline_snapshot(key)["items"]
+
+    def offline_snapshot(self, key):
         with self._lock:
-            if not key or not self._store.get_record("online_reads", key):
+            read = self._store.get_record("online_reads", key) if key else None
+            if not read:
                 raise KeyError("Unknown subscription")
             state = self._subscription_state(key)
-            cache, order = state.get("cached", {}), state.get("chapterOrder", {})
-            ids = list(dict.fromkeys(cache[url] for url in sorted(cache, key=lambda url: order.get(url, len(order)))))
-            return [public_item(self._items_by_id[item_id]) for item_id in ids
-                    if self._indexed_path(item_id) is not None]
+            ready = self._ready_chapter_cache(state)
+            order = state.get("chapterOrder", {})
+            catalog = sorted(order, key=order.__getitem__)
+            ids = list(dict.fromkeys(ready[url] for url in sorted(ready, key=lambda url: order.get(url, len(order)))))
+            items = [public_item(self._items_by_id[item_id]) for item_id in ids]
+            resume = read.get("lastChapterUrl")
+            start = catalog.index(resume) if resume in order else None if resume else 0
+            if not catalog or start is None:
+                return {"items": items, "plan": None}
+            gap = next((idx for idx in range(start, len(catalog)) if catalog[idx] not in ready), len(catalog))
+            stop = min(start + self.OFFLINE_BATCH_CHAPTERS, len(catalog))
+            chapters = [{"url": catalog[idx], "index": idx, "title": self._items_by_id[ready[catalog[idx]]]["title"]}
+                        for idx in range(start, gap)]
+            return {"items": items, "plan": {"start": start, "through": gap - 1, "firstGap": gap if gap < len(catalog) else None,
+                                             "total": len(catalog), "missing": sum(url not in ready for url in catalog[start:stop]),
+                                             "chapters": chapters, "lastOffset": read.get("lastOffset", 0) if resume else 0}}
+
+    def offline_chapter_content(self, key, chapter_url):
+        with self._lock:
+            if not key or not self._store.get_record("online_reads", key):
+                raise ApiError(404, "未找到追更作品")
+            state = self._subscription_state(key)
+            item_id = state.get("cached", {}).get(chapter_url)
+            ready = self._ready_chapter_cache({
+                "cached": {chapter_url: item_id} if item_id else {},
+                "cachedSizes": state.get("cachedSizes", {}),
+            })
+            if not ready:
+                raise ApiError(404, "本章缓存缺失或文件已变化，请返回后重新补齐")
+            path = self.item_path(item_id, "TEXT", "COMIC")
+            comic = self._items_by_id[item_id]["mediaType"] == "COMIC"
+        if comic:
+            pages = ComicArchiveParser.list_pages(path)["pages"]
+            return {"pageUrls": [f"/api/reader/comic/{urllib.parse.quote(item_id, safe='')}/page/{page['index']}"
+                                 for page in pages]}
+        with path.open("rb") as stream:
+            data = stream.read(8 * 1024 * 1024 + 1)
+        if len(data) > 8 * 1024 * 1024:
+            raise ApiError(413, "离线正文超出本次阅读限制")
+        title, separator, body = data.decode("utf-8-sig").replace("\r\n", "\n").partition("\n\n")
+        content = (body if separator else title).strip()
+        if not content:
+            raise ApiError(404, "本地正文为空")
+        return {"content": content}
 
     def start_subscriptions(self):
         if self._subscription_thread is not None:
@@ -1943,7 +2001,7 @@ class PcLibraryIndex(NotesMixin):
                                                      name="MyReader subscriptions")
         self._subscription_thread.start()
 
-    def enqueue_subscription(self, key, *, cache, lang=None):
+    def enqueue_subscription(self, key, *, cache, lang=None, prepare=False):
         if not isinstance(key, str) or len(key) > 8400:
             raise ValueError("A reading-list key is required")
         with self._lock:
@@ -1968,21 +2026,21 @@ class PcLibraryIndex(NotesMixin):
 
             try:
                 return self.tasks.enqueue("SUBSCRIPTION_CACHE" if cache else "SUBSCRIPTION_CHECK",
-                                          item["title"], "", lambda reporter: self._run_subscription(item, cache, reporter),
+                                          item["title"], "", lambda reporter: self._run_subscription(item, cache, reporter, prepare=prepare),
                                           on_done=finished, lane="subscriptions")
             except Exception:
                 finished()
                 raise
 
-    def _run_subscription(self, item, cache, reporter):
+    def _run_subscription(self, item, cache, reporter, *, prepare=False):
         key = item["key"]
         last_id = None
         with self.storage_write():
             with self._lock:
                 previous = self._subscription_state(key)
-                cached = {url: entry for url, entry in previous.get("cached", {}).items()
-                          if entry in self._items_by_id}
-            checked = {**previous, "cached": cached, "checkedAt": now_ms(), "error": ""}
+                cached = self._ready_chapter_cache(previous)
+                sizes = {url: count for url, count in previous.get("cachedSizes", {}).items() if url in cached}
+            checked = {**previous, "cached": cached, "cachedSizes": sizes, "checkedAt": now_ms(), "error": ""}
 
             def save():
                 with self._lock:
@@ -2002,12 +2060,20 @@ class PcLibraryIndex(NotesMixin):
                 save()
                 if not cache:
                     return {"resultMessage": f"{len(missing)} uncached / {len(chapters)} chapters"}
+                if prepare:
+                    resume = item.get("lastChapterUrl")
+                    if resume and resume not in order:
+                        raise ValueError("原章节不在最新目录，未更改阅读位置")
+                    start = order[resume] if resume else 0
+                    missing = [chapter for chapter in chapters[start:start + self.OFFLINE_BATCH_CHAPTERS]
+                               if chapter["url"] not in cached]
                 comic = source_type(source) == 2
                 for number, chapter in enumerate(missing, 1):
                     reporter.check_cancelled()
                     reporter.update((number - 1) / len(missing), chapter["title"])
                     title = f'{item["title"][:100]} - {chapter["title"][:110]}'
-                    next_state = {**checked, "cached": dict(cached), "uncached": checked["uncached"] - 1}
+                    next_state = {**checked, "cached": dict(cached), "cachedSizes": dict(checked["cachedSizes"]),
+                                  "uncached": checked["uncached"] - 1}
 
                     def remember(chapter_id):
                         next_state["cached"][chapter["url"]] = chapter_id
@@ -2022,6 +2088,7 @@ class PcLibraryIndex(NotesMixin):
                             output.write_text(chapter["title"] + "\n\n" + content + "\n", encoding="utf-8")
                             pages = 0
                         reporter.check_cancelled()
+                        next_state["cachedSizes"][chapter["url"]] = output.stat().st_size
                         published = self.publish_generated(output, title, "COMIC" if comic else "TEXT",
                                                            {"totalUnits": pages}, folder="Subscriptions",
                                                            on_register=remember)
@@ -2659,7 +2726,9 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                 case ("novel", "reading-list"):
                     result = {"items": index.online_reads()}
                 case ("novel", "offline"):
-                    result = {"items": index.offline_chapters(query.get("key"))}
+                    result = index.offline_snapshot(query.get("key"))
+                case ("novel", "offline-content"):
+                    result = index.offline_chapter_content(query.get("key"), query.get("chapter"))
                 case ("novel", "image-proxy"):
                     source = index._source_runtime(index.novel_source(query["sourceId"])) if query.get("sourceId") else {}
                     data, mime = fetch_online_image(query.get("url"), query.get("referer", ""),
@@ -3294,9 +3363,9 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                                                                [index._source_runtime(source) for source in sources])}
                 case ["reading-list"]:
                     return index.save_online_read(body)
-                case ["subscriptions", action] if action in ("check", "cache"):
-                    return {"taskId": index.enqueue_subscription(body.get("key"), cache=action == "cache",
-                                                                 lang=body.get("lang"))}
+                case ["subscriptions", action] if action in ("check", "cache", "prepare"):
+                    return {"taskId": index.enqueue_subscription(body.get("key"), cache=action != "check",
+                                                                 lang=body.get("lang"), prepare=action == "prepare")}
                 case ["health-check"]:
                     ids, keyword = body.get("sourceIds"), body.get("keyword", "剑来")
                     if (not isinstance(ids, list) or not 1 <= len(ids) <= 24

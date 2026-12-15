@@ -297,6 +297,44 @@ def check_ui(base, index):
         page.wait_for_function("document.querySelector('#img-el').naturalWidth === 32")
         assert len(image_attempts) == 2 and find("#img-retry").is_hidden()
         click("#img-back")
+
+        # A cached read must enter the real reader without a book-source request,
+        # retain the full-catalog position and stop before the first missing chapter.
+        source = "builtin_novel_wikisource_zh"
+        base_book = "https://example.com/offline-fixture"
+        urls = [f"{base_book}/{i}" for i in range(15)]
+        record = index.save_online_read({
+            "sourceId": source, "bookUrl": base_book, "title": "离线演练",
+            "lastChapterUrl": urls[11], "lastChapterTitle": "第十二章", "lastChapterIndex": 11,
+            "lastOffset": 0.55, "totalChapters": 15, "isFavorite": True,
+        })
+        path = index.primary_dir / "离线演练样本.txt"
+        path.write_text("第十二章\n\n" + ("这是离线正文。 " * 1200), encoding="utf-8")
+        item = next(item for item in index.rescan() if item["title"] == "离线演练样本")
+        index._store.set_settings({record["key"]: {
+            "chapterOrder": {url: i for i, url in enumerate(urls)},
+            "cached": {urls[11]: item["id"]},
+            "cachedSizes": {urls[11]: path.stat().st_size},
+        }}, scope="subscriptions")
+        network_attempts = []
+        for endpoint in ("chapters", "chapter-content"):
+            page.route(f"**/api/novel/{endpoint}", lambda route: (network_attempts.append(route.request.url), route.abort()))
+        page.reload(wait_until="domcontentloaded")
+        click('[data-tab="novel"]')
+        card = find(".online-reads-card").filter(has_text="离线演练")
+        card.wait_for(state="attached")
+        if not find(".online-reads").evaluate("el => el.open"):
+            click(".online-reads summary")
+        card.locator('[data-read-action="offline"]').click()
+        page.wait_for_function("document.querySelector('[data-offline-plan]')?.textContent.includes('第 13 章 未缓存')")
+        find("[data-offline-controls]").get_by_text("离线续读", exact=True).click()
+        find(".online-novel-prose").wait_for()
+        assert "这是离线正文。" in find(".online-novel-prose").text_content()
+        assert find(".online-position").inner_text() == "离线 · 12 / 15"
+        assert find('[data-step="1"]').is_disabled()
+        assert find(".online-reader-body").evaluate("el => el.scrollTop / (el.scrollHeight - el.clientHeight)") > 0.45
+        assert not network_attempts, network_attempts
+        click(".online-reader-close")
         assert not errors, errors
         browser.close()
         print("DESKTOP_UI_OK")

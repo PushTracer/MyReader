@@ -35,6 +35,7 @@ private data class CachedChapter(
     val pageSizes: List<Long> = emptyList()
 )
 
+internal const val OFFLINE_BATCH_CHAPTERS = 12
 internal const val MAX_COMIC_PAGE_BYTES = 20L * 1024 * 1024
 
 internal fun isCacheableProse(text: String): Boolean =
@@ -202,7 +203,7 @@ internal class OnlineChapterCache(private val root: File) {
             val key = updateKey(record.key, lang)
             val baseline = _updates.value[key]?.baselineUrl ?: initialBaseline(record, catalog)
             val latest = chaptersAfter(catalog, baseline).ifEmpty { listOf(catalog.last()) }
-            val batch = latest.take(MAX_BATCH_CHAPTERS)
+            val batch = latest.take(OFFLINE_BATCH_CHAPTERS)
             writeAtomic(catalogFile(record.key, lang), json.encodeToString(catalog))
             batch.forEachIndexed { idx, chapter ->
                 cacheChapter(book, chapter, quality, scraper)
@@ -228,7 +229,7 @@ internal class OnlineChapterCache(private val root: File) {
         val selectedIndices = indices.distinct()
         require(selectedIndices.isNotEmpty()) { "请选择要缓存的章节" }
         require(selectedIndices.all { it in catalog.indices }) { "选中的章节超出目录范围" }
-        require(selectedIndices.size <= MAX_BATCH_CHAPTERS) { "单次最多缓存 $MAX_BATCH_CHAPTERS 章" }
+        require(selectedIndices.size <= OFFLINE_BATCH_CHAPTERS) { "单次最多缓存 $OFFLINE_BATCH_CHAPTERS 章" }
         val batch = selectedIndices.map { catalog[it] }
         cacheLock.withLock {
             currentCoroutineContext().ensureActive()
@@ -319,7 +320,6 @@ internal class OnlineChapterCache(private val root: File) {
     }
 
     companion object {
-        private const val MAX_BATCH_CHAPTERS = 12
         private const val CHECK_INTERVAL = 6L * 60 * 60 * 1_000
         private const val RETRY_INTERVAL = 60L * 60 * 1_000
         @Volatile private var instance: OnlineChapterCache? = null

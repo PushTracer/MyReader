@@ -1507,6 +1507,52 @@ class DesktopApiTests(HttpTests):
                 self.assertEqual(media, item["mediaType"])
 
 
+    def test_offline_preparation_reads_only_local_and_repairs_a_bounded_gap(self):
+        book_url = "https://example.com/subscription/range"
+        all_chapters = [{"title": f"Chapter {i + 1}", "url": f"{book_url}/{i}"} for i in range(25)]
+        chapters = [all_chapters[i] for i in (11, 12, 14)]
+        read = self.post("/api/novel/reading-list", {
+            "sourceId": "builtin_novel_wikisource_zh", "bookUrl": book_url,
+            "title": "Offline", "isFavorite": True, "lastChapterUrl": all_chapters[11]["url"],
+            "lastChapterTitle": all_chapters[11]["title"], "lastChapterIndex": 11, "lastOffset": 0.6,
+            "totalChapters": 25,
+        })
+        query = myreader_pc_server.urllib.parse.urlencode({"key": read["key"]})
+        snapshot = "/api/novel/offline?" + query
+        content = "/api/novel/offline-content?" + query + "&" + myreader_pc_server.urllib.parse.urlencode(
+            {"chapter": all_chapters[11]["url"]})
+        fetched = []
+
+        def fetch(url, _source):
+            fetched.append(url)
+            return {"content": "Chapter text"}
+
+        def run(action):
+            task = self.post("/api/novel/subscriptions/" + action, {"key": read["key"]})["taskId"]
+            result = wait_for(lambda: self.task_finished(task))
+            self.assertEqual("COMPLETED", result["status"], result)
+
+        with (patch.object(PcWebNovelScraper, "fetch_book_details", side_effect=lambda *_: {"chapters": chapters}),
+              patch.object(PcWebNovelScraper, "chapter_payload", side_effect=fetch)):
+            run("cache")
+            chapters = all_chapters
+            run("check")
+            plan = self.json_request("GET", snapshot)["plan"]
+            self.assertEqual((11, 12, 13, 9, 0.6), tuple(plan[k] for k in ("start", "through", "firstGap", "missing", "lastOffset")))
+            self.assertEqual("Chapter text", self.json_request("GET", content)["content"])
+            self.assertEqual(3, len(fetched))
+            run("prepare")
+            run("prepare")
+            self.assertEqual([all_chapters[i]["url"] for i in (11, 12, 14, 13, *range(15, 23))], fetched)
+            self.assertEqual(22, self.json_request("GET", snapshot)["plan"]["through"])
+
+        cached = self.index._subscription_state(read["key"])["cached"][all_chapters[11]["url"]]
+        self.index.item_path(cached, "TEXT").write_text("incomplete", encoding="utf-8")
+        self.json_request("GET", content, expected=404)
+        plan = self.json_request("GET", snapshot)["plan"]
+        self.assertEqual((10, 11, 1), (plan["through"], plan["firstGap"], plan["missing"]))
+        self.assertEqual(0.6, next(item for item in self.index.online_reads() if item["key"] == read["key"])["lastOffset"])
+
     def test_hide_covers_setting_defaults_and_persists_across_restart(self):
         route = "/api/settings"
         self.assertIs(self.json_request("GET", route)["hideCovers"], False)
