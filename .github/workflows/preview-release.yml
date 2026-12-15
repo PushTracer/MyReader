@@ -46,6 +46,8 @@ jobs:
     needs: source
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      app_signer_sha256: ${{ steps.apk.outputs.app_signer_sha256 }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -68,14 +70,17 @@ jobs:
       - name: Unit tests and R8 preview build
         shell: bash
         run: gradle --no-daemon --stacktrace -PmyreaderPreview=true testDebugUnitTest lintDebug assembleRelease
-      - name: Validate APK identity and signing
+      - id: apk
+        name: Validate APK identity and signing
         shell: bash
         env:
           VERSION: ${{ needs.source.outputs.version }}
         run: |
           sdk="$ANDROID_HOME/build-tools/35.0.0"
           apk=app/build/outputs/apk/release/app-release.apk
-          "$sdk/apksigner" verify --print-certs "$apk"
+          "$sdk/apksigner" verify --print-certs "$apk" | tee apk-signing.txt
+          app_signer_sha256="$(python qa/preview_release_notes.py cert apk-signing.txt)"
+          printf 'app_signer_sha256=%s\n' "$app_signer_sha256" >> "$GITHUB_OUTPUT"
           "$sdk/aapt" dump badging "$apk" > apk-badging.txt
           grep -F "package: name='com.myreader.preview'" apk-badging.txt
           grep -F "versionName='$VERSION'" apk-badging.txt
@@ -152,6 +157,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.source.outputs.version }}
+          APP_SIGNER_SHA256: ${{ needs.android.outputs.app_signer_sha256 }}
         run: |
           (
             cd release
@@ -167,8 +173,9 @@ jobs:
           else
             [[ "$?" == 2 ]]
           fi
+          python qa/preview_release_notes.py notes "docs/releases/$tag.md" "$APP_SIGNER_SHA256" preview-release-notes.md
           gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --latest=false \
-            --title "MyReader $VERSION" --notes-file "docs/releases/$tag.md" \
+            --title "MyReader $VERSION" --notes-file preview-release-notes.md \
             "release/MyReader-$VERSION-Android.apk" "release/MyReader-$VERSION-Windows.exe" "release/SHA256SUMS.txt"
           gh release view "$tag" --json isDraft,isPrerelease,targetCommitish,assets > release-draft.json
           python - <<'PY'

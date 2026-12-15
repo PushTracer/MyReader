@@ -243,6 +243,7 @@ fun TextReaderScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val (tapLayout, setTapLayout) = rememberReaderTapLayout()
     val scope = rememberCoroutineScope()
     val skin = LocalSkinConfig.current
     val prefs = remember(context) { TextReaderPrefs(context) }
@@ -656,14 +657,15 @@ fun TextReaderScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(chapters.size, currentChapterIndex, safePageIdx, chapterPages.size, pageStep) {
+                        .pointerInput(chapters.size, currentChapterIndex, safePageIdx, chapterPages.size, pageStep, tapLayout) {
                             detectTapGestures(
                                 onTap = { tap ->
                                     val fx = tap.x / size.width.coerceAtLeast(1)
-                                    when {
-                                        fx > 0.68f -> nextPageOrChapter()
-                                        fx < 0.32f -> prevPageOrChapter()
-                                        else -> showHud = !showHud
+                                    val fy = tap.y / size.height.coerceAtLeast(1)
+                                    when (readerTapAction(tapLayout, fx, fy, edge = 0.32f)) {
+                                        ReaderTapAction.NEXT -> nextPageOrChapter()
+                                        ReaderTapAction.PREVIOUS -> prevPageOrChapter()
+                                        ReaderTapAction.CONTROLS -> showHud = !showHud
                                     }
                                 }
                             )
@@ -777,12 +779,13 @@ fun TextReaderScreen(
                                     if (direction > 0) nextChapter() else prevChapter()
                                 }
                             )
-                            .pointerInput(chapters.size, currentChapterIndex) {
+                            .pointerInput(chapters.size, currentChapterIndex, tapLayout) {
                                 detectTapGestures(
                                     onTap = { tap ->
                                         val fx = tap.x / size.width.coerceAtLeast(1)
-                                        when {
-                                            fx > 0.72f -> {
+                                        val fy = tap.y / size.height.coerceAtLeast(1)
+                                        when (readerTapAction(tapLayout, fx, fy, edge = 0.28f)) {
+                                            ReaderTapAction.NEXT -> {
                                                 if (scrollState.value < scrollState.maxValue - 24) {
                                                     scope.launch {
                                                         scrollState.animateScrollTo(
@@ -792,7 +795,7 @@ fun TextReaderScreen(
                                                     }
                                                 } else nextChapter()
                                             }
-                                            fx < 0.28f -> {
+                                            ReaderTapAction.PREVIOUS -> {
                                                 if (scrollState.value > 24) {
                                                     scope.launch {
                                                         scrollState.animateScrollTo(
@@ -802,7 +805,7 @@ fun TextReaderScreen(
                                                     }
                                                 } else prevChapter()
                                             }
-                                            else -> showHud = !showHud
+                                            ReaderTapAction.CONTROLS -> showHud = !showHud
                                         }
                                     }
                                 )
@@ -1010,6 +1013,7 @@ fun TextReaderScreen(
                             .padding(horizontal = 18.dp, vertical = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        ReaderTapPicker(tapLayout, setTapLayout)
                         PageNavigator(currentChapterIndex, chapters.size, "章") { chapter ->
                             if (chapter != currentChapterIndex) {
                                 currentPageInChapter = 0

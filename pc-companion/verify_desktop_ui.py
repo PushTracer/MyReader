@@ -398,6 +398,34 @@ def check_ui(base, index):
         assert index._items_by_id[progress_item["id"]]["lastPosition"] == 20
         click("#modal-close-btn")
         print("SYNC_POSITION_UNDO_UI_OK")
+
+        # Simulate the native window interface, not the app logic. The real
+        # desktop UI must store only local IDs and restore on explicit request.
+        page.add_init_script("""window.pywebview = {api: { toggle_fullscreen() {
+            window.workspaceTestFullscreen = (window.workspaceTestFullscreen || 0) + 1;
+        } }};""")
+        page.reload(wait_until="domcontentloaded")
+        find(".gallery-card .type-title").first.wait_for()
+        page.keyboard.press("Control+,")
+        click('[data-desktop-setting="workspace"]')
+        page.check('input[name="workspace"]')
+        page.select_option('select[name="fullscreen"]', "Ctrl+Alt+F")
+        find("#modal-overlay").get_by_role("button", name="保存设置", exact=True).click()
+        page.keyboard.press("Control+Alt+f")
+        page.wait_for_function("window.workspaceTestFullscreen === 1")
+        title = "测试同步位置"
+        tile = find(".gallery-card").filter(has_text=title)
+        tile.locator('button.poster-open[data-item-action="open"]').click()
+        find("#document-tabs.document-tabs-active [data-reader-index]").get_by_text(title, exact=True).wait_for()
+        stored = page.evaluate("JSON.parse(localStorage.getItem('myreader.readerWorkspace.v1'))")
+        assert stored == {"ids": [progress_item["id"]], "active": progress_item["id"]}
+        page.reload(wait_until="domcontentloaded")
+        find(".gallery-card .type-title").first.wait_for()
+        assert find("#reader-overlay").is_hidden()
+        click("#btn-workspace-more")
+        click("#workspace-resume-tabs")
+        find("#document-tabs.document-tabs-active [data-reader-index]").get_by_text(title, exact=True).wait_for()
+        print("READER_WORKSPACE_UI_OK")
         assert not errors, errors
         browser.close()
         print("DESKTOP_UI_OK")

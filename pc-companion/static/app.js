@@ -4,6 +4,7 @@ import { ICONS, icon } from './modules/icons.mjs';
 import { openNotesCenter } from './modules/notes.mjs';
 import { SKINS } from './modules/skins.mjs';
 import { SMART_SHELVES, applySmartShelf } from './modules/smart_shelf.mjs';
+import { DESKTOP_SHORTCUTS, normalizeShortcuts, shortcutAction, workspaceSnapshot, restorePublicWorkspace } from './modules/reader_workspace.mjs';
 import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
 
 /**
@@ -354,6 +355,39 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   const documentTabs = new Map();
   let activeDocument = null;
   let documentRequest = 0;
+  const workspaceKey = 'myreader.readerWorkspace.v1';
+  const workspaceEnabledKey = 'myreader.rememberWorkspace';
+  const shortcutKey = 'myreader.desktopShortcuts.v1';
+
+  function readJsonPreference(key) {
+    try { return JSON.parse(readLocal(key) || 'null'); } catch { return null; }
+  }
+
+  let desktopShortcuts = normalizeShortcuts(readJsonPreference(shortcutKey));
+  let rememberWorkspace = readLocal(workspaceEnabledKey) === 'true';
+  let mostRecentWorkspaceDocument = null;
+
+  function saveReaderWorkspace() {
+    if (!rememberWorkspace) return;
+    const snapshot = workspaceSnapshot([...documentTabs.values()], mostRecentWorkspaceDocument);
+    mostRecentWorkspaceDocument = snapshot.active;
+    writeLocal(workspaceKey, JSON.stringify(snapshot));
+  }
+
+  function restoreReaderWorkspace() {
+    if (!rememberWorkspace || !window.pywebview?.api) return false;
+    const { items, active } = restorePublicWorkspace(readJsonPreference(workspaceKey), localItemsById);
+    if (!active) { toast('没有可在当前书库恢复的本地标签页'); return false; }
+    for (const item of items) {
+      if (documentTabs.size >= 12) break;
+      const key = JSON.stringify(['local', item.id]);
+      if (!documentTabs.has(key)) documentTabs.set(key, { key, item, peer: null });
+    }
+    const tab = documentTabs.get(JSON.stringify(['local', active.id]));
+    renderDocumentTabs();
+    if (tab) switchDocument(tab);
+    return Boolean(tab);
+  }
 
   function renderDocumentTabs() {
     const strip = $('#document-tabs');
@@ -367,7 +401,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         <button type="button" class="btn sm icon-btn" data-reader-close="${i}" aria-label="关闭 ${esc(tab.item.title)}">
           ${icon('x', 13)}</button>
       </span>`).join('')}
-      <button type="button" class="btn sm icon-btn" data-reader-action="open" aria-label="打开文件" title="打开文件 (Ctrl+O)">
+      <button type="button" class="btn sm icon-btn" data-reader-action="open" aria-label="打开文件" title="打开文件${desktopShortcuts.open ? ' (' + esc(desktopShortcuts.open) + ')' : ''}">
         ${icon('plus', 16)}</button>`;
   }
 
@@ -395,6 +429,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     } else {
       documentTabs.delete(tab.key);
       renderDocumentTabs();
+      saveReaderWorkspace();
     }
   }
 
@@ -487,7 +522,9 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       shell.classList.add('has-document-tabs');
       tab.keep = false;
       activeDocument = tab;
+      if (!tab.peer && !tab.item.vaulted) mostRecentWorkspaceDocument = tab.item.id;
       renderDocumentTabs();
+      saveReaderWorkspace();
     }
     const type = normalizeMediaType(item.mediaType);
     const openedAt = Date.now();
@@ -505,6 +542,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         tab.keep = false;
         activeDocument = null;
         renderDocumentTabs();
+        saveReaderWorkspace();
       }
       background.forEach(el => { el.inert = false; });
       if (state.tab === 'bookshelf') {
@@ -1373,14 +1411,42 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     }
   }
 
+  function openReaderWorkspaceSettings() {
+    openModal('快捷键与阅读工作区', `<form class="vault-form">
+      <label><input type="checkbox" name="workspace" ${rememberWorkspace ? 'checked' : ''}> 记住本机阅读标签页</label>
+      <p class="muted">只在本机保存书目标识，不保存私密或远程标签页。下次可在书库菜单主动恢复。</p>
+      ${DESKTOP_SHORTCUTS.map(([id, label, normal, alt]) => `<label>${esc(label)}
+        <select name="${id}" aria-label="${esc(label)}">
+          ${[normal, alt, ''].map(value => `<option value="${esc(value)}" ${desktopShortcuts[id] === value ? 'selected' : ''}>${esc(value || '关闭')}</option>`).join('')}
+        </select></label>`).join('')}
+      <button type="submit" class="btn primary">保存设置</button>
+    </form>`, card => {
+      const form = card.querySelector('form');
+      form.onsubmit = event => {
+        event.preventDefault();
+        desktopShortcuts = normalizeShortcuts(Object.fromEntries(DESKTOP_SHORTCUTS.map(([id]) => [id, form.elements[id].value])));
+        writeLocal(shortcutKey, JSON.stringify(desktopShortcuts));
+        const previouslyEnabled = rememberWorkspace;
+        rememberWorkspace = form.elements.workspace.checked;
+        writeLocal(workspaceEnabledKey, String(rememberWorkspace));
+        if (!rememberWorkspace) writeLocal(workspaceKey, 'null');
+        else if (!previouslyEnabled || documentTabs.size) saveReaderWorkspace();
+        renderDocumentTabs();
+        closeModal();
+        toast('已保存设置');
+      };
+    });
+  }
+
   function openDesktopSettings() {
     openModal('设置', `<div class="modal-action-stack">
+      <button class="btn" data-desktop-setting="workspace">${icon('list')} 快捷键与阅读工作区</button>
       <button class="btn" data-desktop-setting="skin">${icon('palette')} 皮肤与阅读设置</button>
       <button class="btn" data-desktop-setting="assistant">${icon('book')} 阅读助手</button>
       <button class="btn" data-desktop-setting="sync">${icon('sliders')} 局域网同步</button>
       <button class="btn" data-desktop-setting="storage">${icon('folder')} 仓库位置</button>
     </div>`, card => {
-      const actions = { skin: openSkinStudioModal,
+      const actions = { skin: openSkinStudioModal, workspace: openReaderWorkspaceSettings,
         assistant: () => openAssistantSettings({ api, openModal, toast }), sync: openLanSyncSettings, storage: openStorageLocation };
       card.querySelectorAll('[data-desktop-setting]').forEach(button => {
         button.onclick = () => { closeModal(); actions[button.dataset.desktopSetting](); };
@@ -5215,6 +5281,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       <button class="btn" id="btn-batch-select" ${state.batch.busy ? 'disabled' : ''}>${icon('select')} ${state.batch.active ? '退出多选' : '批量选择'}</button>
       ${!peer ? `<button class="btn" id="workspace-folder">${icon('folder-plus')} 新建文件夹</button>` : ''}
       ${!peer && window.pywebview?.api ? `<button class="btn" id="workspace-open-folder">${icon('folder')} 添加文件夹</button>` : ''}
+      ${!peer && window.pywebview?.api && rememberWorkspace ? `<button class="btn" id="workspace-resume-tabs">${icon('book')} 恢复上次阅读工作区</button>` : ''}
       ${!peer ? `<button class="btn" id="workspace-subscriptions">${icon('star')} 追更书架</button>` : ''}
       <button class="btn" id="workspace-refresh">${icon('refresh')} ${peer ? '刷新目录' : '重新扫描文件'}</button>
       ${peer ? `<button class="btn danger" id="workspace-remove">${icon('x')} 移除仓库</button>` : ''}
@@ -5231,6 +5298,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         };
       });
       m.querySelector('#workspace-open-folder')?.addEventListener('click', () => { closeModal(); chooseDesktopPaths(true); });
+      m.querySelector('#workspace-resume-tabs')?.addEventListener('click', () => { closeModal(); restoreReaderWorkspace(); });
       m.querySelector('#workspace-subscriptions')?.addEventListener('click', () => {
         closeModal();
         state.novel.readsExpanded.add(state.novel.type);
@@ -5725,21 +5793,20 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     };
 
     window.addEventListener('keydown', e => {
-      const ctrl = e.ctrlKey || e.metaKey;
-      const key = e.key.toLowerCase();
+      if (!window.pywebview?.api) return;
       const shortcuts = {
-        o: () => chooseDesktopPaths(e.shiftKey),
-        w: () => {
+        open: () => chooseDesktopPaths(e.shiftKey),
+        close: () => {
           if (activeDocument) closeDocument(activeDocument);
           else if ($('#online-reader').open) $('#online-reader').close();
           else $('#reader-overlay').querySelector('[id$="-back"]')?.click();
         },
-        r: () => refreshWorkspace().catch(err => toast(err.message)),
-        ',': openDesktopSettings
+        refresh: () => refreshWorkspace().catch(err => toast(err.message)),
+        settings: openDesktopSettings,
+        fullscreen: () => window.pywebview.api.toggle_fullscreen()
       };
-      const action = e.key === 'F11' ? () => window.pywebview.api.toggle_fullscreen()
-        : ctrl ? shortcuts[key] : null;
-      if (window.pywebview?.api && typeof action === 'function') {
+      const action = shortcuts[shortcutAction(e, desktopShortcuts)];
+      if (typeof action === 'function') {
         e.preventDefault();
         e.stopImmediatePropagation();
         if (!e.repeat) action();

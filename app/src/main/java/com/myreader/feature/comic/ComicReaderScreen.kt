@@ -1,5 +1,9 @@
 package com.myreader.feature.comic
 
+import com.myreader.feature.reader.ReaderTapAction
+import com.myreader.feature.reader.ReaderTapPicker
+import com.myreader.feature.reader.readerTapAction
+import com.myreader.feature.reader.rememberReaderTapLayout
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import kotlinx.coroutines.delay
@@ -119,6 +123,7 @@ fun ComicReaderScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val (tapLayout, setTapLayout) = rememberReaderTapLayout()
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val config = LocalConfiguration.current
@@ -303,7 +308,7 @@ fun ComicReaderScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(rtlMangaMode, dualSpread, coverAlone, currentPage, totalPages) {
+                    .pointerInput(rtlMangaMode, dualSpread, coverAlone, currentPage, totalPages, tapLayout) {
                         detectTapGestures(
                             onDoubleTap = {
                                 if (scale > 1.1f) {
@@ -315,10 +320,11 @@ fun ComicReaderScreen(
                             },
                             onTap = { tap ->
                                 val fx = tap.x / size.width.coerceAtLeast(1)
-                                when {
-                                    fx > 0.65f -> if (rtlMangaMode) goPrev() else goNext()
-                                    fx < 0.35f -> if (rtlMangaMode) goNext() else goPrev()
-                                    else -> showHud = !showHud
+                                val fy = tap.y / size.height.coerceAtLeast(1)
+                                when (readerTapAction(tapLayout, fx, fy, rtlMangaMode)) {
+                                    ReaderTapAction.NEXT -> goNext()
+                                    ReaderTapAction.PREVIOUS -> goPrev()
+                                    ReaderTapAction.CONTROLS -> showHud = !showHud
                                 }
                             }
                         )
@@ -483,6 +489,7 @@ fun ComicReaderScreen(
                             label = { Text("切白边") }
                         )
                         if (!webtoonMode) {
+                            ReaderTapPicker(tapLayout, setTapLayout)
                             FilterChip(
                                 selected = rtlMangaMode,
                                 onClick = { rtlMangaMode = !rtlMangaMode },

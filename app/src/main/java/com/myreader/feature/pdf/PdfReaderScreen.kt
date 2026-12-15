@@ -1,5 +1,9 @@
 package com.myreader.feature.pdf
 
+import com.myreader.feature.reader.ReaderTapAction
+import com.myreader.feature.reader.ReaderTapPicker
+import com.myreader.feature.reader.readerTapAction
+import com.myreader.feature.reader.rememberReaderTapLayout
 import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
@@ -176,6 +180,7 @@ fun PdfReaderScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val (tapLayout, setTapLayout) = rememberReaderTapLayout()
     val scope = rememberCoroutineScope()
     val skin = LocalSkinConfig.current
     val density = LocalDensity.current
@@ -675,7 +680,7 @@ fun PdfReaderScreen(
                                     .readerWheelZoom(zoom = ::zoom)
                                     .rejectReaderPalm(inkEnabled)
                                     .onSizeChanged { viewportSize = it }
-                                    .pointerInput(inkEnabled, rtlMangaMode, viewMode, coverAlone, currentPage, totalPages) {
+                                    .pointerInput(inkEnabled, rtlMangaMode, viewMode, coverAlone, currentPage, totalPages, tapLayout) {
                                         if (inkEnabled) return@pointerInput
                                         detectTapGestures(
                                             onDoubleTap = {
@@ -688,10 +693,11 @@ fun PdfReaderScreen(
                                             },
                                             onTap = { tap ->
                                                 val fracX = tap.x / size.width.coerceAtLeast(1)
-                                                when {
-                                                    fracX > 0.65f -> if (rtlMangaMode) goPrev() else goNext()
-                                                    fracX < 0.35f -> if (rtlMangaMode) goNext() else goPrev()
-                                                    else -> showHud = !showHud
+                                                val fracY = tap.y / size.height.coerceAtLeast(1)
+                                                when (readerTapAction(tapLayout, fracX, fracY, rtlMangaMode)) {
+                                                    ReaderTapAction.NEXT -> goNext()
+                                                    ReaderTapAction.PREVIOUS -> goPrev()
+                                                    ReaderTapAction.CONTROLS -> showHud = !showHud
                                                 }
                                             }
                                         )
@@ -871,6 +877,7 @@ fun PdfReaderScreen(
                                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
+                                if (viewMode != PdfViewMode.VERTICAL_SCROLL) ReaderTapPicker(tapLayout, setTapLayout)
                                 FilterChip(
                                     selected = viewMode == PdfViewMode.SINGLE_PAGE,
                                     onClick = { selectedViewMode = PdfViewMode.SINGLE_PAGE },
