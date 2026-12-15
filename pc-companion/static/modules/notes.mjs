@@ -63,7 +63,7 @@ function noteRow(note, { esc }) {
     <div>
       <strong>${esc(note.itemTitle)}</strong>
       <div class="muted">${kinds[kind] || kinds.bookmark} · ${esc(note.label)}</div>
-      ${tags.length ? `<div class="note-tags">${tags.map(tag => `<span>${esc(tag)}</span>`).join('')}</div>` : ''}
+      ${tags.length ? `<div class="note-tags">${tags.map(tag => `<button class="btn sm" type="button" data-note-topic="${esc(tag)}">${esc(tag)}</button>`).join('')}</div>` : ''}
       ${note.excerpt ? `<blockquote class="note-excerpt">${esc(note.excerpt)}</blockquote>` : ''}
       ${note.note ? `<p class="note-excerpt">${esc(note.note)}</p>` : ''}
       ${note.hasImage ? `<a href="/api/notes/${esc(endpoint)}/image" target="_blank" rel="noopener">
@@ -95,15 +95,49 @@ export async function openNotesCenter(ctx) {
       </div>
       <div class="assistant-actions">
         <a class="btn primary" data-archive download="MyReader_Notes.zip">${icon('download', 16)} 导出筛选结果</a>
+        <button class="btn" type="button" data-incremental title="选择之前导出的 manifest.json">增量导出</button>
+        <input type="file" accept=".json,application/json" data-manifest hidden />
         <a class="btn" href="/api/notes/export.md" download="MyReader_Notes.md">导出单个 Markdown</a>
         <button class="btn" type="button" data-ask>跨书库提问</button>
       </div>
       <div class="notes-list"></div>`, card => {
-      const search = card.querySelector('input');
+      const search = card.querySelector('input[type=search]');
       const book = card.querySelector('[name=book]');
       const tag = card.querySelector('[name=tag]');
       const list = card.querySelector('.notes-list');
       const archive = card.querySelector('[data-archive]');
+      const incremental = card.querySelector('[data-incremental]');
+      const manifest = card.querySelector('[data-manifest]');
+      incremental.onclick = () => manifest.click();
+      manifest.onchange = async () => {
+        const file = manifest.files?.[0];
+        manifest.value = '';
+        if (!file) return;
+        incremental.disabled = true;
+        try {
+          if (file.size > 2 * 1024 * 1024) throw new Error('清单大于 2 MiB');
+          const previous = JSON.parse(await file.text());
+          const response = await fetch('/api/notes/incremental.zip', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ book: book.value, tag: tag.value, text: search.value, previous })
+          });
+          if (!response.ok) {
+            const error = await response.json();
+            throw new Error(error.error || '增量导出失败');
+          }
+          const url = URL.createObjectURL(await response.blob());
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = 'MyReader_Notes_Incremental.zip';
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(url), 60_000);
+          toast('增量包不删除旧文件，删除清单仅供参考。');
+        } catch (error) {
+          toast(error instanceof SyntaxError ? '请选择有效的 manifest.json' : error.message);
+        } finally {
+          incremental.disabled = false;
+        }
+      };
       function render() {
         const text = search.value.trim().toLowerCase();
         const tagged = tag.value.toLowerCase();
@@ -120,6 +154,12 @@ export async function openNotesCenter(ctx) {
       search.oninput = book.onchange = tag.onchange = render;
       card.querySelector('[data-ask]').onclick = () => openLibraryQuestion(ctx);
       list.onclick = async event => {
+        const topic = event.target.closest('[data-note-topic]');
+        if (topic) {
+          tag.value = topic.dataset.noteTopic;
+          render();
+          return;
+        }
         const source = event.target.closest('[data-note-source]');
         if (source) {
           const match = notes.find(note => [note.itemId, note.id].map(encodeURIComponent).join('/') === source.dataset.noteSource);

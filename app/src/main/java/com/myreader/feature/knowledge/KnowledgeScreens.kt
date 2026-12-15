@@ -228,19 +228,24 @@ internal fun NotebookScreen(
     var editing by remember { mutableStateOf<Clipping?>(null) }
     var asking by remember { mutableStateOf(false) }
     var exportRows by remember { mutableStateOf(emptyList<Clipping>()) }
+    var selectedScope by remember { mutableStateOf(notebookScope(null, null, "")) }
+    var previousExport by remember { mutableStateOf<NotebookArchiveManifest?>(null) }
     val shown = remember(all, query, bookId, tag) { filterClippings(all, query, bookId, tag) }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri: Uri? ->
         val rows = exportRows
+        val baseline = previousExport
+        val archiveScope = selectedScope
         exportRows = emptyList()
-        if (uri != null && rows.isNotEmpty()) {
+        previousExport = null
+        if (uri != null && (rows.isNotEmpty() || baseline != null)) {
             scope.launch {
                 status = try {
                     withContext(Dispatchers.IO) {
                         val output = context.contentResolver.openOutputStream(uri)
                             ?: throw IOException("Unable to open document")
-                        writeNotebookZip(output, rows) { clippingFrame(context, it) }
+                        writeNotebookZip(output, rows, archiveScope, baseline) { clippingFrame(context, it) }
                     }
-                    "已导出 ${rows.size} 条笔记"
+                    if (baseline == null) "已导出 ${rows.size} 条笔记" else "已导出增量；删除清单仅供参考"
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
@@ -248,6 +253,27 @@ internal fun NotebookScreen(
                 }
             }
         }
+    }
+    val readBaseline = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) {
+            val archiveScope = selectedScope
+            scope.launch {
+                try {
+                    val baseline = withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.use(::readNotebookManifest)
+                    }
+                    require(baseline != null && baseline.compatibleWith(archiveScope))
+                    previousExport = baseline
+                    export.launch("MyReader-Notes-Incremental.zip")
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    previousExport = null
+                    exportRows = emptyList()
+                    status = "请选择同一筛选范围的 Android manifest.json"
+                }
+            }
+        } else exportRows = emptyList()
     }
     Scaffold { inner ->
         Column(
@@ -273,10 +299,20 @@ internal fun NotebookScreen(
                 }
                 NotebookFilter(bookOptions, bookId, "全部书籍", Modifier.weight(1f)) { bookId = it }
                 NotebookFilter(tagOptions, tag, "全部标签", Modifier.weight(1f)) { tag = it }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(enabled = shown.isNotEmpty(), onClick = {
                     exportRows = shown
+                    selectedScope = notebookScope(bookId, tag, query)
+                    previousExport = null
                     export.launch("MyReader-Notes.zip")
                 }) { Text("导出 Markdown") }
+                TextButton(onClick = {
+                    exportRows = shown
+                    selectedScope = notebookScope(bookId, tag, query)
+                    previousExport = null
+                    readBaseline.launch(arrayOf("application/json", "text/plain"))
+                }) { Text("增量导出") }
             }
             if (status.isNotBlank()) Text(status)
             if (shown.isEmpty()) Text("没有符合条件的笔记")
@@ -288,7 +324,20 @@ internal fun NotebookScreen(
                             Text("${row.book.title} · ${row.location}", style = MaterialTheme.typography.labelMedium)
                             if (row.excerpt.isNotBlank()) Text(row.excerpt, maxLines = 4)
                             if (row.mark.note.isNotBlank()) Text(row.mark.note, maxLines = 4)
-                            if (row.tags.isNotEmpty()) Text(row.tags.joinToString("  ") { "#$it" })
+                            if (row.tags.isNotEmpty()) {
+                                var choosingTopic by remember(row.mark.id) { mutableStateOf(false) }
+                                TextButton(onClick = { choosingTopic = true }) {
+                                    Text(row.tags.joinToString("  ") { "#$it" }, maxLines = 1)
+                                }
+                                DropdownMenu(expanded = choosingTopic, onDismissRequest = { choosingTopic = false }) {
+                                    row.tags.forEach { topic ->
+                                        DropdownMenuItem(text = { Text("#$topic") }, onClick = {
+                                            tag = topic
+                                            choosingTopic = false
+                                        })
+                                    }
+                                }
+                            }
                             TextButton(onClick = { onOpenSource(row) }) { Text("回到原文") }
                             val frame = remember(row) { clippingFrame(context, row) }
                             if (frame != null) {

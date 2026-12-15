@@ -105,13 +105,25 @@ internal fun clippingFrame(context: Context, row: Clipping): File? = row.frame
 internal fun writeNotebookZip(
     output: OutputStream,
     rows: List<Clipping>,
+    scope: String = notebookScope(null, null, ""),
+    previous: NotebookArchiveManifest? = null,
     frameFor: (Clipping) -> File?
 ) {
+    require(previous == null || previous.compatibleWith(scope))
+    val old = previous?.files.orEmpty()
+    val files = linkedMapOf<String, String>()
+    val topics = linkedMapOf<String, MutableList<Pair<String, Clipping>>>()
     ZipOutputStream(output).use { zip ->
-        fun write(name: String, content: String) {
+        fun writeCurrent(name: String, checksum: String, writer: () -> Unit) {
+            files[name] = checksum
+            if (old[name] == checksum) return
             zip.putNextEntry(ZipEntry(name))
-            zip.write(content.toByteArray())
+            writer()
             zip.closeEntry()
+        }
+        fun write(name: String, content: String) {
+            val bytes = content.toByteArray(Charsets.UTF_8)
+            writeCurrent(name, notebookDigest(bytes)) { zip.write(bytes) }
         }
         val index = StringBuilder("# 阅读笔记\n\n")
         for ((book, notes) in rows.groupBy { it.book }) {
@@ -122,12 +134,12 @@ internal fun writeNotebookZip(
                 val mark = row.mark
                 val name = "note-${stableId(book.id)}-${mark.id}"
                 links.appendLine("- [[notes/$name]] — ${heading(row.title)} · ${row.location}")
+                for (topic in row.tags) topics.getOrPut(topic.lowercase(Locale.ROOT)) { mutableListOf() }.add(name to row)
                 val frame = frameFor(row)
                 val ink = if (row.isInk) publicInkSvg(mark.excerpt) else null
                 if (frame != null) {
-                    zip.putNextEntry(ZipEntry("assets/$name.jpg"))
-                    frame.inputStream().use { it.copyTo(zip) }
-                    zip.closeEntry()
+                    val checksum = frame.inputStream().use { notebookDigest(it) }
+                    writeCurrent("assets/$name.jpg", checksum) { frame.inputStream().use { it.copyTo(zip) } }
                 }
                 if (ink != null) write("assets/$name.svg", ink)
                 write("notes/$name.md", buildString {
@@ -135,6 +147,7 @@ internal fun writeNotebookZip(
                     appendLine("title: ${scalar(row.title)}")
                     appendLine("book: ${scalar(book.title)}")
                     appendLine("location: ${scalar(row.location)}")
+                    appendLine("position: ${mark.position}")
                     appendLine("created: ${scalar(Instant.ofEpochMilli(mark.createdAt).toString())}")
                     appendLine("tags: ${row.tags.joinToString(", ", "[", "]", transform = ::scalar)}")
                     appendLine("---")
@@ -142,6 +155,9 @@ internal fun writeNotebookZip(
                     appendLine("# ${heading(row.title)}")
                     appendLine()
                     appendLine("[[books/$bookName]]")
+                    if (row.tags.isNotEmpty()) appendLine(row.tags.joinToString(" ") {
+                        "[[topics/topic-${stableId(it.lowercase(Locale.ROOT))}]]"
+                    })
                     if (row.excerpt.isNotBlank()) {
                         appendLine()
                         row.excerpt.lineSequence().forEach { appendLine("> $it") }
@@ -153,7 +169,20 @@ internal fun writeNotebookZip(
             }
             write("books/$bookName.md", links.toString())
         }
+        if (topics.isNotEmpty()) index.appendLine("\n## 主题\n")
+        for ((topic, entries) in topics.toSortedMap()) {
+            val name = "topic-${stableId(topic)}"
+            index.appendLine("- [[topics/$name]] — ${heading(topic)}")
+            write("topics/$name.md", buildString {
+                appendLine("# ${heading(topic)}\n")
+                for ((note, row) in entries) appendLine("- [[notes/$note]] — ${heading(row.book.title)} · ${heading(row.title)}")
+            })
+        }
         write("Index.md", index.toString())
+        val manifest = NotebookArchiveManifest(scope = scope, files = files, removed = (old.keys - files.keys).sorted())
+        zip.putNextEntry(ZipEntry(NotebookManifestName))
+        zip.write(manifest.encode().toByteArray(Charsets.UTF_8))
+        zip.closeEntry()
     }
 }
 

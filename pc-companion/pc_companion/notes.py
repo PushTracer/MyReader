@@ -18,6 +18,31 @@ from pc_companion.common import is_in_vault
 
 NOTE_TYPES = {"annotation": {"PDF"}, "clipping": {"EPUB", "TEXT"}, "screenshot": {"VIDEO"}}
 JPEG_LIMIT = 1024 * 1024
+NOTE_MANIFEST_NAME = "manifest.json"
+NOTE_MANIFEST_LIMIT = 2 * 1024 * 1024
+ARCHIVE_ENTRY = re.compile(r"(?:index\.md|books/book-[a-f0-9]{32}\.md|topics/topic-[a-f0-9]{32}\.md|"
+                           r"(?:notes|assets)/note-[a-f0-9]{32}-[a-f0-9]{32}\.(?:md|jpg))")
+DIGEST = re.compile(r"[a-f0-9]{64}")
+
+
+def notes_export_scope(book, tag, search):
+    if any(not isinstance(value, str) or len(value) > 1000 for value in (book, tag, search)):
+        raise ValueError("Invalid notes export filters")
+    filters = [book, tag.strip().casefold(), search.strip().casefold()]
+    return hashlib.sha256(json.dumps(filters, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def previous_notes_entries(manifest, scope):
+    if (not isinstance(manifest, dict) or type(manifest.get("schema")) is not int or manifest["schema"] != 1
+            or manifest.get("platform") != "windows" or manifest.get("scope") != scope):
+        raise ValueError("请选择同一平台和筛选范围的上一份 manifest.json")
+    entries = manifest.get("files")
+    if not isinstance(entries, dict) or len(entries) > 10_000:
+        raise ValueError("无效的笔记清单")
+    if any(not ARCHIVE_ENTRY.fullmatch(name) or not isinstance(digest, str) or not DIGEST.fullmatch(digest)
+           for name, digest in entries.items()):
+        raise ValueError("无效的笔记清单条目")
+    return entries
 
 
 def _jpeg(value):
@@ -69,7 +94,7 @@ def _yaml(fields):
     return ["---", *(f"{key}: {json.dumps(value, ensure_ascii=True)}" for key, value in fields.items()), "---", ""]
 
 
-def _note_markdown(note, book):
+def _note_markdown(note, book, topics):
     label = note["label"] or "Note"
     lines = _yaml({
         "id": note["id"], "book_id": note["itemId"], "book": note["itemTitle"],
@@ -78,6 +103,8 @@ def _note_markdown(note, book):
         "created_at_ms": note["createdAt"], "tags": note.get("tags", []),
     })
     lines += [f"# {_markdown(' '.join(label.splitlines()))}", "", f"[[books/{book}]]", ""]
+    if note.get("tags"):
+        lines += [" ".join(f"[[topics/{topics[tag.casefold()][0]}]]" for tag in note["tags"]), ""]
     for field in ("excerpt", "note"):
         if note[field]:
             lines += [*(f"> {_markdown(line)}" for line in str(note[field]).splitlines()), ""]
@@ -174,16 +201,30 @@ class NotesMixin:
                              "excerpt": note["excerpt"][:750], "note": note["note"][:750]})
         return sources, evidence
 
-    def notes_archive(self, *, book="", tag="", text=""):
+    def notes_archive(self, *, book="", tag="", text="", previous=None):
+        scope = notes_export_scope(book, tag, text)
+        old_entries = previous_notes_entries(previous, scope) if previous is not None else {}
+        files = {}
         output = tempfile.TemporaryFile()
         try:
             with self._lock, ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
+                def write(name, content):
+                    data = content.encode("utf-8") if isinstance(content, str) else content
+                    checksum = hashlib.sha256(data).hexdigest()
+                    files[name] = checksum
+                    if old_entries.get(name) != checksum:
+                        archive.writestr(name, data)
+
                 notes = self.all_notes(book=book, tag=tag, text=text)
-                books = {}
+                books, topics = {}, {}
                 archive_index = ["# MyReader Notes", ""]
                 for note in notes:
                     entry = f"note-{_export_key(note['itemId'])}-{_export_key(note['id'])}"
                     books.setdefault(note["itemId"], []).append(dict(note, _exportId=entry))
+                    for label in note.get("tags", []):
+                        key = label.casefold()
+                        topic = topics.setdefault(key, (f"topic-{_export_key(key)}", label, []))
+                        topic[2].append((entry, note["label"] or note["itemTitle"]))
                 for book_id, group in books.items():
                     name = f"book-{_export_key(book_id)}"
                     title = group[0]["itemTitle"]
@@ -194,11 +235,23 @@ class NotesMixin:
                     for note in group:
                         entry = note["_exportId"]
                         lines.append(f"- [[notes/{entry}]]")
-                        archive.writestr(f"notes/{entry}.md", _note_markdown(note, name))
+                        write(f"notes/{entry}.md", _note_markdown(note, name, topics))
                         if note.get("hasImage"):
-                            archive.writestr(f"assets/{entry}.jpg", self.note_image(note["itemId"], note["id"]))
-                    archive.writestr(f"books/{name}.md", "\n".join(lines) + "\n")
-                archive.writestr("index.md", "\n".join(archive_index) + "\n")
+                            write(f"assets/{entry}.jpg", self.note_image(note["itemId"], note["id"]))
+                    write(f"books/{name}.md", "\n".join(lines) + "\n")
+                if topics:
+                    archive_index.extend(["", "## Topics", ""])
+                for name, label, links in sorted(topics.values(), key=lambda topic: topic[1].casefold()):
+                    archive_index.append(f"- [[topics/{name}]] — {_markdown(label)}")
+                    topic_md = [f"# {_markdown(label)}", ""]
+                    topic_md.extend(f"- [[notes/{entry}]] — {_markdown(' '.join(title.splitlines()))}"
+                                    for entry, title in links)
+                    write(f"topics/{name}.md", "\n".join(topic_md) + "\n")
+                write("index.md", "\n".join(archive_index) + "\n")
+                archive.writestr(NOTE_MANIFEST_NAME, json.dumps({
+                    "schema": 1, "platform": "windows", "scope": scope, "files": files,
+                    "removed": sorted(old_entries.keys() - files.keys()),
+                }, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n")
             size = output.tell()
             output.seek(0)
             return output, size

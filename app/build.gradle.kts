@@ -24,8 +24,8 @@ android {
         manifestPlaceholders["myreaderAppLabel"] = if (previewBuild) "MyReader 预览" else "@string/app_name"
         minSdk = 26
         targetSdk = 35
-        versionCode = 202612167
-        versionName = if (previewBuild) "5.4.0-preview.1" else "5.4.0"
+        versionCode = 202612168
+        versionName = if (previewBuild) "5.4.1-preview.1" else "5.4.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

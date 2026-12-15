@@ -152,6 +152,41 @@ class KnowledgeWorkflowTest {
     }
 
     @Test
+    fun notebookIncrementalZipUsesStableTopicLinksAndListsRemovedNotesWithoutCopyingUnchanged() {
+        val sampleBook = book("book-1", "测试笔记本")
+        val rows = (1L..2L).map { id ->
+            Clipping(sampleBook, BookmarkEntity(id = id, itemId = sampleBook.id, label = "Note $id",
+                position = id, note = "#topic"))
+        }
+        fun archive(rows: List<Clipping>, baseline: NotebookArchiveManifest? = null): Map<String, ByteArray> {
+            val out = ByteArrayOutputStream()
+            writeNotebookZip(out, rows, previous = baseline) { null }
+            return buildMap {
+                ZipInputStream(ByteArrayInputStream(out.toByteArray())).use { zip ->
+                    while (true) {
+                        val entry = zip.nextEntry ?: break
+                        put(entry.name, zip.readBytes())
+                        zip.closeEntry()
+                    }
+                }
+            }
+        }
+        val initial = archive(rows)
+        val previous = readNotebookManifest(ByteArrayInputStream(initial.getValue(NotebookManifestName)))
+        assertTrue(previous.compatibleWith(notebookScope(null, null, "")))
+        assertFalse(previous.compatibleWith(notebookScope(null, "other", "")))
+        assertFalse(previous.copy(files = mapOf("../external.md" to "a".repeat(64))).compatibleWith(previous.scope))
+        assertEquals(setOf(NotebookManifestName), archive(rows, previous).keys)
+        val topic = initial.keys.single { it.startsWith("topics/") }
+        assertTrue(initial.getValue(topic).toString(Charsets.UTF_8).contains("[[notes/"))
+        val delta = archive(rows.takeLast(1), previous)
+        assertTrue(topic in delta)
+        assertFalse(delta.keys.any { it.startsWith("notes/") })
+        val manifest = readNotebookManifest(ByteArrayInputStream(delta.getValue(NotebookManifestName)))
+        assertEquals(listOf(previous.files.keys.single { it.startsWith("notes/") && it.endsWith("-1.md") }), manifest.removed)
+    }
+
+    @Test
     fun myReaderNavigation_updatesTabAndSubRouteStateFlows() {
         val nav = MyReaderNavigation()
         assertEquals(PrimaryTab.BOOKSHELF, nav.activeTab.value)

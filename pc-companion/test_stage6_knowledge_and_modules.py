@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import importlib
 import io
 import json
@@ -246,6 +247,47 @@ class Stage6KnowledgeAndModulesTests(unittest.TestCase):
         del_code, _, _ = self._request("DELETE", f"/api/notes/{items['Novel']}/{txt_note['id']}")
         self.assertEqual(200, del_code)
         self.assertEqual(3, self._json("GET", "/api/notes/all")["totalCount"])
+
+
+    def test_note_incremental_zip_does_not_repeat_unchanged_notes_or_delete(self):
+        (self.root / "Atlas.txt").write_text("Public fixture", encoding="utf-8")
+        item_id = self.index.rescan()[0]["id"]
+        origin = {"Origin": f"http://127.0.0.1:{self.port}"}
+        first = self._json("POST", f"/api/notes/{item_id}", {
+            "kind": "clipping", "position": 0, "label": "First", "excerpt": "first excerpt", "tags": ["主题"],
+        })
+        keep = self._json("POST", f"/api/notes/{item_id}", {
+            "kind": "clipping", "position": 1, "label": "Keep", "excerpt": "unchanged excerpt", "tags": ["主题"],
+        })
+        _, _, snapshot = self._request("GET", "/api/notes/archive.zip")
+        with ZipFile(io.BytesIO(snapshot)) as zf:
+            baseline = json.loads(zf.read("manifest.json"))
+            keep_path = next(name for name in zf.namelist() if name.startswith("notes/") and keep["id"].encode() in zf.read(name))
+            removed_path = next(name for name in zf.namelist() if name.startswith("notes/") and first["id"].encode() in zf.read(name))
+            topic_path = next(name for name in zf.namelist() if name.startswith("topics/"))
+            self.assertIn(b"[[notes/", zf.read(topic_path))
+            self.assertEqual({name: hashlib.sha256(zf.read(name)).hexdigest()
+                              for name in zf.namelist() if name != "manifest.json"}, baseline["files"])
+        body = json.dumps({"previous": baseline}).encode()
+        status, _, unchanged = self._request("POST", "/api/notes/incremental.zip", body, headers=origin)
+        self.assertEqual(200, status)
+        with ZipFile(io.BytesIO(unchanged)) as zf:
+            self.assertEqual(["manifest.json"], zf.namelist())
+        self._json("POST", "/api/notes/incremental.zip", {"previous": baseline}, expected=403)
+        self._json("POST", "/api/notes/incremental.zip", {"previous": baseline, "tag": "其他"}, expected=400, headers=origin)
+        invalid = dict(baseline, files={"../external.md": "a" * 64})
+        self._json("POST", "/api/notes/incremental.zip", {"previous": invalid}, expected=400, headers=origin)
+        self._request("DELETE", f"/api/notes/{item_id}/{first['id']}")
+        status, _, result = self._request("POST", "/api/notes/incremental.zip", body, headers=origin)
+        self.assertEqual(200, status)
+        with ZipFile(io.BytesIO(result)) as zf:
+            manifest = json.loads(zf.read("manifest.json"))
+            self.assertIn(topic_path, zf.namelist())
+            self.assertNotIn(keep_path, zf.namelist())
+            self.assertNotIn(removed_path, zf.namelist())
+            self.assertEqual([removed_path], manifest["removed"])
+            self.assertIn(keep_path, manifest["files"])
+        self.assertEqual([keep["id"]], [note["id"] for note in self._json("GET", "/api/notes/all")["notes"]])
 
 
 if __name__ == "__main__":

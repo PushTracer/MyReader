@@ -108,7 +108,7 @@ from pc_companion.lan import (
     detect_local_ipv4s,
     handshake_peer,
 )
-from pc_companion.notes import NotesMixin
+from pc_companion.notes import NOTE_MANIFEST_LIMIT, NotesMixin
 from pc_companion.readers import (
     _COMIC_ZIP_POOL,
     ComicArchiveParser,
@@ -148,7 +148,7 @@ from pc_companion.vault import ApiError, PcVault, RequestBody
 from pc_companion.profile import PREVIEW_BUILD
 
 
-PC_VERSION = "5.4.0-preview.1-pc" if PREVIEW_BUILD else "5.4.0-pc"
+PC_VERSION = "5.4.1-preview.1-pc" if PREVIEW_BUILD else "5.4.1-pc"
 STATIC_DIR = (Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static").resolve()
 
 
@@ -3232,6 +3232,20 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                 self._authorize_lan()
             elif path != "/api/handshake":
                 self._loopback_browser()
+            if parts == ("notes", "incremental.zip"):
+                if (self.headers.get("Origin", "").lower() != f'http://{self.headers.get("Host", "").lower()}'
+                        or self.headers.get_content_type() != "application/json"):
+                    raise ApiError(403, "请从本机笔记中心导出增量")
+                body = self._json_body(NOTE_MANIFEST_LIMIT + 8192)
+                if not isinstance(body.get("previous"), dict):
+                    raise ValueError("请选择上一份 manifest.json")
+                archive, size = index.notes_archive(book=body.get("book", ""), tag=body.get("tag", ""),
+                                                    text=body.get("text", ""), previous=body["previous"])
+                with archive:
+                    self._send_content_headers(200, "application/zip", size, cache="no-store",
+                                               disposition='attachment; filename="MyReader_Notes_Incremental.zip"')
+                    shutil.copyfileobj(archive, self.wfile, 128 * 1024)
+                return
             if parts in (("assistant", "ask"), ("assistant", "settings")):
                 self._assistant_browser()
                 if self.headers.get_content_type() != "application/json":

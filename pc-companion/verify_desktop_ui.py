@@ -407,7 +407,7 @@ def check_ui(base, index):
         index.update_progress({"itemId": source_item["id"], "lastPosition": 1, "totalUnits": 2,
                                "progress": 0.5, "lastOpenedAt": source_item["createdAt"] + 1})
         index.add_desktop_note(source_item["id"], {"kind": "clipping", "position": 0,
-            "label": "旧摘录", "excerpt": "原文定位的第一章。"})
+            "label": "旧摘录", "excerpt": "原文定位的第一章。", "tags": ["书评"]})
         page.reload(wait_until="domcontentloaded")
         click('[data-tab="tools"]')
         page.get_by_text("书签笔记与 Markdown 导出", exact=True).click()
@@ -416,6 +416,22 @@ def check_ui(base, index):
         click("#txt-back")
         find(".note-row").filter(has_text="旧摘录").wait_for()
         assert index._items_by_id[source_item["id"]]["lastPosition"] == 1
+        find(".note-row").get_by_role("button", name="书评", exact=True).click()
+        assert find('select[name="tag"]').input_value() == "书评"
+        from io import BytesIO
+        from zipfile import ZipFile
+        with page.expect_download() as snapshot_download:
+            click("[data-archive]")
+        with ZipFile(snapshot_download.value.path()) as snapshot_zip:
+            manifest = snapshot_zip.read("manifest.json")
+            assert any(name.startswith("topics/") for name in snapshot_zip.namelist())
+        with page.expect_download() as delta_download:
+            find("input[data-manifest]").set_input_files({
+                "name": "manifest.json", "mimeType": "application/json", "buffer": manifest,
+            })
+        with ZipFile(delta_download.value.path()) as delta_zip:
+            assert delta_zip.namelist() == ["manifest.json"]
+        print("NOTE_INCREMENTAL_UI_OK")
         click("#modal-close-btn")
         print("NOTE_SOURCE_UI_OK")
 
