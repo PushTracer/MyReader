@@ -2793,7 +2793,8 @@ class FlagshipApiTests(HttpTests):
             self.assertEqual(JPEG, manager._cover(docx, "WORD"))
             shell.assert_called_once_with(docx, thumbnail_only=True)
 
-    @unittest.skipUnless(sys.platform == "win32", "Windows PDF renderer required")
+    @unittest.skipUnless(sys.platform == "win32" and os.environ.get("MYREADER_TEST_NATIVE_PDF", "1") != "0",
+                         "requires local Windows.Data.Pdf renderer")
     def test_vector_pdf_thumbnail_uses_windows_renderer_without_a_shell_provider(self):
         drawing = b"1 0 0 rg 20 20 280 220 re f\n"
         objects = [
@@ -2825,6 +2826,18 @@ class FlagshipApiTests(HttpTests):
                 self.assertLessEqual(image.width, 360)
                 self.assertGreater(r, 200)
                 self.assertLess(max(g, b), 50)
+
+    def test_pdf_thumbnail_endpoint_uses_renderer_fallback_when_shell_has_no_thumbnail(self):
+        path = self.root / "Vector API fixture.pdf"
+        path.write_bytes(b"%PDF-1.4\n% deterministic route fixture\n%%EOF\n")
+        self.index.rescan()
+        item = self.library()["Vector API fixture"]
+        with (patch.object(pc_engines, "Image", None),
+              patch.object(pc_engines.PcThumbnailManager, "_windows_shell_thumbnail", return_value=None),
+              patch.object(pc_engines.PcThumbnailManager, "_windows_pdf_thumbnail", return_value=JPEG) as renderer):
+            code, headers, data = self.request("GET", f"/api/thumb/{item['id']}")
+        self.assertEqual((200, "image/jpeg", JPEG), (code, headers["Content-Type"], data))
+        renderer.assert_called_once_with(path)
 
     def test_ffmpeg_falls_back_to_start_of_short_clip(self):
         from subprocess import CompletedProcess

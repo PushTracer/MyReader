@@ -2,14 +2,14 @@ name: MyReader branch preview
 
 on:
   push:
-    tags:
-      - 'v5.*-preview.*'
+    branches:
+      - reader-continuity-5x
 
 permissions:
   contents: read
 
 concurrency:
-  group: myreader-preview-${{ github.ref }}
+  group: myreader-preview-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
@@ -17,19 +17,30 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.source.outputs.version }}
+      publish: ${{ steps.source.outputs.publish }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
           persist-credentials: false
       - id: source
-        name: Check tag identity and branch ownership
+        name: Check candidate version without creating a tag
         shell: bash
+        env:
+          PREVIOUS_SHA: ${{ github.event.before }}
         run: |
-          [[ "$GITHUB_REF_NAME" =~ ^v5\.[0-9]+\.[0-9]+-preview\.[0-9]+$ ]]
-          git merge-base --is-ancestor HEAD origin/reader-continuity-5x
-          [[ -f "docs/releases/$GITHUB_REF_NAME.md" ]]
-          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          [[ "$GITHUB_REF" == "refs/heads/reader-continuity-5x" ]]
+          version="$(sed -nE 's/^[[:space:]]*versionName = if \(previewBuild\) "([^"]+)".*/\1/p' app/build.gradle.kts | tr -d '\r')"
+          [[ "$version" =~ ^5\.[0-9]+\.[0-9]+-preview\.[0-9]+$ ]]
+          [[ -f "docs/releases/v$version.md" ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          publish=false
+          if [[ "$PREVIOUS_SHA" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$PREVIOUS_SHA^{commit}" &&
+             git diff --name-only "$PREVIOUS_SHA" HEAD -- "docs/releases/v$version.md" | grep -Fx "docs/releases/v$version.md" &&
+             ! git show-ref --verify --quiet "refs/tags/v$version"; then
+            publish=true
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
 
   android:
     needs: source
@@ -82,6 +93,9 @@ jobs:
     timeout-minutes: 30
     env:
       PYTHONUTF8: '1'
+      # The workstation exercises real WinRT PDF rendering; use a deterministic
+      # fixture to check the same fallback contract on hosted Windows.
+      MYREADER_TEST_NATIVE_PDF: '0'
       VERSION: ${{ needs.source.outputs.version }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -119,6 +133,7 @@ jobs:
 
   release:
     needs: [source, android, windows]
+    if: needs.source.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -144,7 +159,30 @@ jobs:
             sha256sum "MyReader-$VERSION-Android.apk" "MyReader-$VERSION-Windows.exe" > SHA256SUMS.txt
             sha256sum --check SHA256SUMS.txt
           )
-          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --latest=false \
-            --title "MyReader $VERSION" --notes-file "docs/releases/$GITHUB_REF_NAME.md" \
+          tag="v$VERSION"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag"; then
+            echo "::error::Tag $tag already exists; will not move or replace it"
+            exit 1
+          else
+            [[ "$?" == 2 ]]
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --latest=false \
+            --title "MyReader $VERSION" --notes-file "docs/releases/$tag.md" \
             "release/MyReader-$VERSION-Android.apk" "release/MyReader-$VERSION-Windows.exe" "release/SHA256SUMS.txt"
-          gh release view "$GITHUB_REF_NAME" --json isDraft,isPrerelease,tagName,url,assets
+          gh release view "$tag" --json isDraft,isPrerelease,targetCommitish,assets > release-draft.json
+          python - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          draft = json.loads(Path("release-draft.json").read_text())
+          assert draft["isDraft"] and draft["isPrerelease"] and draft["targetCommitish"] == os.environ["GITHUB_SHA"]
+          expected = dict((name, "sha256:" + sha) for sha, name in
+                          (line.split() for line in Path("release/SHA256SUMS.txt").read_text().splitlines()))
+          actual = {asset["name"]: asset for asset in draft["assets"]}
+          name = "SHA256SUMS.txt"
+          expected[name] = "sha256:" + hashlib.sha256(Path("release", name).read_bytes()).hexdigest()
+          assert set(actual) == set(expected)
+          for name, sha in expected.items():
+              assert actual[name]["digest"] == sha and actual[name]["size"] == Path("release", name).stat().st_size
+          PY
+          gh release edit "$tag" --draft=false --prerelease --latest=false
+          gh release view "$tag" --json isDraft,isPrerelease,tagName,url,assets
