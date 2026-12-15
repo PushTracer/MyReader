@@ -177,10 +177,12 @@ class KnowledgeWorkflowTest {
         assertFalse(previous.compatibleWith(notebookScope(null, "other", "")))
         assertFalse(previous.copy(files = mapOf("../external.md" to "a".repeat(64))).compatibleWith(previous.scope))
         assertEquals(setOf(NotebookManifestName), archive(rows, previous).keys)
-        val topic = initial.keys.single { it.startsWith("topics/") }
-        assertTrue(initial.getValue(topic).toString(Charsets.UTF_8).contains("[[notes/"))
+        val topics = initial.filterKeys { it.startsWith("topics/") }
+        assertEquals(2, topics.size)
+        assertEquals(setOf("# 小说", "# topic"), topics.values.map { it.toString(Charsets.UTF_8).lineSequence().first() }.toSet())
+        assertTrue(topics.values.all { it.toString(Charsets.UTF_8).contains("[[notes/") })
         val delta = archive(rows.takeLast(1), previous)
-        assertTrue(topic in delta)
+        assertTrue(delta.keys.containsAll(topics.keys))
         assertFalse(delta.keys.any { it.startsWith("notes/") })
         val manifest = readNotebookManifest(ByteArrayInputStream(delta.getValue(NotebookManifestName)))
         assertEquals(listOf(previous.files.keys.single { it.startsWith("notes/") && it.endsWith("-1.md") }), manifest.removed)
