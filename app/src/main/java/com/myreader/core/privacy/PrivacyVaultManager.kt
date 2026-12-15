@@ -538,6 +538,46 @@ class PrivacyVaultManager(
         }
     }
 
+    internal suspend fun backupPrivate(id: String, uri: Uri, password: CharArray) = maintenance {
+        val item = checkNotNull(database.libraryDao().getById(id))
+        val source = File(item.filePath)
+        check(item.isPrivate && source.canonicalFile.parentFile == vaultDir.canonicalFile)
+        val encoded = checkNotNull(requireSecurePrefs().getString("vault_aes_key", null))
+        val key = SecretKeySpec(Base64.decode(encoded, Base64.NO_WRAP), "AES")
+        val job = currentCoroutineContext()
+        val meta = PortableVault.Metadata(item.title, item.resolvedType().name, item.fileSizeBytes,
+            item.progress, item.lastPosition, item.totalUnits)
+        checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).buffered().use { output ->
+            PortableVault.export(source, key, output, password, meta) {
+                job.ensureActive()
+                requireRealVault()
+            }
+        }
+    }
+
+    internal suspend fun restorePrivate(uri: Uri, password: CharArray) = maintenance {
+        val id = UUID.randomUUID().toString()
+        val destination = File(vaultDir, "$id.mrv")
+        val job = currentCoroutineContext()
+        val key = getOrCreateMasterKey()
+        val meta = checkNotNull(context.contentResolver.openInputStream(uri)).buffered().use { stream ->
+            PortableVault.restore(stream, key, destination, password) {
+                job.ensureActive()
+                requireRealVault()
+            }
+        }
+        // A completed file remains recoverable through storage management if Room fails.
+        database.withTransaction {
+            requireRealVault()
+            database.libraryDao().upsert(LibraryItemEntity(
+                id = id, title = meta.title, mediaType = meta.mediaType, filePath = destination.absolutePath,
+                folderTag = "隐私空间", fileSizeBytes = meta.length, progress = meta.progress,
+                lastPosition = meta.lastPosition, totalUnits = meta.totalUnits, isPrivate = true
+            ))
+        }
+        Unit
+    }
+
     internal suspend fun inspectVault(): VaultInventory = maintenance {
         VaultFiles.scan(vaultDir, referencedNames()).also { requireRealVault() }
     }

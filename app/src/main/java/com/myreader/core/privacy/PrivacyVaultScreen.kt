@@ -133,6 +133,18 @@ fun PrivacyVaultScreen(
     var selectedCategory by remember { mutableStateOf(VaultCategoryFilter.ALL) }
     var showSecurityNote by remember { mutableStateOf(false) }
 
+    var backupId by remember { mutableStateOf<String?>(null) }
+    var transfer by remember { mutableStateOf<Pair<Uri, String?>?>(null) }
+    val createBackup = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val id = backupId
+        backupId = null
+        if (uri != null && id != null) transfer = uri to id
+    }
+    val openBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) transfer = uri to null
+    }
     var pendingExportItem by remember { mutableStateOf<LibraryItemEntity?>(null) }
     var renamingItem by remember { mutableStateOf<LibraryItemEntity?>(null) }
     var inspectingItem by remember { mutableStateOf<LibraryItemEntity?>(null) }
@@ -379,6 +391,9 @@ fun PrivacyVaultScreen(
                                             color = MaterialTheme.colorScheme.primary
                                         )
                                     }
+                                    OutlinedButton(onClick = { openBackup.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()) {
+                                        Text("从加密备份恢复")
+                                    }
                                     OutlinedButton(onClick = { showStorage = true }, modifier = Modifier.fillMaxWidth()) {
                                         Text(if (residualCount > 0) "空间管理 · 有 $residualCount 项待检查" else "空间管理")
                                     }
@@ -475,6 +490,10 @@ fun PrivacyVaultScreen(
                                     onRename = { renamingItem = item },
                                     onInspect = { inspectingItem = item },
                                     onCloudUpload = { cloudUploadItem = item },
+                                    onBackup = {
+                                        backupId = item.id
+                                        createBackup.launch("MyReader-${System.currentTimeMillis()}.mrb")
+                                    },
                                     onExport = {
                                         pendingExportItem = item
                                         val ext = LocalLibraryManager.defaultExtension(item.resolvedType())
@@ -493,6 +512,9 @@ fun PrivacyVaultScreen(
     }
 
     if (unlockState == UnlockResult.UNLOCKED_REAL) {
+        transfer?.let { (uri, id) ->
+            PortableVaultDialog(vaultManager, uri, id) { transfer = null }
+        }
         if (showStorage) VaultStorageDialog(vaultManager) { showStorage = false }
         pendingDelete?.let { item ->
             AlertDialog(
@@ -618,6 +640,7 @@ private fun VaultMediaCard(
     onInspect: () -> Unit,
     onCloudUpload: () -> Unit,
     onExport: () -> Unit,
+    onBackup: () -> Unit,
     onDelete: () -> Unit
 ) {
     var menuOpen by remember { mutableStateOf(false) }
@@ -775,6 +798,11 @@ private fun VaultMediaCard(
                             text = { Text("加密上传至 GitHub 云端") },
                             leadingIcon = { Icon(Icons.Rounded.CloudUpload, null, Modifier.size(18.dp)) },
                             onClick = { menuOpen = false; onCloudUpload() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("创建口令加密备份") },
+                            leadingIcon = { Icon(Icons.Rounded.FileDownload, null, Modifier.size(18.dp)) },
+                            onClick = { menuOpen = false; onBackup() }
                         )
                         DropdownMenuItem(
                             text = { Text("解密导出到本地") },

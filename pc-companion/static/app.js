@@ -3553,6 +3553,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
                   ...it,
                   title: meta.title || it.title || '加密文件',
                   fileName: meta.fileName || '',
+                  lastPosition: meta.lastPosition || 0, totalUnits: meta.totalUnits || 0, progress: meta.progress || 0,
                   mediaType: meta.mediaType || 'PDF',
                   originalSize: Number(meta.originalSize ?? it.encryptedSizeBytes ?? 0),
                   fileSizeBytes: Number(meta.originalSize ?? it.encryptedSizeBytes ?? 0)
@@ -3600,12 +3601,87 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   let vaultThumbObserver;
   function clearVaultSession() {
     clearVaultIdleTimer();
+    if ($('#portable-vault-form')) closeModal();
     state.vault.activeReaderClose = null;
     Object.assign(state.vault, { key: null, items: [] });
     state.vault.thumbUrls.forEach(url => URL.revokeObjectURL(url));
     state.vault.thumbUrls.clear();
     postVaultSwMessage({ type: 'VAULT_LOCK' });
     api('/api/vault/lock', { method: 'POST', body: '{}' }).catch(() => {});
+  }
+
+  function portableVaultDialog(key, item = null) {
+    if (!key || key !== state.vault.key || state.vault.isDecoy) return;
+    const exporting = Boolean(item);
+    const limit = 512 * 1024 * 1024;
+    if (exporting && item.originalSize > limit) return toast('桌面端单个备份支持到 512 MiB');
+    openModal(exporting ? '创建口令加密备份' : '从加密备份恢复', `
+      <form class="vault-form" id="portable-vault-form">
+        <p class="muted">${exporting ? '设置至少 10 个字符的独立口令。请妥善保存，遗忘后无法找回。' : '选择 MyReader .mrb 文件，恢复后生成新的加密副本。'} 桌面端原件上限 512 MiB。</p>
+        ${exporting ? '' : '<input type="file" accept=".mrb" aria-label="加密备份文件" required />'}
+        <label>备份口令<input type="password" class="text-input" maxlength="256" required autocomplete="off" /></label>
+        ${exporting ? '<label>再次输入<input type="password" class="text-input" maxlength="256" required autocomplete="off" /></label>' : ''}
+        <div role="status"></div>
+        <button type="submit" class="btn primary">${exporting ? '下载备份' : '恢复副本'}</button>
+      </form>`, m => {
+        const form = m.querySelector('form');
+        const status = form.querySelector('[role=status]');
+        const button = form.querySelector('button');
+        const check = () => {
+          if (!m.isConnected || key !== state.vault.key || state.vault.isDecoy) throw new Error('locked');
+        };
+        form.onsubmit = async event => {
+          event.preventDefault();
+          if (button.disabled) return;
+          const [password, again] = form.querySelectorAll('[type=password]');
+          const secret = password.value;
+          if (!secret.trim() || (exporting && (secret.length < 10 || secret !== again.value))) {
+            status.textContent = '请输入有效口令，创建备份时两次输入需一致且至少 10 个字符';
+            return;
+          }
+          const file = form.querySelector('[type=file]')?.files[0];
+          if (!exporting && (!file || file.size > limit + 1024 * 1024)) {
+            status.textContent = '请选择有效备份，原件不能超过 512 MiB';
+            return;
+          }
+          password.value = '';
+          if (again) again.value = '';
+          button.disabled = true;
+          resetVaultIdleTimer();
+          status.textContent = '正在逐块验证，请保持解锁…';
+          const C = window.MyReaderVaultCrypto;
+          try {
+            check();
+            if (exporting) {
+              const blob = await C.exportPortable('/api/vault/blob/' + encodeURIComponent(item.id), key, secret, item, check);
+              check();
+              const link = document.createElement('a');
+              link.download = 'MyReader-' + Date.now() + '.mrb';
+              link.href = URL.createObjectURL(blob);
+              link.click();
+              setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+            } else {
+              const { blob, meta } = await C.restorePortable(file, key, secret, check);
+              const ext = { TEXT: 'txt', PDF: 'pdf', VIDEO: 'mp4', AUDIO: 'mp3', COMIC: 'cbz',
+                EPUB: 'epub', PPT: 'pptx', WORD: 'docx', IMAGE: 'jpg' }[meta.mediaType];
+              if (typeof ext !== 'string') throw new Error('invalid type');
+              const encrypted = await C.encryptMetadata({ ...meta, fileName: 'restored.' + ext }, key);
+              check();
+              const result = await fetch('/api/vault/upload', { method: 'POST', body: blob,
+                headers: { 'Content-Type': 'application/octet-stream', 'X-Encrypted-Meta': encrypted, 'X-Is-Decoy': '0' } });
+              if (!result.ok) throw new Error('upload');
+            }
+            check();
+            closeModal();
+            toast(exporting ? '已发起加密备份下载，请检查下载目录' : '已恢复到私密空间');
+            if (!exporting) await loadVaultTab();
+          } catch {
+            status.textContent = exporting ? '备份失败，请确认原件完整且空间足够' : '恢复失败，请检查口令、文件完整性和可用空间';
+          } finally {
+            button.disabled = false;
+          }
+        };
+      });
   }
 
   function renderVaultTab() {
@@ -3705,6 +3781,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
             </select>
           </label>
           <button class="btn primary" id="vault-add-btn">${icon('plus', 17)} 加密导入</button>
+          ${isDecoy ? '' : '<button class="btn" id="vault-restore">恢复备份</button>'}
           <input id="vault-file-input" type="file" multiple hidden />
           <button class="btn" id="vault-lock-btn">${icon('lock', 16)} 锁定</button>
           <button class="btn sm" data-lan-vault>对端私密空间</button>
@@ -3722,6 +3799,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     };
     host.querySelector('[data-lan-vault]').onclick = openLanVaultModal;
 
+    host.querySelector('#vault-restore')?.addEventListener('click', () => portableVaultDialog(key));
     host.querySelector('#vault-lock-btn').onclick = () => {
       clearVaultSession();
       renderVaultTab();
@@ -3803,7 +3881,9 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       const item = items[Number(btn?.closest('[data-index]')?.dataset.index)];
       if (!item) return;
       if (btn.dataset.itemAction === 'open') openVaultItem(item, key);
-      else openModal(item.title, `<button class="btn danger" id="vault-delete">${icon('trash')} 删除加密文件</button>`, m => {
+      else openModal(item.title, `${isDecoy ? '' : '<button class="btn" id="vault-portable">创建口令加密备份</button>'}
+        <button class="btn danger" id="vault-delete">${icon('trash')} 删除加密文件</button>`, m => {
+        m.querySelector('#vault-portable')?.addEventListener('click', () => portableVaultDialog(key, item));
         m.querySelector('#vault-delete').onclick = async () => {
           if (key !== state.vault.key || !confirm(`确认彻底销毁加密文件「${item.title}」？`)) return;
           try {

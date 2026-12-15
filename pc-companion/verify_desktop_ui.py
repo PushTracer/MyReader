@@ -196,6 +196,30 @@ def check_ui(base, index):
         page.get_by_text("诱饵密码至少 4 位，且不能与主密码相同").wait_for()
         page.fill("#vault-decoy", "")
         click(".vault-form button")
+        # Exercise both transfer paths using synthetic content and a temporary vault.
+        find("#vault-file-input").set_input_files({
+            "name": "备份样本.txt", "mimeType": "text/plain", "buffer": b"test sample" * 8000
+        })
+        click('#tab-vault [data-item-action="more"]')
+        click("#vault-portable")
+        fields = find('#portable-vault-form [type=password]')
+        fields.first.fill("跨端测试-123456")
+        fields.last.fill("跨端测试-123456")
+        with page.expect_download(timeout=15000) as pending:
+            click('#portable-vault-form button')
+        sample = pending.value.path().read_bytes()
+        assert sample[:4] == b"MRB1" and b"test sample" not in sample
+        click("#vault-restore")
+        find('#portable-vault-form [type=file]').set_input_files({
+            "name": "test.mrb", "mimeType": "application/octet-stream", "buffer": sample
+        })
+        fields.first.fill("wrong")
+        click('#portable-vault-form button')
+        find('#portable-vault-form [role=status]').filter(has_text="恢复失败").wait_for()
+        fields.first.fill("跨端测试-123456")
+        click('#portable-vault-form button')
+        find('#tab-vault [data-item-action="more"]').nth(1).wait_for()
+        capture("vault-restored")
         click("#vault-lock-btn")
         assert not find("#vault-confirm").count()
         page.fill("#vault-pin", "1234")

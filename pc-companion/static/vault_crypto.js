@@ -358,7 +358,561 @@
     }
   }
 
+  const MAGIC_MRB1 = new Uint8Array([0x4d, 0x52, 0x42, 0x31]); // "MRB1"
+  const PORTABLE_SALT_LEN = 16;
+  const PORTABLE_HEADER_SIZE = 4 + PORTABLE_SALT_LEN + 4; // 24 bytes
+  const PORTABLE_PBKDF2_ITERATIONS = 600000;
+  const PORTABLE_MAX_TITLE_BYTES = 1024;
+  const PORTABLE_META_MIN_LEN = 32; // u16 + u16 + u64 + f32 + u64 + u64
+  const PORTABLE_META_MAX_LEN = PORTABLE_META_MIN_LEN + PORTABLE_MAX_TITLE_BYTES + 0xffff;
+  const PORTABLE_META_MAX_ENC_LEN = 256 * 1024;
+  const PORTABLE_MAX_PLAINTEXT_SIZE = 512 * 1024 * 1024; // 512 MiB
+  const PORTABLE_MAX_FILE_SIZE = PORTABLE_MAX_PLAINTEXT_SIZE + 16 * 1024 * 1024;
+
+  function assertActive(checkActive) {
+    if (typeof checkActive === 'function' && checkActive() === false) {
+      throw new Error('私密空间已锁定或操作已取消');
+    }
+  }
+
+  function writeUint64BE(view, offset, value) {
+    if (!Number.isInteger(value) || value < 0 || !Number.isSafeInteger(value)) {
+      throw new Error('无效的无符号 64 位整数');
+    }
+    view.setUint32(offset, Math.floor(value / 4294967296), false);
+    view.setUint32(offset + 4, value >>> 0, false);
+  }
+
+  function readUint64BE(view, offset) {
+    const hi = view.getUint32(offset, false);
+    const lo = view.getUint32(offset + 4, false);
+    const value = hi * 4294967296 + lo;
+    if (!Number.isSafeInteger(value)) {
+      throw new Error('无符号 64 位整数超出安全范围');
+    }
+    return value;
+  }
+
+  function normalizeUint64(value, fieldName) {
+    if (typeof value === 'bigint') {
+      if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+        throw new Error(`无效的元数据字段: ${fieldName}`);
+      }
+      return Number(value);
+    }
+    const num = Number(value);
+    if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0 || !Number.isSafeInteger(num)) {
+      throw new Error(`无效的元数据字段: ${fieldName}`);
+    }
+    return num;
+  }
+
+  async function derivePortableKey(password, saltBytes, usages) {
+    if (typeof password !== 'string' || password.length === 0) {
+      throw new Error('备份密码不能为空');
+    }
+    if (!(saltBytes instanceof Uint8Array) || saltBytes.length !== PORTABLE_SALT_LEN) {
+      throw new Error('无效的备份盐值长度');
+    }
+    const enc = new TextEncoder();
+    const baseKey = await crypto.subtle.importKey(
+      'raw',
+      enc.encode(password),
+      'PBKDF2',
+      false,
+      ['deriveKey']
+    );
+    return crypto.subtle.deriveKey(
+      {
+        name: 'PBKDF2',
+        salt: saltBytes,
+        iterations: PORTABLE_PBKDF2_ITERATIONS,
+        hash: 'SHA-256'
+      },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      usages
+    );
+  }
+
+  function buildAndroidMrv1Header(chunkSize, plaintextLength, baseNonce12) {
+    if (!Number.isInteger(chunkSize) || chunkSize <= 0 || chunkSize > 1024 * 1024) {
+      throw new Error('无效的 Android MRV1 分块大小');
+    }
+    if (!(baseNonce12 instanceof Uint8Array) || baseNonce12.length !== 12) {
+      throw new Error('无效的 Android MRV1 随机数长度');
+    }
+    const header = new Uint8Array(ANDROID_HEADER_SIZE);
+    header.set(MAGIC_V1, 0);
+    const view = new DataView(header.buffer);
+    view.setUint32(4, chunkSize >>> 0, false);
+    writeUint64BE(view, 8, plaintextLength);
+    header.set(baseNonce12, 16);
+    view.setUint32(28, 1, false);
+    return header;
+  }
+
+  function buildMrv2Header(chunkSize, plaintextLength, baseNonce8) {
+    if (!Number.isInteger(chunkSize) || chunkSize <= 0 || chunkSize > 1024 * 1024) {
+      throw new Error('无效的 MRV2 分块大小');
+    }
+    if (!(baseNonce8 instanceof Uint8Array) || baseNonce8.length !== 8) {
+      throw new Error('无效的 MRV2 随机数长度');
+    }
+    const header = new Uint8Array(HEADER_SIZE);
+    header.set(MAGIC_V2, 0);
+    const view = new DataView(header.buffer);
+    view.setUint32(4, chunkSize >>> 0, false);
+    writeUint64BE(view, 8, plaintextLength);
+    header.set(baseNonce8, 16);
+    return header;
+  }
+
+  function calcAndroidMrv1EncryptedSize(plaintextLength, chunkSize) {
+    if (plaintextLength === 0) return ANDROID_HEADER_SIZE;
+    const totalChunks = Math.ceil(plaintextLength / chunkSize);
+    const total = ANDROID_HEADER_SIZE + plaintextLength + totalChunks * GCM_TAG_LEN;
+    if (!Number.isSafeInteger(total)) {
+      throw new Error('加密分段长度溢出');
+    }
+    return total;
+  }
+
+  function encodePortableMetadata(meta, originalSize) {
+    if (!meta || typeof meta !== 'object') {
+      throw new Error('无效的备份元数据');
+    }
+    const enc = new TextEncoder();
+    const titleBytes = enc.encode(meta.title == null ? '' : String(meta.title));
+    if (!meta.title?.trim() || /[\x00-\x1f\x7f]/.test(meta.title) || titleBytes.length > PORTABLE_MAX_TITLE_BYTES) {
+      throw new Error('备份标题超过 1024 字节限制');
+    }
+    const mediaTypeBytes = enc.encode(meta.mediaType == null ? '' : String(meta.mediaType));
+    if (!['PDF','WORD','PPT','TEXT','EPUB','VIDEO','IMAGE','AUDIO','COMIC'].includes(meta.mediaType)) {
+      throw new Error('媒体类型长度超出限制');
+    }
+    const safeOriginalSize = normalizeUint64(originalSize, 'originalSize');
+    if (safeOriginalSize > PORTABLE_MAX_PLAINTEXT_SIZE) {
+      throw new Error('文件超过 512 MiB 便携备份上限');
+    }
+    const rawProgress = meta.progress == null ? 0 : Number(meta.progress);
+    if (!Number.isFinite(rawProgress)) {
+      throw new Error('无效的阅读进度');
+    }
+    const progress = Math.min(1, Math.max(0, rawProgress === 0 ? 0 : rawProgress));
+    const lastPosition = normalizeUint64(meta.lastPosition ?? 0, 'lastPosition');
+    const totalUnits = normalizeUint64(meta.totalUnits ?? 0, 'totalUnits');
+
+    const totalLen = PORTABLE_META_MIN_LEN + titleBytes.length + mediaTypeBytes.length;
+    const out = new Uint8Array(totalLen);
+    const view = new DataView(out.buffer);
+    let pos = 0;
+
+    view.setUint16(pos, titleBytes.length, false);
+    pos += 2;
+    out.set(titleBytes, pos);
+    pos += titleBytes.length;
+
+    view.setUint16(pos, mediaTypeBytes.length, false);
+    pos += 2;
+    out.set(mediaTypeBytes, pos);
+    pos += mediaTypeBytes.length;
+
+    writeUint64BE(view, pos, safeOriginalSize);
+    pos += 8;
+    view.setFloat32(pos, progress, false);
+    pos += 4;
+    writeUint64BE(view, pos, lastPosition);
+    pos += 8;
+    writeUint64BE(view, pos, totalUnits);
+
+    return out;
+  }
+
+  function decodePortableMetadata(bytes) {
+    if (!(bytes instanceof Uint8Array) || bytes.length < PORTABLE_META_MIN_LEN || bytes.length > PORTABLE_META_MAX_LEN) {
+      throw new Error('备份元数据长度无效');
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const dec = new TextDecoder('utf-8', { fatal: true });
+    let pos = 0;
+
+    const titleLen = view.getUint16(pos, false);
+    pos += 2;
+    if (titleLen > PORTABLE_MAX_TITLE_BYTES || pos + titleLen + 2 > bytes.length) {
+      throw new Error('备份元数据标题长度无效');
+    }
+    let title;
+    try {
+      title = dec.decode(bytes.subarray(pos, pos + titleLen));
+    } catch {
+      throw new Error('备份元数据标题 UTF-8 编码无效');
+    }
+    pos += titleLen;
+
+    const mediaTypeLen = view.getUint16(pos, false);
+    pos += 2;
+    if (pos + mediaTypeLen + 28 !== bytes.length) {
+      throw new Error('备份元数据存在截断或多余尾部数据');
+    }
+    let mediaType;
+    try {
+      mediaType = dec.decode(bytes.subarray(pos, pos + mediaTypeLen));
+    } catch {
+      throw new Error('备份元数据媒体类型 UTF-8 编码无效');
+    }
+    pos += mediaTypeLen;
+
+    const originalSize = readUint64BE(view, pos);
+    pos += 8;
+    if (originalSize > PORTABLE_MAX_PLAINTEXT_SIZE) {
+      throw new Error('备份元数据原文件大小超过 512 MiB 上限');
+    }
+    const progress = view.getFloat32(pos, false);
+    pos += 4;
+    if (!Number.isFinite(progress) || progress < 0 || progress > 1) {
+      throw new Error('备份元数据阅读进度无效');
+    }
+    const lastPosition = readUint64BE(view, pos);
+    pos += 8;
+    const totalUnits = readUint64BE(view, pos);
+
+    return { title, mediaType, originalSize, progress, lastPosition, totalUnits };
+  }
+
+  async function encryptAndroidMrv1Bytes(plainBytes, key, chunkSize, checkActive) {
+    assertActive(checkActive);
+    const baseNonce = randomBytes(12);
+    const header = buildAndroidMrv1Header(chunkSize, plainBytes.byteLength, baseNonce);
+    const parts = [header];
+    let totalLen = header.byteLength;
+
+    if (plainBytes.byteLength > 0) {
+      const totalChunks = Math.ceil(plainBytes.byteLength / chunkSize);
+      for (let i = 0; i < totalChunks; i++) {
+        assertActive(checkActive);
+        const start = i * chunkSize;
+        const end = Math.min(start + chunkSize, plainBytes.byteLength);
+        const iv = buildChunkIv(baseNonce, i);
+        const encBuf = await crypto.subtle.encrypt(
+          { name: 'AES-GCM', iv, additionalData: header },
+          key,
+          plainBytes.subarray(start, end)
+        );
+        const encBytes = new Uint8Array(encBuf);
+        parts.push(encBytes);
+        totalLen += encBytes.byteLength;
+      }
+    }
+
+    return { parts, totalLen, baseNonce };
+  }
+
+  async function exportPortable(url, key, password, meta, checkActive) {
+    assertActive(checkActive);
+    if (!key) throw new Error('缺少本机加密密钥');
+    if (typeof password !== 'string' || password.length === 0) {
+      throw new Error('备份密码不能为空');
+    }
+
+    const srcHdr = await fetchHeader(url);
+    assertActive(checkActive);
+    if (!srcHdr.plaintextLength || srcHdr.plaintextLength > PORTABLE_MAX_PLAINTEXT_SIZE) {
+      throw new Error('文件超过 512 MiB 便携备份上限');
+    }
+
+    const metaPlain = encodePortableMetadata(meta, srcHdr.plaintextLength);
+    let encMeta;
+    let portableKey;
+    const salt = randomBytes(PORTABLE_SALT_LEN);
+
+    try {
+      portableKey = await derivePortableKey(password, salt, ['encrypt']);
+      assertActive(checkActive);
+      encMeta = await encryptAndroidMrv1Bytes(metaPlain, portableKey, DEFAULT_CHUNK_SIZE, checkActive);
+    } finally {
+      metaPlain.fill(0);
+    }
+
+    if (encMeta.totalLen > 0xffffffff) {
+      throw new Error('加密元数据长度超出限制');
+    }
+
+    const prefixHeader = new Uint8Array(PORTABLE_HEADER_SIZE);
+    prefixHeader.set(MAGIC_MRB1, 0);
+    prefixHeader.set(salt, 4);
+    new DataView(prefixHeader.buffer).setUint32(20, encMeta.totalLen >>> 0, false);
+
+    let contentNonce = randomBytes(12);
+    while (contentNonce.every((b, i) => b === encMeta.baseNonce[i])) {
+      contentNonce = randomBytes(12);
+    }
+
+    const contentChunkSize = srcHdr.chunkSize;
+    const contentHeader = buildAndroidMrv1Header(contentChunkSize, srcHdr.plaintextLength, contentNonce);
+    const parts = [prefixHeader, ...encMeta.parts, contentHeader];
+
+    let writtenBytes = 0;
+    let contentChunkIndex = 0;
+    const expectedChunks = srcHdr.plaintextLength === 0
+      ? 0
+      : Math.ceil(srcHdr.plaintextLength / contentChunkSize);
+
+    const streamHdr = await decryptChunkedToCallback(url, key, async (plain, offset, totalLength) => {
+      try {
+        assertActive(checkActive);
+        if (totalLength !== srcHdr.plaintextLength) {
+          throw new Error('源加密文件长度发生变化');
+        }
+        if (srcHdr.plaintextLength === 0) {
+          if (plain.byteLength !== 0 || offset !== 0) {
+            throw new Error('空文件解密分块异常');
+          }
+          return;
+        }
+        if (offset !== writtenBytes) {
+          throw new Error('加密流分块偏移异常');
+        }
+        const expectedPlain = contentChunkIndex === expectedChunks - 1
+          ? srcHdr.plaintextLength - contentChunkIndex * contentChunkSize
+          : contentChunkSize;
+        if (plain.byteLength !== expectedPlain) {
+          throw new Error('加密流分块长度异常');
+        }
+        const iv = buildChunkIv(contentNonce, contentChunkIndex);
+        const encBuf = await crypto.subtle.encrypt(
+          { name: 'AES-GCM', iv, additionalData: contentHeader },
+          portableKey,
+          plain
+        );
+        parts.push(new Uint8Array(encBuf));
+        writtenBytes += plain.byteLength;
+        contentChunkIndex++;
+      } finally {
+        plain.fill(0);
+      }
+    });
+
+    assertActive(checkActive);
+    if (
+      streamHdr.plaintextLength !== srcHdr.plaintextLength ||
+      streamHdr.chunkSize !== srcHdr.chunkSize ||
+      writtenBytes !== srcHdr.plaintextLength ||
+      contentChunkIndex !== expectedChunks
+    ) {
+      throw new Error('源加密文件不完整');
+    }
+
+    return new Blob(parts, { type: 'application/octet-stream' });
+  }
+
+  async function restorePortable(file, key, password, checkActive) {
+    assertActive(checkActive);
+    if (!key) throw new Error('缺少本机加密密钥');
+    if (typeof password !== 'string' || password.length === 0) {
+      throw new Error('备份密码不能为空');
+    }
+
+    const source = (typeof Blob !== 'undefined' && file instanceof Blob)
+      ? file
+      : (file instanceof ArrayBuffer || ArrayBuffer.isView(file))
+        ? new Blob([file])
+        : file;
+    if (!source || typeof source.size !== 'number' || typeof source.slice !== 'function') {
+      throw new Error('无效的备份文件');
+    }
+
+    const fileSize = source.size;
+    if (fileSize === 0) {
+      throw new Error('备份文件为空');
+    }
+    if (fileSize < PORTABLE_HEADER_SIZE) {
+      throw new Error('备份文件头部被截断');
+    }
+    if (fileSize > PORTABLE_MAX_FILE_SIZE) {
+      throw new Error('备份文件超过 512 MiB 上限');
+    }
+
+    const prefix = new Uint8Array(await source.slice(0, PORTABLE_HEADER_SIZE).arrayBuffer());
+    if (prefix.length !== PORTABLE_HEADER_SIZE) {
+      throw new Error('备份文件头部读取不完整');
+    }
+    if (!MAGIC_MRB1.every((b, i) => prefix[i] === b)) {
+      throw new Error('文件不是有效的 MRB1 便携备份格式');
+    }
+
+    const salt = prefix.slice(4, 20);
+    const encryptedMetaLen = new DataView(prefix.buffer, prefix.byteOffset, prefix.byteLength).getUint32(20, false);
+    if (encryptedMetaLen < ANDROID_HEADER_SIZE + PORTABLE_META_MIN_LEN + GCM_TAG_LEN) {
+      throw new Error('备份元数据段长度无效');
+    }
+    if (encryptedMetaLen > PORTABLE_META_MAX_ENC_LEN) {
+      throw new Error('备份元数据段超出长度限制');
+    }
+    const contentOffset = PORTABLE_HEADER_SIZE + encryptedMetaLen;
+    if (contentOffset > fileSize) {
+      throw new Error('备份文件元数据段被截断');
+    }
+    if (contentOffset + ANDROID_HEADER_SIZE > fileSize) {
+      throw new Error('备份文件内容段头部被截断');
+    }
+
+    const metaHdrBytes = new Uint8Array(
+      await source.slice(PORTABLE_HEADER_SIZE, PORTABLE_HEADER_SIZE + ANDROID_HEADER_SIZE).arrayBuffer()
+    );
+    const metaHdr = parseHeader(metaHdrBytes, true);
+    if (!metaHdr.usesHeaderAad) {
+      throw new Error('备份元数据段缺少 MRV1 头部认证标志');
+    }
+    if (metaHdr.plaintextLength < PORTABLE_META_MIN_LEN || metaHdr.plaintextLength > PORTABLE_META_MAX_LEN) {
+      throw new Error('备份元数据明文长度无效');
+    }
+    const expectedMetaEncLen = calcAndroidMrv1EncryptedSize(metaHdr.plaintextLength, metaHdr.chunkSize);
+    if (expectedMetaEncLen !== encryptedMetaLen) {
+      throw new Error('备份元数据段存在截断或多余数据');
+    }
+
+    const contentHdrBytes = new Uint8Array(
+      await source.slice(contentOffset, contentOffset + ANDROID_HEADER_SIZE).arrayBuffer()
+    );
+    const contentHdr = parseHeader(contentHdrBytes, true);
+    if (!contentHdr.usesHeaderAad) {
+      throw new Error('备份内容段缺少 MRV1 头部认证标志');
+    }
+    if (!contentHdr.plaintextLength || contentHdr.chunkSize < 4096 || contentHdr.plaintextLength > PORTABLE_MAX_PLAINTEXT_SIZE) {
+      throw new Error('备份文件内容超过 512 MiB 上限');
+    }
+    if (metaHdr.baseNonce.every((b, i) => b === contentHdr.baseNonce[i])) {
+      throw new Error('备份分段随机数重复');
+    }
+    const expectedContentEncLen = calcAndroidMrv1EncryptedSize(contentHdr.plaintextLength, contentHdr.chunkSize);
+    const actualContentEncLen = fileSize - contentOffset;
+    if (actualContentEncLen < expectedContentEncLen) {
+      throw new Error('备份文件内容被截断');
+    }
+    if (actualContentEncLen > expectedContentEncLen) {
+      throw new Error('备份文件包含多余尾部垃圾数据');
+    }
+
+    assertActive(checkActive);
+    const portableKey = await derivePortableKey(password, salt, ['decrypt']);
+    assertActive(checkActive);
+
+    const metaPlain = new Uint8Array(metaHdr.plaintextLength);
+    let meta;
+    try {
+      const metaChunks = Math.ceil(metaHdr.plaintextLength / metaHdr.chunkSize);
+      let metaReadPos = PORTABLE_HEADER_SIZE + ANDROID_HEADER_SIZE;
+      let metaWritePos = 0;
+
+      for (let i = 0; i < metaChunks; i++) {
+        assertActive(checkActive);
+        const expectedPlain = i === metaChunks - 1
+          ? metaHdr.plaintextLength - i * metaHdr.chunkSize
+          : metaHdr.chunkSize;
+        const encLen = expectedPlain + GCM_TAG_LEN;
+        const encSlice = await source.slice(metaReadPos, metaReadPos + encLen).arrayBuffer();
+        if (encSlice.byteLength !== encLen) {
+          throw new Error('备份元数据段被截断');
+        }
+        metaReadPos += encLen;
+        const iv = buildChunkIv(metaHdr.baseNonce, i);
+        let plainBuf;
+        try {
+          plainBuf = await crypto.subtle.decrypt(
+            { name: 'AES-GCM', iv, additionalData: metaHdr.rawHeader },
+            portableKey,
+            encSlice
+          );
+        } catch {
+          throw new Error('备份密码错误或元数据已损坏');
+        }
+        if (plainBuf.byteLength !== expectedPlain) {
+          new Uint8Array(plainBuf).fill(0);
+          throw new Error('备份元数据分块长度异常');
+        }
+        metaPlain.set(new Uint8Array(plainBuf), metaWritePos);
+        new Uint8Array(plainBuf).fill(0);
+        metaWritePos += expectedPlain;
+      }
+
+      if (metaReadPos !== contentOffset || metaWritePos !== metaHdr.plaintextLength) {
+        throw new Error('备份元数据段不完整');
+      }
+      meta = decodePortableMetadata(metaPlain);
+    } finally {
+      metaPlain.fill(0);
+    }
+
+    if (meta.originalSize !== contentHdr.plaintextLength) {
+      throw new Error('备份元数据原文件大小与内容长度不一致');
+    }
+
+    const mrv2Nonce = randomBytes(8);
+    const mrv2Header = buildMrv2Header(contentHdr.chunkSize, contentHdr.plaintextLength, mrv2Nonce);
+    const outParts = [mrv2Header];
+
+    {
+      const totalChunks = Math.ceil(contentHdr.plaintextLength / contentHdr.chunkSize);
+      let readPos = contentOffset + ANDROID_HEADER_SIZE;
+
+      for (let i = 0; i < totalChunks; i++) {
+        assertActive(checkActive);
+        const expectedPlain = i === totalChunks - 1
+          ? contentHdr.plaintextLength - i * contentHdr.chunkSize
+          : contentHdr.chunkSize;
+        const encLen = expectedPlain + GCM_TAG_LEN;
+        const encSlice = await source.slice(readPos, readPos + encLen).arrayBuffer();
+        if (encSlice.byteLength !== encLen) {
+          throw new Error('备份文件内容被截断');
+        }
+        readPos += encLen;
+
+        const srcIv = buildChunkIv(contentHdr.baseNonce, i);
+        let plainBuf;
+        try {
+          plainBuf = await crypto.subtle.decrypt(
+            { name: 'AES-GCM', iv: srcIv, additionalData: contentHdr.rawHeader },
+            portableKey,
+            encSlice
+          );
+        } catch {
+          throw new Error('备份密码错误或文件内容已损坏');
+        }
+
+        try {
+          if (plainBuf.byteLength !== expectedPlain) {
+            throw new Error('备份内容分块长度异常');
+          }
+          assertActive(checkActive);
+          const dstIv = buildChunkIv(mrv2Nonce, i);
+          const dstEncBuf = await crypto.subtle.encrypt(
+            { name: 'AES-GCM', iv: dstIv, additionalData: mrv2Header },
+            key,
+            plainBuf
+          );
+          outParts.push(new Uint8Array(dstEncBuf));
+        } finally {
+          new Uint8Array(plainBuf).fill(0);
+        }
+      }
+
+      if (readPos !== fileSize) {
+        throw new Error('备份文件存在未读取的尾部数据');
+      }
+    }
+
+    assertActive(checkActive);
+    return {
+      blob: new Blob(outParts, { type: 'application/octet-stream' }),
+      meta
+    };
+  }
+
   return {
+    exportPortable,
+    restorePortable,
     HEADER_SIZE,
     GCM_TAG_LEN,
     DEFAULT_CHUNK_SIZE,
