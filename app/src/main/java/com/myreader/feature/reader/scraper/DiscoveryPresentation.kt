@@ -246,10 +246,15 @@ internal fun OnlineTrackingStrip(
     onResume: (OnlineReadingRecord) -> Unit,
     onRemove: (OnlineReadingRecord) -> Unit
 ) {
+    var onlyUpdated by remember(lang) { mutableStateOf(false) }
+    val updated = remember(records, updates, lang) {
+        records.filter { it.isFavorite && (updates[OnlineChapterCache.updateKey(it.key, lang)]?.pending ?: 0) > 0 }
+    }
+    val visibleRecords = if (onlyUpdated) updated else records
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = "追更书架 / 最近在看 (${records.size})",
+                text = "追更书架 / 最近在看 (${visibleRecords.size})",
                 modifier = Modifier.weight(1f),
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
@@ -261,8 +266,13 @@ internal fun OnlineTrackingStrip(
                 }
             }
         }
+        if (records.any { it.isFavorite }) {
+            FilterChip(selected = onlyUpdated, onClick = { onlyUpdated = !onlyUpdated },
+                label = { Text("只看有更新 · ${updated.size}") })
+            if (onlyUpdated && updated.isEmpty()) Text("上次检查未发现新章", style = MaterialTheme.typography.bodySmall)
+        }
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(records, key = { it.key }) { rec ->
+            items(visibleRecords, key = { it.key }) { rec ->
                 Surface(
                     onClick = { onResume(rec) },
                     shape = RoundedCornerShape(14.dp),

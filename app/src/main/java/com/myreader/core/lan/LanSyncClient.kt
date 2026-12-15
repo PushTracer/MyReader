@@ -98,6 +98,8 @@ class LanSyncClient(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val discovery = LanServiceDiscovery(context)
     private val fingerprints = LanFingerprints()
+    internal val positionRecovery = LanProgressRecovery.shared(context)
+    internal suspend fun restoreSyncedPosition(id: String): Boolean = positionRecovery.restore(database, id)
     private val libraryState = stats?.let { LanLibraryStateStore(context, database, it) }
     internal var metadataSyncStore: LanMetadataStore? = null
     private val syncLock = Mutex()
@@ -1294,7 +1296,7 @@ class LanSyncClient(
                         remote.lastPosition, remote.totalUnits, remote.progress, remote.lastOpenedAt,
                         remote.contentFingerprint, missingLocally.toList(),
                         remote.folderTag.takeUnless { useMetadata }, preferFurthest
-                    ))
+                    ), positionRecovery::record)
                     pulled++
                 }
                 if (order < 0 || missingOnHost.isNotEmpty() || !remoteFolderWins && folderDifferent) {

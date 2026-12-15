@@ -380,6 +380,24 @@ def check_ui(base, index):
         assert find("#smart-shelf").input_value() == "all"
         assert find('[data-cat="NOVEL"]').get_attribute("aria-pressed") == "true"
         print("SMART_SHELF_UI_OK")
+
+        path = index.primary_dir / "测试同步位置.txt"
+        path.write_text("Synthetic progress fixture", encoding="utf-8")
+        progress_item = next(item for item in index.rescan() if item["title"] == "测试同步位置")
+        timestamp = max(progress_item["createdAt"], progress_item["lastOpenedAt"]) + 1
+        index.update_progress({"itemId": progress_item["id"], "lastPosition": 20, "totalUnits": 100,
+                               "progress": 0.2, "lastOpenedAt": timestamp})
+        index.update_progress({"itemId": progress_item["id"], "lastPosition": 55, "totalUnits": 100,
+                               "progress": 0.55, "lastOpenedAt": timestamp + 1}, peer="fixture-peer")
+        click("#btn-repo-connect")
+        click("[data-sync-settings]")
+        row = find("[data-position-undo] .list-row").filter(has_text="测试同步位置")
+        row.get_by_text("同步前 20%", exact=False).wait_for()
+        row.get_by_role("button", name="还原同步前位置").click()
+        page.get_by_text("已恢复本机位置。下次同步仍按当前规则处理。", exact=True).wait_for()
+        assert index._items_by_id[progress_item["id"]]["lastPosition"] == 20
+        click("#modal-close-btn")
+        print("SYNC_POSITION_UNDO_UI_OK")
         assert not errors, errors
         browser.close()
         print("DESKTOP_UI_OK")

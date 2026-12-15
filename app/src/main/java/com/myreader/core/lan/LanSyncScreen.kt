@@ -1,5 +1,8 @@
 package com.myreader.core.lan
 
+import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -247,6 +250,9 @@ internal fun LanSyncScreen(
         }
     }
     var preferFurthest by remember { mutableStateOf(client.preferFurthestProgress) }
+    val recoverablePositions by client.positionRecovery.receipts.collectAsState()
+    var showPositionRecovery by remember { mutableStateOf(false) }
+    var recoveringPosition by remember { mutableStateOf(false) }
 
     val displayedCatalog = remember(remoteCatalog, filterType) {
         if (filterType == null) remoteCatalog
@@ -552,6 +558,35 @@ internal fun LanSyncScreen(
                                         client.preferFurthestProgress = preferFurthest
                                     }
                                 ) { Text(if (preferFurthest) "同步较远进度" else "同步最新进度") }
+                            }
+                            if (recoverablePositions.isNotEmpty()) {
+                                TextButton(onClick = { showPositionRecovery = true }) { Text("查看与恢复同步前位置") }
+                            }
+                            if (showPositionRecovery) {
+                                AlertDialog(onDismissRequest = { if (!recoveringPosition) showPositionRecovery = false },
+                                    title = { Text("同步前的阅读位置") },
+                                    text = {
+                                        Column(Modifier.verticalScroll(rememberScrollState()),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text("仅在文件和位置仍一致时恢复。之后的同步仍沿用当前规则。",
+                                                style = MaterialTheme.typography.bodySmall)
+                                            recoverablePositions.forEach { receipt ->
+                                                TextButton(enabled = !recoveringPosition, onClick = {
+                                                    recoveringPosition = true
+                                                    scope.launch {
+                                                        statusText = if (client.restoreSyncedPosition(receipt.id))
+                                                            "已恢复同步前的位置" else "之后的位置或文件已变化，未覆盖当前记录"
+                                                        recoveringPosition = false
+                                                        showPositionRecovery = false
+                                                    }
+                                                }) {
+                                                    Text("${receipt.title} · ${(receipt.before.percent * 100).toInt()}% → ${(receipt.after.percent * 100).toInt()}%")
+                                                }
+                                            }
+                                        }
+                                    },
+                                    confirmButton = { TextButton(onClick = { showPositionRecovery = false },
+                                        enabled = !recoveringPosition) { Text("关闭") } })
                             }
                             val lastConflict = client.lastSyncConflict
                             if (lastConflict.isNotBlank()) {

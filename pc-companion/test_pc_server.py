@@ -1518,7 +1518,10 @@ class DesktopApiTests(HttpTests):
                     self.assertEqual((1, 1), (record["availableChapters"], record["uncachedChapters"]))
                     task("cache")
                     chapters.append({"title": "Chapter 2", "url": book_url + "/two"})
+                    task("check")
+                    self.assertEqual(1, next(item for item in self.index.online_reads() if item["key"] == read["key"])["recentUpdates"])
                     task("cache")
+                    self.assertEqual(0, next(item for item in self.index.online_reads() if item["key"] == read["key"])["recentUpdates"])
                     task("cache")
                 self.assertEqual([chapter["url"] for chapter in chapters], cached)
                 route = "/api/novel/offline?" + myreader_pc_server.urllib.parse.urlencode({"key": read["key"]})
@@ -1597,6 +1600,33 @@ class DesktopApiTests(HttpTests):
         self.assertNotIn("history", read)
         self.assertEqual(200, self.request("DELETE", route + "?" + query)[0])
         self.json_request("GET", history, expected=404)
+
+    def test_sync_position_undo_does_not_overwrite_more_recent_reading(self):
+        path = self.root / "LAN position fixture.txt"
+        path.write_text("Synthetic text", encoding="utf-8")
+        item, = self.index.rescan()
+        now = myreader_pc_server.now_ms() + 100
+
+        def position(value, stamp, peer=None):
+            self.assertTrue(self.index.update_progress({
+                "itemId": item["id"], "lastPosition": value, "totalUnits": 100,
+                "progress": value / 100, "lastOpenedAt": now + stamp,
+            }, peer=peer))
+
+        position(25, 1)
+        position(60, 2, peer="fixture-device")
+        first, = self.json_request("GET", "/api/lan/conflicts")["restore"]
+        self.assertEqual((0.25, 0.6, True), (first["before"], first["after"], first["canRestore"]))
+        position(75, 3)
+        self.post("/api/lan/restore-position", {"id": first["id"]}, expected=409)
+        self.assertEqual(75, self.index._items_by_id[item["id"]]["lastPosition"])
+        position(88, 4, peer="fixture-device")
+        latest, = self.json_request("GET", "/api/lan/conflicts")["restore"]
+        self.assertNotEqual(first["id"], latest["id"])
+        self.assertTrue(self.post("/api/lan/restore-position", {"id": latest["id"]})["restored"])
+        self.assertEqual(75, self.index._items_by_id[item["id"]]["lastPosition"])
+        self.assertEqual([], self.json_request("GET", "/api/lan/conflicts")["restore"])
+        self.assertEqual("Synthetic text", path.read_text("utf-8"))
 
     def test_hide_covers_setting_defaults_and_persists_across_restart(self):
         route = "/api/settings"
@@ -2020,7 +2050,7 @@ class DesktopApiTests(HttpTests):
 
     def test_wikisource_classics_search_catalog_text_and_save(self):
         source = {"sourceId": "builtin_novel_wikisource_zh"}
-        self.assertEqual("5.2.0-pc", self.json_request("GET", "/api/info")["version"])
+        self.assertEqual("5.2.1-pc", self.json_request("GET", "/api/info")["version"])
         with patch.object(pc_engines, "_public_fetch") as fetch:
             for simplified, traditional, page in (
                 ("水浒传", "水滸傳", "水滸傳_(120回本)"), ("红楼梦", "紅樓夢", "紅樓夢"),

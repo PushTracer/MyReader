@@ -148,7 +148,7 @@ from pc_companion.vault import ApiError, PcVault, RequestBody
 from pc_companion.profile import PREVIEW_BUILD
 
 
-PC_VERSION = "5.2.0-preview.1-pc" if PREVIEW_BUILD else "5.2.0-pc"
+PC_VERSION = "5.2.1-preview.1-pc" if PREVIEW_BUILD else "5.2.1-pc"
 STATIC_DIR = (Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static").resolve()
 
 
@@ -1023,7 +1023,55 @@ class PcLibraryIndex(NotesMixin):
             self.apply_item_metadata(here["id"], {"metadataUpdatedAt": stamp, **({} if use_local else remote_fields)})
         return True
 
-    def update_progress(self, update: dict, *, peer=None) -> bool:
+    _UNDO_SCOPE = "lan_position_undo"
+
+    def _file_generation(self, item_id):
+        path = self._indexed_path(item_id)
+        if path is None:
+            return None
+        with suppress(OSError):
+            info = path.stat()
+            return [str(path), info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino]
+        return None
+
+    def _progress_anchor(self, item):
+        return {key: item[key] for key in self.PROGRESS_FIELDS}
+
+    def lan_position_undo(self):
+        with self._lock:
+            events = self._store.settings(scope=self._UNDO_SCOPE)
+            attempts = sorted(events.values(), key=lambda entry: entry.get("savedAt", 0), reverse=True)
+            result = []
+            for entry in attempts[:24]:
+                item = self._items_by_id.get(entry["itemId"])
+                if not item:
+                    continue
+                result.append({"id": entry["id"], "title": item["title"], "before": entry["before"]["progress"],
+                               "after": entry["after"]["progress"], "savedAt": entry["savedAt"],
+                               "canRestore": self._progress_anchor(item) == entry["after"] and
+                                             self._file_generation(item["id"]) == entry["generation"]})
+            return result
+
+    def restore_lan_position(self, receipt):
+        if not isinstance(receipt, str) or not re.fullmatch(r"[0-9a-f]{32}", receipt):
+            raise ValueError("Invalid position receipt")
+        with self._lock:
+            record = next((entry for entry in self._store.settings(scope=self._UNDO_SCOPE).values()
+                           if entry["id"] == receipt), None)
+            if not record:
+                raise ApiError(404, "这条还原记录已失效")
+            item_id = record["itemId"]
+            item = self._items_by_id.get(item_id)
+            if (not item or self._progress_anchor(item) != record["after"]
+                    or self._file_generation(item_id) != record["generation"]):
+                raise ApiError(409, "此后阅读位置或文件已更新，未覆盖当前记录")
+            restored = dict(record["before"], itemId=item_id, lastOpenedAt=max(now_ms(), item["lastOpenedAt"] + 1))
+            if not self.update_progress(restored):
+                raise ApiError(409, "阅读位置已变化，未覆盖当前记录")
+            self._store.execute("DELETE FROM settings WHERE scope=? AND key=?", (self._UNDO_SCOPE, item_id))
+            return {"restored": True, "itemId": item_id}
+
+    def update_progress(self, update: dict, *, peer=None, remember_peer_overwrite=False) -> bool:
         with self._lock:
             item_id = update.get("itemId", "")
             target = self._items_by_id.get(item_id)
@@ -1068,7 +1116,20 @@ class PcLibraryIndex(NotesMixin):
             if changed_meta:
                 self.apply_item_metadata(item_id, metadata | {"metadataUpdatedAt": self._metadata_clock(item_id)})
             if newer:
-                self._store.update_item(item_id, fields)
+                with self._store.transaction():
+                    if (peer or remember_peer_overwrite) and target.get("_hasProgress") and (
+                        any(fields[key] != target[key] for key in ("lastPosition", "totalUnits", "progress"))
+                    ):
+                        generation = self._file_generation(item_id)
+                        if generation:
+                            undo = {"itemId": item_id, "id": uuid.uuid4().hex, "before": self._progress_anchor(target),
+                                    "after": fields.copy(), "generation": generation, "savedAt": now_ms()}
+                            self._store.execute("DELETE FROM settings WHERE scope=? AND key=?", (self._UNDO_SCOPE, item_id))
+                            self._store.set_settings({item_id: undo}, scope=self._UNDO_SCOPE)
+                            self._store.execute("DELETE FROM settings WHERE scope=? AND rowid NOT IN "
+                                                "(SELECT rowid FROM settings WHERE scope=? ORDER BY rowid DESC LIMIT 24)",
+                                                (self._UNDO_SCOPE, self._UNDO_SCOPE))
+                    self._store.update_item(item_id, fields)
                 target.update(fields)
                 target["_hasProgress"] = True
                 self._progress_version += 1
@@ -1502,7 +1563,8 @@ class PcLibraryIndex(NotesMixin):
                         if not use_local:
                             stamp = peer_time if peer_time > local_time else local_time + 1
                             update = {key: there[key] for key in (*self.PROGRESS_FIELDS, "contentFingerprint") if key in there}
-                            pulled += self.update_progress(dict(update, itemId=here["id"], lastOpenedAt=stamp))
+                            pulled += self.update_progress(dict(update, itemId=here["id"], lastOpenedAt=stamp),
+                                                           remember_peer_overwrite=True)
                     if use_local:
                         stamp = local_time if local_time > peer_time else peer_time + 1
                         message = {key: here[key] for key in ("title", "mediaType", "fileSizeBytes",
@@ -1936,6 +1998,7 @@ class PcLibraryIndex(NotesMixin):
         return {**item, "checkedAt": checked.get("checkedAt", 0),
                 "availableChapters": checked.get("available", 0),
                 "uncachedChapters": checked.get("uncached", 0),
+                "recentUpdates": len(checked.get("newChapterUrls", [])),
                 "checkError": checked.get("error", "")}
 
     OFFLINE_BATCH_CHAPTERS = 12
@@ -2092,7 +2155,14 @@ class PcLibraryIndex(NotesMixin):
                 missing = [chapter for chapter in chapters if chapter["url"] not in cached]
                 # Maintain catalog order even when chapters are backfilled after a removal.
                 order = {chapter["url"]: i for i, chapter in enumerate(chapters)}
-                checked.update(available=len(chapters), uncached=len(missing), chapterOrder=order)
+                prior_order = previous.get("chapterOrder", {})
+                pending_updates = set(previous.get("newChapterUrls", ())) if lang == previous.get("catalogLanguage") else set()
+                last_known = max((idx for url, idx in order.items() if url in prior_order), default=-1)
+                if last_known >= 0 and lang == previous.get("catalogLanguage"):
+                    pending_updates.update(url for url, idx in order.items() if idx > last_known and url not in prior_order)
+                new_urls = [url for url in order if url in pending_updates and url not in cached]
+                checked.update(available=len(chapters), uncached=len(missing), chapterOrder=order,
+                               newChapterUrls=new_urls, catalogLanguage=lang)
                 save()
                 if not cache:
                     return {"resultMessage": f"{len(missing)} uncached / {len(chapters)} chapters"}
@@ -2115,7 +2185,8 @@ class PcLibraryIndex(NotesMixin):
                     reporter.update((number - 1) / len(missing), chapter["title"])
                     title = f'{item["title"][:100]} - {chapter["title"][:110]}'
                     next_state = {**checked, "cached": dict(cached), "cachedSizes": dict(checked["cachedSizes"]),
-                                  "uncached": checked["uncached"] - 1}
+                                  "uncached": checked["uncached"] - 1,
+                                  "newChapterUrls": [url for url in checked["newChapterUrls"] if url != chapter["url"]]}
 
                     def remember(chapter_id):
                         next_state["cached"][chapter["url"]] = chapter_id
@@ -2794,7 +2865,7 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                 case ("lan", "peers"):
                     result = {"peers": index.lan.list_peers()}
                 case ("lan", "conflicts"):
-                    result = {"items": index._store.lan_conflicts()}
+                    result = {"items": index._store.lan_conflicts(), "restore": index.lan_position_undo()}
                 case ("lan", "sync-settings"):
                     result = index.lan_sync_settings()
                 case ("lan", "transfers"):
@@ -3218,6 +3289,10 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
 
         def _post_desktop(self, parts):
             match parts:
+                case ("lan", "restore-position"):
+                    if not self._is_loopback_browser():
+                        raise ApiError(403, "请在本机还原阅读位置")
+                    result = index.restore_lan_position(self._json_body().get("id"))
                 case ("library", "rescan"):
                     items = index.rescan()
                     result = {"ok": True, "items": items, "count": len(items)}

@@ -750,6 +750,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         <button class="btn primary" type="submit" disabled>保存设置</button>
       </form>
       <h3>冲突记录</h3><div data-sync-log></div>
+      <h3>同步前的阅读位置</h3><div data-position-undo class="list-table"></div>
       <p class="muted" role="status"></p>`, async modal => {
       const form = modal.querySelector('form');
       const status = modal.querySelector('[role="status"]');
@@ -762,6 +763,30 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
             <span>${esc(kinds[event.kind] || event.kind)} · ${event.chosen === 'desktop' ? '采用电脑记录' : '采用对端记录'}</span>
             <span class="muted">${new Date(Math.max(event.desktopAt, event.peerAt)).toLocaleString()}</span></div>`).join('') ||
             '<p class="muted">暂无冲突记录</p>';
+        const history = modal.querySelector('[data-position-undo]');
+        if (!log.restore?.length) history.textContent = '暂无可恢复的位置';
+        for (const entry of log.restore || []) {
+          const row = document.createElement('div');
+          row.className = 'list-row';
+          const details = document.createElement('span');
+          details.textContent = entry.title + ' · 同步前 ' + percent(entry.before) + '% / 同步后 ' + percent(entry.after) + '%';
+          const undo = document.createElement('button');
+          undo.type = 'button';
+          undo.className = 'btn sm';
+          undo.disabled = !entry.canRestore;
+          undo.textContent = entry.canRestore ? '还原同步前位置' : '此后已更新';
+          undo.onclick = async () => {
+            undo.disabled = true;
+            try {
+              await api('/api/lan/restore-position', { method: 'POST', body: JSON.stringify({ id: entry.id }) });
+              row.remove();
+              status.textContent = '已恢复本机位置。下次同步仍按当前规则处理。';
+              refreshCatalog().catch(() => {});
+            } catch (error) { status.textContent = error.message; }
+          };
+          row.append(details, undo);
+          history.append(row);
+        }
         form.querySelector('button').disabled = false;
       } catch (err) { status.textContent = err.message; }
       form.onsubmit = async event => {
@@ -2459,9 +2484,11 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     });
   }
 
-  function renderOnlineReads(reads, expanded) {
+  function renderOnlineReads(reads, expanded, updateCount) {
     return `<details class="online-reads" ${expanded ? 'open' : ''}>
       <summary><strong>追更书架 / 最近在看</strong><span class="muted">${reads.length} 本</span></summary>
+      <button type="button" class="source-chip" data-action="tracking-updates"
+        aria-pressed="${Boolean(state.novel.trackingUpdatesOnly)}">只看有更新 · ${updateCount}</button>
       ${reads.length ? `<div class="online-reads-strip">${reads.map((book, index) => `
         <article class="online-reads-card">
           ${discoveryCover({ ...book, referer: book.bookUrl })}
@@ -2572,7 +2599,9 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     const sources = ns.sources.filter(s => (s.sourceType ?? 0) === ns.type && s.enabled !== false);
     const resultSources = new Map(ns.results.map(r => [r.sourceId, r.sourceName]));
     const shown = ns.filter ? ns.results.filter(r => r.sourceId === ns.filter) : ns.results;
-    const reads = ns.reads.filter(read => read.sourceType === ns.type);
+    const tracking = ns.reads.filter(read => read.sourceType === ns.type);
+    const recentUpdates = tracking.filter(read => read.isFavorite && !read.checkError && read.recentUpdates > 0);
+    const reads = ns.trackingUpdatesOnly ? recentUpdates : tracking;
     const oldStrip = host.querySelector('.online-reads-strip');
     const readsScroll = restore?.readsScroll ?? oldStrip?.scrollLeft ?? 0;
     const expanded = ns.readsExpanded.has(ns.type);
@@ -2603,7 +2632,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           ${sources.length ? `<span>全源搜索</span>${keywords.map(word => `<button type="button" class="source-chip" data-keyword="${esc(word)}">${esc(word)}</button>`).join('')}` : ''}
         </div>
       </div>
-      ${reads.length ? renderOnlineReads(reads, expanded) : ''}
+      ${tracking.length ? renderOnlineReads(reads, expanded, recentUpdates.length) : ''}
       <div class="discovery-panes ${ns.showDetail ? 'show-detail' : ''} ${!shown.length ? 'no-results' : ''}">
         <section class="discovery-master" aria-labelledby="discovery-results-title">
           <div class="discovery-master-head">
@@ -2701,6 +2730,11 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     host.onclick = e => {
       const button = e.target.closest('button');
       if (!button) return;
+      if (button.dataset.action === 'tracking-updates') {
+        ns.trackingUpdatesOnly = !ns.trackingUpdatesOnly;
+        renderNovelTab();
+        return;
+      }
       if (button.dataset.readAction) {
         const read = reads[Number(button.dataset.readIndex)];
         const action = button.dataset.readAction;
