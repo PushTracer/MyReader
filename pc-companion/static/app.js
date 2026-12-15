@@ -187,7 +187,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       fxColorKey = colorKey;
       fxAccent = getComputedStyle(root).getPropertyValue('--accent').trim() || '#3d5a80';
     }
-    const mode = s.fxMode || 'none';
+    const mode = ['particles', 'aurora'].includes(s.fxMode) ? s.fxMode : 'none';
     if (colorChanged || mode !== activeFxMode) {
       activeFxMode = mode;
       restartFxCanvas(mode);
@@ -206,7 +206,12 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       canvas.height = window.innerHeight;
     };
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    if (mode === 'none' || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (mode === 'none') return;
+    const motion = matchMedia('(prefers-reduced-motion: reduce)');
+    const reader = $('#reader-overlay');
+    const online = $('#online-reader');
+    const paused = () => document.hidden || motion.matches || online?.open ||
+      (reader && !reader.classList.contains('hidden'));
     resize();
 
     let fxParticles = [];
@@ -224,11 +229,14 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     let t = 0;
     let raf = 0;
     let resizeTimer;
+    let lastFrame = 0;
     const scheduleFrame = () => {
-      if (!document.hidden && !raf) raf = requestAnimationFrame(frame);
+      if (!paused() && !raf) raf = requestAnimationFrame(frame);
     };
     const visibilityChanged = () => {
-      if (document.hidden) {
+      if (paused()) {
+        lastFrame = 0;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
         cancelAnimationFrame(raf);
         raf = 0;
       } else {
@@ -239,18 +247,21 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(resize, 120);
     };
-    function frame() {
+    function frame(now) {
       raf = 0;
-      if (document.hidden) return;
-      t += 0.008;
+      if (paused()) return;
+      if (lastFrame && now - lastFrame < 32) { scheduleFrame(); return; }
+      const step = lastFrame ? Math.min(3, (now - lastFrame) * .06) : 1;
+      lastFrame = now;
+      t += 0.008 * step;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
       if (mode === 'particles') {
         ctx.fillStyle = fxAccent;
         for (let i = 0; i < fxParticles.length; i++) {
           const p = fxParticles[i];
-          p.x += p.vx;
-          p.y += p.vy;
+          p.x += p.vx * step;
+          p.y += p.vy * step;
           if (p.y < -10) { p.y = canvas.height + 10; p.x = Math.random() * canvas.width; }
           if (p.x < -10) p.x = canvas.width + 10;
           if (p.x > canvas.width + 10) p.x = -10;
@@ -275,11 +286,17 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       }
       scheduleFrame();
     }
+    const observer = new MutationObserver(visibilityChanged);
+    if (reader) observer.observe(reader, { attributes: true, attributeFilter: ['class'] });
+    if (online) observer.observe(online, { attributes: true, attributeFilter: ['open'] });
+    motion.addEventListener('change', visibilityChanged);
     document.addEventListener('visibilitychange', visibilityChanged);
     window.addEventListener('resize', resizeLater, { passive: true });
     stopFxCanvas = () => {
       cancelAnimationFrame(raf);
       clearTimeout(resizeTimer);
+      observer.disconnect();
+      motion.removeEventListener('change', visibilityChanged);
       document.removeEventListener('visibilitychange', visibilityChanged);
       window.removeEventListener('resize', resizeLater);
     };
@@ -4730,6 +4747,19 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   /* =======================================================================
      SKIN STUDIO & BACKGROUND TASK CENTER MODALS
      ======================================================================= */
+  function desktopSkin(value) {
+    if (value?.format !== 'myreader-desktop-skin-v1' ||
+        !SKINS.some(sk => sk.id === value.skinId) ||
+        !['none', 'particles', 'aurora'].includes(value.fxMode) ||
+        typeof value.accentOverride !== 'string' ||
+        (value.accentOverride !== '' && !/^#[0-9a-f]{6}$/i.test(value.accentOverride)) ||
+        !Number.isFinite(value.fontScale) || value.fontScale < .85 || value.fontScale > 1.25) {
+      throw new Error('无效的桌面皮肤');
+    }
+    return { skinId: value.skinId, fxMode: value.fxMode,
+      accentOverride: value.accentOverride, fontScale: value.fontScale };
+  }
+
   function openSkinStudioModal() {
     const s = state.settings;
     const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
@@ -4757,7 +4787,48 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       <label>全局界面缩放：<strong id="skin-fs-lbl">${Math.round((s.fontScale || 1) * 100)}%</strong>
         <input id="skin-fs" type="range" min="0.85" max="1.25" step="0.05" value="${s.fontScale || 1}" style="width:100%;" />
       </label>
+      <div class="filter-actions">
+        <button class="btn sm" id="skin-export">导出桌面皮肤</button>
+        <button class="btn sm" id="skin-import">导入桌面皮肤</button>
+        <button class="btn sm" id="skin-default">恢复默认外观</button>
+        <input id="skin-file" type="file" accept=".json" hidden />
+      </div>
+      <div class="muted" role="status" id="skin-status">桌面皮肤只保存主题、强调色、动效和缩放。阅读时暂停背景动效。</div>
     `, (m) => {
+      const fileInput = m.querySelector('#skin-file');
+      const status = m.querySelector('#skin-status');
+      m.querySelector('#skin-export').onclick = () => {
+        const format = 'myreader-desktop-skin-v1';
+        try {
+          const current = state.settings;
+          const preset = desktopSkin({ format, skinId: current.skinId, fxMode: current.fxMode || 'none',
+            accentOverride: current.accentOverride || '', fontScale: current.fontScale || 1 });
+          const link = document.createElement('a');
+          link.href = URL.createObjectURL(new Blob([JSON.stringify({ format, ...preset }, null, 2)], { type: 'application/json' }));
+          link.download = 'MyReader-' + preset.skinId + '.json';
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+        } catch { status.textContent = '外观参数异常，请恢复默认外观后再试。'; }
+      };
+      m.querySelector('#skin-import').onclick = () => fileInput.click();
+      fileInput.onchange = async () => {
+        const file = fileInput.files?.[0];
+        fileInput.value = '';
+        if (!file) return;
+        try {
+          if (file.size > 16384) throw new Error('size');
+          const preset = desktopSkin(JSON.parse(await file.text()));
+          const name = SKINS.find(sk => sk.id === preset.skinId).name;
+          if (m.isConnected && confirm(`应用桌面皮肤「${name}」及其动效和缩放设置？`)) {
+            updateSettings(preset);
+            openSkinStudioModal();
+          }
+        } catch { status.textContent = '无法识别此桌面皮肤，请使用 MyReader 导出的 JSON 文件。'; }
+      };
+      m.querySelector('#skin-default').onclick = () => {
+        updateSettings({ skinId: 'paper_light', fxMode: 'none', fontScale: 1, accentOverride: '' });
+        openSkinStudioModal();
+      };
       m.querySelectorAll('[data-skin-pick]').forEach(b => {
         b.onclick = () => {
           updateSettings({ skinId: b.dataset.skinPick });

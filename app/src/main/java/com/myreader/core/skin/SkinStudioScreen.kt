@@ -269,10 +269,17 @@ fun SkinStudioScreen(
                             }
                         } else {
                             item {
-                                Text(
-                                    "全部皮肤 (${allSkins.size}) · 点选预览",
-                                    style = MaterialTheme.typography.titleMedium
-                                )
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Text("全部皮肤 · ${allSkins.size}", Modifier.weight(1f),
+                                        style = MaterialTheme.typography.titleMedium)
+                                    TextButton(enabled = !busy && (previewing || activeSkin.id != BuiltInSkins.InkPaper.id),
+                                        onClick = {
+                                            perform {
+                                                skinRepository.selectSkin(BuiltInSkins.InkPaper.id)
+                                                previewId = null
+                                            }
+                                        }) { Text("恢复默认皮肤") }
+                                }
                             }
                             items(allSkins, key = { it.id }) { skin ->
                                 SkinPresetCard(
@@ -533,6 +540,22 @@ private fun SkinEditorPanel(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
+
+            val contrast = remember(draft) { SkinContrast.score(draft) }
+            val improvement = remember(draft) { SkinContrast.improve(draft) }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                val ratio = String.format(java.util.Locale.ROOT, "%.2f", contrast)
+                Text("正文对比度约 $ratio ∶ 1", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    if (contrast < 4.5) "低于建议值 4.5，请调整文字与背景颜色。"
+                    else "按纯色背景与卡片估算，壁纸会影响实际效果。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (contrast < 4.5) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (improvement != draft) {
+                    TextButton(onClick = { onChange(improvement) }) { Text("提高正文对比度") }
+                }
+            }
 
             Text("特效性能", style = MaterialTheme.typography.titleMedium)
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -61,8 +61,8 @@ internal val LocalSkinRenderPolicy = staticCompositionLocalOf { SkinRenderPolicy
 @Composable
 fun SkinBackgroundScaffold(
     skin: SkinConfig,
-    isReadingSurface: Boolean = false,
     modifier: Modifier = Modifier,
+    isReadingSurface: Boolean = false,
     content: @Composable BoxScope.() -> Unit
 ) {
     val policy = rememberSkinRenderPolicy(skin.performance)

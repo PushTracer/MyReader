@@ -52,7 +52,8 @@ internal fun rememberSkinRenderPolicy(request: SkinPerformance): SkinRenderPolic
     if (request == SkinPerformance.LITE || device == SkinRenderPolicy.STATIC) return SkinRenderPolicy.STATIC
 
     fun shouldReduce() = runCatching {
-        context.getSystemService(PowerManager::class.java)?.isPowerSaveMode != false ||
+        !android.animation.ValueAnimator.areAnimatorsEnabled() ||
+            context.getSystemService(PowerManager::class.java)?.isPowerSaveMode != false ||
             AppMemoryManager.isHeapTight()
     }.getOrDefault(true)
 

@@ -179,6 +179,27 @@ def check_ui(base, index):
         capture("tools")
         click("#btn-open-skin-studio")
         click('[data-skin-pick="obsidian_dark"]')
+        click('[data-fx="particles"]')
+        with page.expect_download() as exported:
+            click("#skin-export")
+        import json
+        preset = json.loads(exported.value.path().read_text(encoding="utf-8"))
+        assert set(preset) == {"format", "skinId", "accentOverride", "fontScale", "fxMode"}
+        assert preset["fxMode"] == "particles"
+        click("#skin-default")
+        assert find("html").get_attribute("data-skin") == "paper_light"
+        find("#skin-file").set_input_files({"name":"bad.json","mimeType":"application/json",
+            "buffer":json.dumps(dict(preset, fontScale=5000)).encode()})
+        find("#skin-status").filter(has_text="无法识别").wait_for()
+        assert find("html").get_attribute("data-skin") == "paper_light"
+        page.once("dialog", lambda dialog: dialog.accept())
+        find("#skin-file").set_input_files({"name":"good.json","mimeType":"application/json",
+            "buffer":json.dumps(preset).encode()})
+        find('html[data-skin="obsidian_dark"]').wait_for()
+        page.emulate_media(reduced_motion="reduce")
+        capture("skin-studio")
+        click('[data-fx="none"]')
+        page.emulate_media(reduced_motion="no-preference")
         back()
         assert find("html").get_attribute("data-skin") == "obsidian_dark"
         click('[data-tab="vault"]')
