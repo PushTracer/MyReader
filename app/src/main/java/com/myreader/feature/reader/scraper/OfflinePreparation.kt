@@ -1,5 +1,22 @@
 package com.myreader.feature.reader.scraper
 
+internal const val OFFLINE_PREPARE_LIMIT_MB = 128
+internal const val OFFLINE_DISK_RESERVE_MB = 96
+
+/** Count prepared files only; never evict anything already available offline. */
+internal class OfflinePreparationBudget(
+    private var remaining: Long = OFFLINE_PREPARE_LIMIT_MB * 1024L * 1024L,
+    private val reserve: Long = OFFLINE_DISK_RESERVE_MB * 1024L * 1024L
+) {
+    fun account(bytes: Long, available: Long) {
+        require(bytes >= 0 && available >= reserve && bytes <= available - reserve) {
+            "剩余空间不足，已完成的缓存保留"
+        }
+        require(bytes <= remaining) { "本次补齐达到 $OFFLINE_PREPARE_LIMIT_MB MiB，已完成的缓存保留" }
+        remaining -= bytes
+    }
+}
+
 /** A contiguous run starts at the exact saved chapter, never after a missing/removed chapter. */
 internal data class OfflinePreparation(
     val startIndex: Int,

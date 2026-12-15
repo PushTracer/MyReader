@@ -148,7 +148,7 @@ from pc_companion.vault import ApiError, PcVault, RequestBody
 from pc_companion.profile import PREVIEW_BUILD
 
 
-PC_VERSION = "5.1.1-preview.2-pc" if PREVIEW_BUILD else "5.1.1-pc"
+PC_VERSION = "5.1.2-preview.1-pc" if PREVIEW_BUILD else "5.1.2-pc"
 STATIC_DIR = (Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static").resolve()
 
 
@@ -1939,6 +1939,8 @@ class PcLibraryIndex(NotesMixin):
                 "checkError": checked.get("error", "")}
 
     OFFLINE_BATCH_CHAPTERS = 12
+    OFFLINE_PREPARE_LIMIT = 128 * 1024 * 1024
+    OFFLINE_DISK_RESERVE = 96 * 1024 * 1024
 
     def _ready_chapter_cache(self, state):
         sizes = state.get("cachedSizes", {})
@@ -1987,6 +1989,7 @@ class PcLibraryIndex(NotesMixin):
                 chapters.append({"url": catalog[idx], "index": idx, "title": title})
             return {"items": items, "plan": {"start": start, "through": gap - 1, "firstGap": gap if gap < len(catalog) else None,
                                              "total": len(catalog), "missing": sum(url not in ready for url in catalog[start:stop]),
+                                             "maxPrepareMiB": self.OFFLINE_PREPARE_LIMIT // (1024 * 1024),
                                              "chapters": chapters, "lastOffset": read.get("lastOffset", 0) if resume else 0}}
 
     def offline_chapter_content(self, key, chapter_url):
@@ -2101,8 +2104,14 @@ class PcLibraryIndex(NotesMixin):
                     missing = [chapter for chapter in chapters[start:start + self.OFFLINE_BATCH_CHAPTERS]
                                if chapter["url"] not in cached]
                 comic = source_type(source) == 2
+                remaining = self.OFFLINE_PREPARE_LIMIT if prepare else None
                 for number, chapter in enumerate(missing, 1):
                     reporter.check_cancelled()
+                    if remaining is not None:
+                        if remaining <= 0:
+                            raise ValueError("本次补齐达到缓存上限，保留已缓存章节")
+                        if shutil.disk_usage(self.primary_dir).free < self.OFFLINE_DISK_RESERVE:
+                            raise ValueError("剩余磁盘空间不足，保留已缓存章节")
                     reporter.update((number - 1) / len(missing), chapter["title"])
                     title = f'{item["title"][:100]} - {chapter["title"][:110]}'
                     next_state = {**checked, "cached": dict(cached), "cachedSizes": dict(checked["cachedSizes"]),
@@ -2121,7 +2130,14 @@ class PcLibraryIndex(NotesMixin):
                             output.write_text(chapter["title"] + "\n\n" + content + "\n", encoding="utf-8")
                             pages = 0
                         reporter.check_cancelled()
-                        next_state["cachedSizes"][chapter["url"]] = output.stat().st_size
+                        size = output.stat().st_size
+                        if remaining is not None:
+                            if size > remaining:
+                                raise ValueError("本次补齐达到缓存上限，保留已缓存章节")
+                            if shutil.disk_usage(self.primary_dir).free < self.OFFLINE_DISK_RESERVE:
+                                raise ValueError("剩余磁盘空间不足，保留已缓存章节")
+                            remaining -= size
+                        next_state["cachedSizes"][chapter["url"]] = size
                         published = self.publish_generated(output, title, "COMIC" if comic else "TEXT",
                                                            {"totalUnits": pages}, folder="Subscriptions",
                                                            on_register=remember)

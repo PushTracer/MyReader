@@ -25,6 +25,15 @@ class OfflinePreparationTest {
         assertEquals(13, plan.firstGapIndex)
     }
 
+    @Test fun budgetRefusalDoesNotConsumeTheRemainingSpaceForADifferentChapter() {
+        val budget = OfflinePreparationBudget(remaining = 10, reserve = 4)
+        budget.account(6, 10)
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) { budget.account(5, 100) }
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) { budget.account(4, 7) }
+        budget.account(4, 8)
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) { budget.account(1, 5) }
+    }
+
     @Test fun preparationIsBoundedAndAnAlreadyPreparedBatchIsNotDownloaded() {
         val first = planOfflinePreparation(catalog, null, emptySet())!!
         assertEquals((0..11).toList(), first.missingInBatch)

@@ -2412,6 +2412,9 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
             button.onclick = () => onClick(button);
             controls.append(button);
           };
+          if (plan.missing > 0 && plan.maxPrepareMiB > 0) {
+            message.textContent += ' · 本次最多 ' + plan.maxPrepareMiB + ' MiB';
+          }
           if (plan.chapters.length) addAction('离线续读', () => { closeModal(); openPreparedReader(book, plan); });
           if (plan.missing > 0) addAction(`只补缺失 ${plan.missing} ${unit}`, button => {
             runSubscription(button, book, 'prepare');

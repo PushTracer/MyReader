@@ -223,6 +223,8 @@ internal class OnlineChapterCache(private val root: File) {
         quality: String,
         scraper: NovelScraperEngine,
         indices: List<Int>,
+        budget: OfflinePreparationBudget? = null,
+        mayFetch: (() -> Boolean)? = null,
         progress: (Int, Int, String) -> Unit
     ): Int = withContext(Dispatchers.IO) {
         require(catalog.isNotEmpty()) { "没有可缓存的章节目录" }
@@ -235,7 +237,7 @@ internal class OnlineChapterCache(private val root: File) {
             currentCoroutineContext().ensureActive()
             writeAtomic(catalogFile(record.key, lang), json.encodeToString(catalog))
             batch.forEachIndexed { idx, chapter ->
-                cacheChapter(book, chapter, quality, scraper)
+                cacheChapter(book, chapter, quality, scraper, budget, mayFetch)
                 currentCoroutineContext().ensureActive()
                 progress(idx + 1, batch.size, chapter.title)
             }
@@ -247,10 +249,18 @@ internal class OnlineChapterCache(private val root: File) {
         book: ScrapedSearchResult,
         chapter: ScrapedChapter,
         quality: String,
-        scraper: NovelScraperEngine
+        scraper: NovelScraperEngine,
+        budget: OfflinePreparationBudget? = null,
+        mayFetch: (() -> Boolean)? = null
     ) {
         currentCoroutineContext().ensureActive()
         if (readCached(book, chapter.url, quality) != null) return
+        fun checkNetwork() {
+            check(mayFetch?.invoke() != false) { "已离开非计量 Wi-Fi，停止继续下载。已完成的缓存保留。" }
+        }
+        checkNetwork()
+        root.mkdirs()
+        budget?.account(0, root.usableSpace)
         val media = scraper.fetchChapterMedia(chapter.url, book.sourceRule, mangaDexQuality = quality).getOrThrow()
         currentCoroutineContext().ensureActive()
         require(media.isComic == book.isComic &&
@@ -268,19 +278,24 @@ internal class OnlineChapterCache(private val root: File) {
             var imageBytes = 0L
             for ((page, url) in media.imageUrls.withIndex()) {
                 currentCoroutineContext().ensureActive()
+                checkNetwork()
+                budget?.account(0, root.usableSpace)
                 val bytes = scraper.downloadCachedPage(url, media.referer.ifBlank { chapter.url }, book.sourceRule)
                     ?: error("无法缓存第 ${page + 1} 页")
                 currentCoroutineContext().ensureActive()
                 require(bytes.size.toLong() in 24L..MAX_COMIC_PAGE_BYTES) { "第 ${page + 1} 页图片无效" }
                 imageBytes += bytes.size
                 require(imageBytes <= 96L * 1024 * 1024) { "单话缓存超过 96 MB" }
+                budget?.account(bytes.size.toLong(), root.usableSpace)
                 val name = "page-${page + 1}"
                 writeAtomicBytes(File(dir, name), bytes)
                 pages.add(name)
                 sizes.add(bytes.size.toLong())
             }
             currentCoroutineContext().ensureActive()
-            writeAtomic(manifest, json.encodeToString(CachedChapter(media.text, pages, media.isComic, sizes)))
+            val encoded = json.encodeToString(CachedChapter(media.text, pages, media.isComic, sizes)).toByteArray(Charsets.UTF_8)
+            budget?.account(encoded.size.toLong(), root.usableSpace)
+            writeAtomicBytes(manifest, encoded)
             _cacheRevision.value++
         } catch (error: Exception) {
             dir.deleteRecursively()

@@ -1563,6 +1563,13 @@ class DesktopApiTests(HttpTests):
             self.assertEqual((11, 12, 13, 9, 0.6), tuple(plan[k] for k in ("start", "through", "firstGap", "missing", "lastOffset")))
             self.assertEqual("Chapter text", self.json_request("GET", content)["content"])
             self.assertEqual(3, len(fetched))
+            with patch.object(PcLibraryIndex, "OFFLINE_PREPARE_LIMIT", 1):
+                budget_task = self.post("/api/novel/subscriptions/prepare", {"key": read["key"]})["taskId"]
+                limited = wait_for(lambda: self.task_finished(budget_task))
+                self.assertEqual("FAILED", limited["status"], limited)
+                self.assertEqual(13, self.json_request("GET", snapshot)["plan"]["firstGap"])
+                self.assertEqual("Chapter text", self.json_request("GET", content)["content"])
+            fetched.pop()  # The oversized stage was retrieved but never published.
             run("prepare")
             run("prepare")
             self.assertEqual([all_chapters[i]["url"] for i in (11, 12, 14, 13, *range(15, 23))], fetched)
@@ -2013,7 +2020,7 @@ class DesktopApiTests(HttpTests):
 
     def test_wikisource_classics_search_catalog_text_and_save(self):
         source = {"sourceId": "builtin_novel_wikisource_zh"}
-        self.assertEqual("5.1.1-pc", self.json_request("GET", "/api/info")["version"])
+        self.assertEqual("5.1.2-pc", self.json_request("GET", "/api/info")["version"])
         with patch.object(pc_engines, "_public_fetch") as fetch:
             for simplified, traditional, page in (
                 ("水浒传", "水滸傳", "水滸傳_(120回本)"), ("红楼梦", "紅樓夢", "紅樓夢"),

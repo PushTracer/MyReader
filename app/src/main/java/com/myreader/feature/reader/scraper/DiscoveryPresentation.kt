@@ -325,6 +325,8 @@ internal fun DiscoveryDetailPane(
     cacheChecked: Boolean = false,
     onCacheRange: ((IntRange) -> Unit)? = null,
     onPrepareOffline: ((List<Int>) -> Unit)? = null,
+    autoPrepareWiFi: Boolean = false,
+    onAutoPrepareWiFi: ((Boolean) -> Unit)? = null,
     onOpenOffline: ((Int) -> Unit)? = null,
     onBack: () -> Unit,
     onOpenChapter: (Int) -> Unit,
@@ -463,6 +465,14 @@ internal fun DiscoveryDetailPane(
                 if (readingAnchors.isNotEmpty()) {
                     TextButton(onClick = { showAnchors = true }) { Text("阅读位置历史") }
                 }
+                if (onAutoPrepareWiFi != null) {
+                    FilterChip(selected = autoPrepareWiFi, onClick = { onAutoPrepareWiFi(!autoPrepareWiFi) },
+                        label = { Text("仅 Wi-Fi 自动补齐") })
+                    if (autoPrepareWiFi) {
+                        Text("打开这本作品时才检查，并且只在非计量 Wi-Fi 下载。",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                }
                 if (offlinePlan != null && (onCacheRange != null || cached.isNotEmpty())) {
                     val unit = if (book.isComic) "话" else "章"
                     val through = offlinePlan.lastContinuousIndex
@@ -475,6 +485,10 @@ internal fun DiscoveryDetailPane(
                         },
                         style = MaterialTheme.typography.bodySmall
                     )
+                    if (onPrepareOffline != null && offlinePlan.missingInBatch.isNotEmpty()) {
+                        Text("本次补齐最多 $OFFLINE_PREPARE_LIMIT_MB MiB，不删除已有缓存。",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
                     Row(Modifier.horizontalScroll(rememberScrollState())) {
                         if (through != null && onOpenOffline != null) {
                             TextButton(onClick = { onOpenOffline(offlinePlan.startIndex) }, enabled = !loading) {

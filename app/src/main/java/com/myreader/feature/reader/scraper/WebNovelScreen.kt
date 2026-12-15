@@ -1,5 +1,7 @@
 package com.myreader.feature.reader.scraper
 
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -433,11 +435,24 @@ fun WebNovelScreen(
         }
     }
 
-    fun cacheIndices(book: ScrapedSearchResult, chapters: List<ScrapedChapter>, record: OnlineReadingRecord, indices: List<Int>) {
+    fun isUnmeteredWiFi(): Boolean {
+        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return false
+        val caps = manager.getNetworkCapabilities(manager.activeNetwork ?: return false) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    fun cacheIndices(
+        book: ScrapedSearchResult, chapters: List<ScrapedChapter>, record: OnlineReadingRecord, indices: List<Int>,
+        prepare: Boolean = false, autoWiFi: Boolean = false
+    ) {
         val lang = mangaDexLang
         val quality = mangaDexQuality
         taskManager.enqueue(title = "离线缓存：《${book.title}》", kind = TaskKind.IMPORT_LIBRARY) { reporter ->
-            val count = chapterCache.cacheSelected(record, book, chapters, lang, quality, scraper, indices) { done, total, title ->
+            val count = chapterCache.cacheSelected(record, book, chapters, lang, quality, scraper, indices,
+                budget = if (prepare) OfflinePreparationBudget() else null,
+                mayFetch = if (autoWiFi) ::isUnmeteredWiFi else null) { done, total, title ->
                 reporter.update(done.toFloat() / total.coerceAtLeast(1), "$done/$total · $title")
             }
             "已确认 $count 章可离线阅读"
@@ -945,6 +960,18 @@ fun WebNovelScreen(
                         key(selected.sourceId, selected.bookUrl, mangaDexLang) {
                             val revision by chapterCache.cacheRevision.collectAsState()
                             var cached by remember(catalog, mangaDexQuality) { mutableStateOf<Set<Int>?>(null) }
+                            val autoKey = record?.takeIf { it.isFavorite }?.let { "offline_auto_wifi:${it.key}" }
+                            var autoWiFi by remember(autoKey) { mutableStateOf(autoKey != null && discoveryPrefs.getBoolean(autoKey, false)) }
+                            var autoPrepared by remember(autoKey) { mutableStateOf(false) }
+                            LaunchedEffect(autoWiFi, cached, record?.key, catalog) {
+                                val checked = cached
+                                if (!autoWiFi || autoPrepared || record == null || checked == null || !isUnmeteredWiFi()) return@LaunchedEffect
+                                val indices = planOfflinePreparation(catalog, record.lastChapterUrl, checked)?.missingInBatch.orEmpty()
+                                if (indices.isNotEmpty()) {
+                                    autoPrepared = true
+                                    cacheIndices(selected, catalog, record, indices, prepare = true, autoWiFi = true)
+                                }
+                            }
                             LaunchedEffect(revision, catalog, mangaDexQuality) {
                                 if (revision > 0) kotlinx.coroutines.delay(300L)
                                 cached = chapterCache.cachedIndices(selected, catalog, mangaDexQuality)
@@ -975,7 +1002,15 @@ fun WebNovelScreen(
                                     { range -> cacheIndices(selected, catalog, rec, range.map { it - 1 }) }
                                 },
                                 onPrepareOffline = record?.takeIf { it.isFavorite }?.let { rec ->
-                                    { indices -> cacheIndices(selected, catalog, rec, indices) }
+                                    { indices -> cacheIndices(selected, catalog, rec, indices, prepare = true) }
+                                },
+                                autoPrepareWiFi = autoWiFi,
+                                onAutoPrepareWiFi = autoKey?.let { preference ->
+                                    { enabled ->
+                                        autoWiFi = enabled
+                                        if (!enabled) autoPrepared = false
+                                        discoveryPrefs.edit().putBoolean(preference, enabled).apply()
+                                    }
                                 },
                                 onOpenOffline = { idx ->
                                     val offset = record?.takeIf { it.lastChapterUrl == catalog.getOrNull(idx)?.url }?.lastOffset ?: 0
