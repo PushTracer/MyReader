@@ -47,9 +47,12 @@ jobs:
         with:
           gradle-version: '8.9'
           cache-disabled: true
-      - name: Install SDK components
+      - name: Check preinstalled Android SDK
         shell: bash
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        run: |
+          test -s "$ANDROID_HOME/platforms/android-35/android.jar"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/aapt"
       - name: Unit tests and R8 preview build
         shell: bash
         run: gradle --no-daemon -PmyreaderPreview=true testDebugUnitTest lintDebug assembleRelease
