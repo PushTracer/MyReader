@@ -148,7 +148,7 @@ from pc_companion.vault import ApiError, PcVault, RequestBody
 from pc_companion.profile import PREVIEW_BUILD
 
 
-PC_VERSION = "5.0.1-preview.3-pc" if PREVIEW_BUILD else "5.0.1-pc"
+PC_VERSION = "5.0.1-preview.4-pc" if PREVIEW_BUILD else "5.0.1-pc"
 STATIC_DIR = (Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static").resolve()
 
 

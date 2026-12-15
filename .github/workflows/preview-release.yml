@@ -55,7 +55,7 @@ jobs:
           test -x "$ANDROID_HOME/build-tools/35.0.0/aapt"
       - name: Unit tests and R8 preview build
         shell: bash
-        run: gradle --no-daemon -PmyreaderPreview=true testDebugUnitTest lintDebug assembleRelease
+        run: gradle --no-daemon --stacktrace -PmyreaderPreview=true testDebugUnitTest lintDebug assembleRelease
       - name: Validate APK identity and signing
         shell: bash
         env:
