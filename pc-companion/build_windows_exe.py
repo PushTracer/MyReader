@@ -76,17 +76,23 @@ def verify_static_assets(executable, static_dir=STATIC_DIR):
     return len(files)
 
 
-def build_executable(icon):
+def build_executable(icon, *, preview=False):
     build_dir = Path(tempfile.gettempdir()) / "myreader_exe_build"
     build_dir.mkdir(parents=True, exist_ok=True)
     dist = COMPANION_DIR / "dist"
     dist.mkdir(parents=True, exist_ok=True)
-    executable = dist / "MyReaderDesktop.exe"
+    name = "MyReaderDesktopPreview" if preview else "MyReaderDesktop"
+    executable = dist / (name + ".exe")
     with tempfile.TemporaryDirectory(prefix="build-", dir=build_dir) as work:
         work = Path(work)
+        options = []
+        if preview:
+            hook = work / "preview_channel.py"
+            hook.write_text("import sys\nsys._myreader_preview = True\n", encoding="utf-8")
+            options.extend(("--runtime-hook", str(hook)))
         subprocess.run([
             sys.executable, "-m", "PyInstaller",
-            "--onefile", "--windowed", "--noupx", "--noconfirm", "--name", "MyReaderDesktop",
+            "--onefile", "--windowed", "--noupx", "--noconfirm", "--name", name, *options,
             "--icon", str(icon),
             "--add-data", f"{STATIC_DIR}{os.pathsep}static",
             "--add-data", f"{icon}{os.pathsep}assets",
@@ -117,13 +123,14 @@ def build_executable(icon):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-build", "--icon-only", action="store_true", help="Generate the icon only")
+    parser.add_argument("--preview", action="store_true", help="Use isolated preview defaults")
     args = parser.parse_args()
     if not args.no_build and sys.platform != "win32":
         parser.error("Build the Windows executable on Windows, or use --icon-only")
     icon = generate_icon()
     print(f"Generated {icon}", flush=True)
     if not args.no_build:
-        print(f"Built {build_executable(icon)}", flush=True)
+        print(f"Built {build_executable(icon, preview=args.preview)}", flush=True)
 
 
 if __name__ == "__main__":

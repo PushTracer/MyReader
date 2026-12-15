@@ -286,6 +286,54 @@ class EmbeddedServerTests(unittest.TestCase):
         attached.stop()
         self.assertEqual(200, self.get(owner.port, "/api/info")[0])
 
+    def test_local_only_server_never_attaches_to_existing_server_or_starts_lan(self):
+        from pc_companion import server
+
+        stable = self.start_server(port=0, enable_beacon=False)
+        hosts = []
+        listener = server.EmbeddedHTTPServer
+
+        def capture(address, handler):
+            hosts.append(address[0])
+            return listener(address, handler)
+
+        with (patch.object(server, "EmbeddedHTTPServer", side_effect=capture),
+              patch.object(PcLibraryIndex, "start_lan_sync") as start_sync,
+              patch.object(PcLibraryIndex, "start_peer_handshakes") as start_handshakes,
+              patch.object(PcLibraryIndex, "start_dns_sd") as advertise):
+            sandbox = self.root / "preview"
+            preview = start_embedded_server([sandbox], port=stable.port, local_only=True,
+                                            config_file=self.root / "preview.json")
+            self.addCleanup(preview.stop)
+            self.assertNotEqual(stable.port, preview.port)
+            self.assertIsNotNone(preview.index)
+            self.assertTrue(hosts and set(hosts) == {"127.0.0.1"})
+            self.assertEqual(sandbox, preview.index.primary_dir)
+            self.assertEqual(200, self.get(preview.port, "/api/info")[0])
+            start_sync.assert_not_called()
+            start_handshakes.assert_not_called()
+            advertise.assert_not_called()
+
+    def test_preview_defaults_do_not_read_stable_config_or_migrate_stable_webview(self):
+        from pc_companion import server
+
+        local = self.root / "LocalAppData"
+        stable_config = self.root / "stable.json"
+        stable_config.write_text(json.dumps({"primaryDir": str(self.root)}), encoding="utf-8")
+        legacy = self.root / ".myreader_webview"
+        legacy.mkdir()
+        (legacy / "fixture").write_text("stable", encoding="utf-8")
+        with (patch.dict(os.environ, LOCALAPPDATA=str(local), MYREADER_CONFIG_FILE=str(stable_config)),
+              patch.object(server, "PREVIEW_BUILD", True),
+              patch.object(myreader_desktop, "PREVIEW_BUILD", True),
+              patch.object(myreader_desktop.sys, "platform", "win32")):
+            expected = local / "MyReaderPreview"
+            self.assertEqual(expected / "config.json", server.storage_config_path())
+            self.assertEqual([expected / "Library"], server.configured_storage_dirs())
+            self.assertEqual(expected / "WebView2", myreader_desktop.resolve_webview_data_dir(self.root))
+            self.assertFalse(expected.exists())
+            self.assertEqual(str(self.root), json.loads(stable_config.read_text("utf-8"))["primaryDir"])
+
     def test_desktop_smoke_test(self):
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(0, myreader_desktop.run_smoke_test([self.root]))
@@ -1881,7 +1929,7 @@ class DesktopApiTests(HttpTests):
 
     def test_wikisource_classics_search_catalog_text_and_save(self):
         source = {"sourceId": "builtin_novel_wikisource_zh"}
-        self.assertEqual("5.0.0-pc", self.json_request("GET", "/api/info")["version"])
+        self.assertEqual("5.0.1-pc", self.json_request("GET", "/api/info")["version"])
         with patch.object(pc_engines, "_public_fetch") as fetch:
             for simplified, traditional, page in (
                 ("水浒传", "水滸傳", "水滸傳_(120回本)"), ("红楼梦", "紅樓夢", "紅樓夢"),

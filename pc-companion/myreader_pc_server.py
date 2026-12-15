@@ -145,7 +145,10 @@ from pc_companion.thumbnails import PcThumbnailManager
 from pc_companion.vault import ApiError, PcVault, RequestBody
 
 
-PC_VERSION = "5.0.0-pc"
+from pc_companion.profile import PREVIEW_BUILD
+
+
+PC_VERSION = "5.0.1-preview.1-pc" if PREVIEW_BUILD else "5.0.1-pc"
 STATIC_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static"
 
 

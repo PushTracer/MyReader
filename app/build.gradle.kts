@@ -9,6 +9,8 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+val previewBuild = providers.gradleProperty("myreaderPreview").orNull == "true"
+
 android {
     namespace = "com.myreader"
     compileSdk = 35
@@ -18,11 +20,12 @@ android {
     buildToolsVersion = "35.0.0"
 
     defaultConfig {
-        applicationId = "com.myreader"
+        applicationId = if (previewBuild) "com.myreader.preview" else "com.myreader"
+        manifestPlaceholders["myreaderAppLabel"] = if (previewBuild) "MyReader 预览" else "@string/app_name"
         minSdk = 26
         targetSdk = 35
-        versionCode = 202612158
-        versionName = "5.0.0"
+        versionCode = 202612159
+        versionName = if (previewBuild) "5.0.1-preview.1" else "5.0.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -31,34 +34,36 @@ android {
     }
 
     signingConfigs {
-        val localProps = Properties().apply {
-            val f = rootProject.file("local.properties")
-            if (f.isFile) FileInputStream(f).use { load(it) }
-        }
-        val ksPath = System.getenv("MYREADER_KEYSTORE_PATH")
-            ?.takeIf { it.isNotBlank() }
-            ?: localProps.getProperty("myreader.keystore.path")?.takeIf { it.isNotBlank() }
-        val ksPassword = System.getenv("MYREADER_KEYSTORE_PASSWORD")
-            ?.takeIf { it.isNotBlank() }
-            ?: localProps.getProperty("myreader.keystore.password")?.takeIf { it.isNotBlank() }
-        val keyAliasVal = System.getenv("MYREADER_KEY_ALIAS")
-            ?.takeIf { it.isNotBlank() }
-            ?: localProps.getProperty("myreader.key.alias")?.takeIf { it.isNotBlank() }
-        val keyPasswordVal = System.getenv("MYREADER_KEY_PASSWORD")
-            ?.takeIf { it.isNotBlank() }
-            ?: localProps.getProperty("myreader.key.password")?.takeIf { it.isNotBlank() }
-        val ksFile = ksPath?.let { rootProject.file(it) }?.takeIf { it.isFile }
-        if (ksFile != null && ksPassword != null && keyAliasVal != null && keyPasswordVal != null) {
-            create("release") {
-                storeFile = ksFile
-                storePassword = ksPassword
-                keyAlias = keyAliasVal
-                keyPassword = keyPasswordVal
+        if (!previewBuild) {
+            val localProps = Properties().apply {
+                val f = rootProject.file("local.properties")
+                if (f.isFile) FileInputStream(f).use { load(it) }
             }
-        } else {
-            logger.lifecycle(
-                "MyReader Release signing: MYREADER_KEYSTORE_* or local.properties myreader.keystore.* not configured; falling back to debug signing."
-            )
+            val ksPath = System.getenv("MYREADER_KEYSTORE_PATH")
+                ?.takeIf { it.isNotBlank() }
+                ?: localProps.getProperty("myreader.keystore.path")?.takeIf { it.isNotBlank() }
+            val ksPassword = System.getenv("MYREADER_KEYSTORE_PASSWORD")
+                ?.takeIf { it.isNotBlank() }
+                ?: localProps.getProperty("myreader.keystore.password")?.takeIf { it.isNotBlank() }
+            val keyAliasVal = System.getenv("MYREADER_KEY_ALIAS")
+                ?.takeIf { it.isNotBlank() }
+                ?: localProps.getProperty("myreader.key.alias")?.takeIf { it.isNotBlank() }
+            val keyPasswordVal = System.getenv("MYREADER_KEY_PASSWORD")
+                ?.takeIf { it.isNotBlank() }
+                ?: localProps.getProperty("myreader.key.password")?.takeIf { it.isNotBlank() }
+            val ksFile = ksPath?.let { rootProject.file(it) }?.takeIf { it.isFile }
+            if (ksFile != null && ksPassword != null && keyAliasVal != null && keyPasswordVal != null) {
+                create("release") {
+                    storeFile = ksFile
+                    storePassword = ksPassword
+                    keyAlias = keyAliasVal
+                    keyPassword = keyPasswordVal
+                }
+            } else {
+                logger.lifecycle(
+                    "MyReader Release signing: MYREADER_KEYSTORE_* or local.properties myreader.keystore.* not configured; falling back to debug signing."
+                )
+            }
         }
     }
 

@@ -26,7 +26,10 @@ from myreader_pc_server import (
 )
 
 
-TITLE = "MyReader Desktop"
+from pc_companion.profile import PREVIEW_BUILD, preview_profile_dir
+
+
+TITLE = "MyReader Desktop Preview" if PREVIEW_BUILD else "MyReader Desktop"
 SMOKE_OK = "DESKTOP_EXE_SMOKE_OK"
 
 
@@ -86,7 +89,7 @@ def run_smoke_test(storage_dirs=None):
         raise RuntimeError("The bundled Legado rule engine did not initialize")
     with tempfile.TemporaryDirectory(prefix="myreader-smoke-") as temp_dir:
         server_handle = start_embedded_server(storage_dirs or [temp_dir], port=0, enable_beacon=False,
-                                              config_file=Path(temp_dir) / "config.json")
+                                              config_file=Path(temp_dir) / "config.json", local_only=True)
         try:
             for path in ("/", "/api/info", "/api/version", "/api/progress", "/api/storage/location",
                          "/static/app.js", "/static/readers.js", "/static/styles.css",
@@ -372,11 +375,11 @@ def resolve_webview_data_dir(primary_dir, *, migrate=True):
     if sys.platform == "win32":
         local_app_data = os.environ.get("LOCALAPPDATA")
         cache_root = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
-        destination = cache_root / "MyReader" / "WebView2"
+        destination = preview_profile_dir() / "WebView2" if PREVIEW_BUILD else cache_root / "MyReader" / "WebView2"
     else:
         destination = Path.home() / ".cache" / "myreader" / "webview"
 
-    if not migrate:
+    if not migrate or PREVIEW_BUILD:
         return destination
 
     legacy = Path(primary_dir) / ".myreader_webview"
@@ -402,7 +405,7 @@ def resolve_webview_data_dir(primary_dir, *, migrate=True):
     return destination
 
 
-def run_desktop(storage_dirs, port, device_name, enable_beacon, paths=()):
+def run_desktop(storage_dirs, port, device_name, enable_beacon, paths=(), *, local_only=False):
     enable_high_dpi()
     storage_dirs = configured_storage_dirs(storage_dirs)
     profile = resolve_webview_data_dir(storage_dirs[0], migrate=False)
@@ -424,7 +427,9 @@ def run_desktop(storage_dirs, port, device_name, enable_beacon, paths=()):
                 return 0
             instance.listen(activate)
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="MyReader startup") as startup:
-            server = startup.submit(start_embedded_server, storage_dirs, port, device_name, enable_beacon).result()
+            server = startup.submit(
+                start_embedded_server, storage_dirs, port, device_name, enable_beacon, local_only=local_only
+            ).result()
         try:
             primary = server.index.primary_dir if server.index else Path(storage_dirs[0]).resolve()
             webview_data_dir = resolve_webview_data_dir(primary)
@@ -466,16 +471,24 @@ def main():
 
     parser = argparse.ArgumentParser(description=TITLE)
     parser.add_argument("--dir", action="append", type=Path, help="Storage folder (repeat for additional folders)")
-    parser.add_argument("--port", type=int, default=DEFAULT_HTTP_PORT, help="Preferred HTTP port")
+    parser.add_argument("--port", type=int, default=0 if PREVIEW_BUILD else DEFAULT_HTTP_PORT, help="Preferred HTTP port")
+    if PREVIEW_BUILD:
+        parser.add_argument("--enable-lan", action="store_true", help="Allow LAN testing with the preview library")
     parser.add_argument("--name", help="Device name shown to other MyReader devices")
     parser.add_argument("--no-beacon", action="store_true", help="Disable UDP discovery broadcasts")
     parser.add_argument("--smoke-test", action="store_true", help="Verify the embedded server and exit")
+    parser.add_argument("--expect-version", help="Require this embedded version during a smoke test")
     parser.add_argument("paths", nargs="*", help="Local files or folders to open")
     args = parser.parse_args()
     try:
+        if args.expect_version and not args.smoke_test:
+            parser.error("--expect-version requires --smoke-test")
         if args.smoke_test:
+            if args.expect_version and args.expect_version != PC_VERSION:
+                raise RuntimeError(f"Expected {args.expect_version}, got {PC_VERSION}")
             return run_smoke_test(args.dir)
-        return run_desktop(args.dir, args.port, args.name, not args.no_beacon, args.paths)
+        local_only = PREVIEW_BUILD and not args.enable_lan
+        return run_desktop(args.dir, args.port, args.name, not args.no_beacon, args.paths, local_only=local_only)
     except Exception as exc:
         if args.smoke_test:
             _write_cli(f"MyReader smoke test failed: {exc}", error=True)
