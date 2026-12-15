@@ -286,6 +286,28 @@ class EmbeddedServerTests(unittest.TestCase):
         attached.stop()
         self.assertEqual(200, self.get(owner.port, "/api/info")[0])
 
+    def test_small_rejected_body_drain_respects_frame_cap_and_original_timeout(self):
+        from pc_http import drain_small_rejected_body
+
+        class SocketTimeoutProbe:
+            timeout = 3
+
+            def gettimeout(self):
+                return self.timeout
+
+            def settimeout(self, seconds):
+                self.timeout = seconds
+
+        data = io.BytesIO(b"helloPIPELINED")
+        body = myreader_pc_server.RequestBody(data, 5)
+        probe = SocketTimeoutProbe()
+        drain_small_rejected_body(probe, body, max_bytes=4)
+        self.assertEqual(0, data.tell())
+        drain_small_rejected_body(probe, body, max_bytes=5)
+        self.assertEqual(3, probe.timeout)
+        self.assertEqual(0, body.remaining)
+        self.assertEqual(b"PIPELINED", data.read())
+
     def test_local_only_server_never_attaches_to_existing_server_or_starts_lan(self):
         from pc_companion import server
 

@@ -50,7 +50,7 @@ from urllib.error import HTTPError, URLError
 from xml.parsers.expat import ExpatError
 from zipfile import BadZipFile
 
-from pc_http import EmbeddedHTTPServer, EventHub, ThreadingHTTPServer
+from pc_http import EmbeddedHTTPServer, EventHub, ThreadingHTTPServer, drain_small_rejected_body
 from pc_discovery import PcDnssd
 from pc_lan_sync import (
     METADATA_FIELDS, bookmark_key, content_fingerprint, match_items, merge_bookmarks, normalized_metadata,
@@ -148,7 +148,7 @@ from pc_companion.vault import ApiError, PcVault, RequestBody
 from pc_companion.profile import PREVIEW_BUILD
 
 
-PC_VERSION = "5.1.1-preview.1-pc" if PREVIEW_BUILD else "5.1.1-pc"
+PC_VERSION = "5.1.1-preview.2-pc" if PREVIEW_BUILD else "5.1.1-pc"
 STATIC_DIR = (Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static").resolve()
 
 
@@ -2373,6 +2373,8 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
             super().end_headers()
 
         def _send_json(self, code: int, obj):
+            if code >= 400 and sys.platform == "win32":
+                drain_small_rejected_body(self.connection, getattr(self, "_request_body", None))
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
