@@ -1,9 +1,18 @@
 package com.myreader.feature.reader
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReaderTapLayoutTest {
+    @Test fun lowRamOrExplicitSelectionSuppressesOnlyLookAhead() {
+        assertTrue(readerMayPrefetch(ReaderChromeOptions(), false))
+        assertFalse(readerMayPrefetch(ReaderChromeOptions(), true))
+        assertFalse(readerMayPrefetch(ReaderChromeOptions(lowMemory = true), false))
+        assertEquals(ReaderTapAction.NEXT, readerTapAction(ReaderTapLayout.CLASSIC, 0.9f, 0.5f))
+    }
+
     @Test fun classicKeepsMangaDirectionAndMiddleToolbar() {
         assertEquals(ReaderTapAction.NEXT, readerTapAction(ReaderTapLayout.CLASSIC, 0.15f, 0.5f, rtl = true))
         assertEquals(ReaderTapAction.PREVIOUS, readerTapAction(ReaderTapLayout.CLASSIC, 0.85f, 0.5f, rtl = true))

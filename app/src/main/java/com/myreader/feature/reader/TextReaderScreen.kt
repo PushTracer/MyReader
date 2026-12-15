@@ -244,6 +244,7 @@ fun TextReaderScreen(
 ) {
     val context = LocalContext.current
     val (tapLayout, setTapLayout) = rememberReaderTapLayout()
+    val (chrome, setChrome) = rememberReaderChrome()
     val scope = rememberCoroutineScope()
     val skin = LocalSkinConfig.current
     val prefs = remember(context) { TextReaderPrefs(context) }
@@ -297,7 +298,7 @@ fun TextReaderScreen(
     var showHud by remember { mutableStateOf(true) }
     var showAssistant by remember { mutableStateOf(false) }
     var showTocSheet by remember { mutableStateOf(false) }
-    var showTabletTocRail by remember(isExpandedScreen) { mutableStateOf(false) }
+    var showTabletTocRail by rememberSaveable(item.id) { mutableStateOf(false) }
     var showTypographySheet by remember { mutableStateOf(false) }
     var showSearchDialog by remember { mutableStateOf(false) }
     var showPurifyDialog by remember { mutableStateOf(false) }
@@ -1013,7 +1014,7 @@ fun TextReaderScreen(
                             .padding(horizontal = 18.dp, vertical = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        ReaderTapPicker(tapLayout, setTapLayout)
+                        ReaderTapPicker(tapLayout, setTapLayout, chrome, setChrome)
                         PageNavigator(currentChapterIndex, chapters.size, "章") { chapter ->
                             if (chapter != currentChapterIndex) {
                                 currentPageInChapter = 0
@@ -1041,7 +1042,7 @@ fun TextReaderScreen(
                                 active = false,
                                 onClick = { showTypographySheet = true }
                             )
-                            ReaderActionPill(
+                            if (!chrome.compact || isSpeaking) ReaderActionPill(
                                 icon = if (isSpeaking) Icons.Rounded.Stop else Icons.Rounded.Headphones,
                                 label = if (isSpeaking) "停听书" else "听书",
                                 active = isSpeaking,
@@ -1050,13 +1051,13 @@ fun TextReaderScreen(
                                     else ttsManager.speakText(displayChapterText, "$currentTitle · ${item.title}")
                                 }
                             )
-                            ReaderActionPill(
+                            if (!chrome.compact) ReaderActionPill(
                                 icon = Icons.Rounded.TextFields,
                                 label = "声源",
                                 active = showTtsSettingsSheet || sleepMinutes > 0,
                                 onClick = { showTtsSettingsSheet = true }
                             )
-                            ReaderActionPill(
+                            if (!chrome.compact || autoScrollActive) ReaderActionPill(
                                 icon = if (autoScrollActive) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
                                 label = if (autoScrollActive) "停滚屏" else "自动滚屏",
                                 active = autoScrollActive,

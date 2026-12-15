@@ -1,5 +1,6 @@
 package com.myreader.feature.reader
 
+import android.app.ActivityManager
 import android.content.Context
 import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.DropdownMenu
@@ -55,12 +56,47 @@ internal fun rememberReaderTapLayout(): Pair<ReaderTapLayout, (ReaderTapLayout) 
     }
 }
 
+internal data class ReaderChromeOptions(val compact: Boolean = false, val lowMemory: Boolean = false)
+
+internal fun readerMayPrefetch(options: ReaderChromeOptions, lowRamDevice: Boolean): Boolean =
+    !options.lowMemory && !lowRamDevice
+
 @Composable
-internal fun ReaderTapPicker(layout: ReaderTapLayout, onChange: (ReaderTapLayout) -> Unit) {
+internal fun rememberReaderChrome(): Pair<ReaderChromeOptions, (ReaderChromeOptions) -> Unit> {
+    val context = LocalContext.current
+    val prefs = remember(context) { context.getSharedPreferences("myreader_touch_controls", Context.MODE_PRIVATE) }
+    var chrome by remember(prefs) { mutableStateOf(ReaderChromeOptions(
+        compact = prefs.getBoolean("compact_tools", false), lowMemory = prefs.getBoolean("low_ram", false))) }
+    return chrome to { changed ->
+        chrome = changed
+        prefs.edit().putBoolean("compact_tools", changed.compact).putBoolean("low_ram", changed.lowMemory).apply()
+    }
+}
+
+@Composable
+internal fun rememberReaderLookAhead(options: ReaderChromeOptions): Boolean {
+    val context = LocalContext.current
+    val lowRam = remember(context) {
+        runCatching { context.getSystemService(ActivityManager::class.java)?.isLowRamDevice == true }.getOrDefault(false)
+    }
+    return readerMayPrefetch(options, lowRam)
+}
+
+@Composable
+internal fun ReaderTapPicker(
+    layout: ReaderTapLayout,
+    onChange: (ReaderTapLayout) -> Unit,
+    chrome: ReaderChromeOptions,
+    onChangeChrome: (ReaderChromeOptions) -> Unit
+) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         TextButton(onClick = { expanded = true }) { Text("触控 · ${layout.label}") }
         DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(text = { Text(if (chrome.compact) "显示完整工具栏" else "使用精简工具栏") },
+                onClick = { expanded = false; onChangeChrome(chrome.copy(compact = !chrome.compact)) })
+            DropdownMenuItem(text = { Text(if (chrome.lowMemory) "恢复正常预读" else "省内存：不预读图片或 PDF 页") },
+                onClick = { expanded = false; onChangeChrome(chrome.copy(lowMemory = !chrome.lowMemory)) })
             ReaderTapLayout.entries.forEach { candidate ->
                 val help = when (candidate) {
                     ReaderTapLayout.LEFT_HAND, ReaderTapLayout.RIGHT_HAND -> "同侧下半部前进、上半部返回"
