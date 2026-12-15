@@ -127,6 +127,25 @@ class OnlineDownloadReliabilityTest {
     }
 
     @Test
+    fun selectedCacheKeepsTrackingPositionAndSurvivesReopen() = withSite { base ->
+        val cache = OnlineChapterCache(temp.root)
+        val record = OnlineReadingRecord("|book", "书", "book")
+        val book = record.toSearchResult()
+        val chapters = listOf(ScrapedChapter("一", "$base/novel"), ScrapedChapter("二", "$base/broken"))
+        cache.subscribe(record, chapters, "zh")
+        val before = cache.updates.value
+        assertEquals(1, cache.cacheSelected(record, book, chapters, "zh", "data", engine, listOf(0, 0)) { _, _, _ -> })
+        assertEquals(before, cache.updates.value)
+        assertEquals(setOf(0), OnlineChapterCache(temp.root).cachedIndices(book, chapters, "data"))
+        for (invalid in listOf(emptyList(), listOf(-1), listOf(2), (0..12).toList())) {
+            assertTrue(runCatching {
+                cache.cacheSelected(record, book, List(13) { chapters[0] }.take(if (invalid.size > 12) 13 else 2),
+                    "zh", "data", engine, invalid) { _, _, _ -> }
+            }.isFailure)
+        }
+    }
+
+    @Test
     fun emptyRefreshCannotReplaceSavedNovelCatalog() = withSite { base ->
         val cache = OnlineChapterCache(temp.root)
         val record = OnlineReadingRecord("|book", "书", "book")
@@ -173,7 +192,9 @@ class OnlineDownloadReliabilityTest {
         assertEquals(saved, cache.cached(book, good.url, "data-saver"))
         val file = File(URI(saved.imageUrls.single()))
         assertArrayEquals(png, file.readBytes())
+        assertEquals(setOf(1), cache.cachedIndices(book, catalog, "data"))
         file.writeBytes(png.copyOf(32))
+        assertTrue(cache.cachedIndices(book, catalog, "data").isEmpty())
         assertNull(cache.cached(book, good.url, "data"))
         assertEquals(catalog, OnlineChapterCache(temp.root).savedCatalog(record.key, "zh"))
     }

@@ -2276,6 +2276,37 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     }
   }
 
+  function openOfflineChapters(book) {
+    openModal('离线章节', `
+      <p class="muted">${esc(book.title)} · ${esc(book.sourceName || '本机缓存')}</p>
+      <input class="text-input" type="search" placeholder="筛选已下载章节" aria-label="筛选已下载章节" />
+      <div class="list-table" data-offline-items aria-live="polite">正在检查本机文件…</div>`, async modal => {
+      const list = modal.querySelector('[data-offline-items]');
+      const input = modal.querySelector('input');
+      try {
+        const { items } = await api('/api/novel/offline?key=' + encodeURIComponent(book.key));
+        if (!modal.isConnected) return;
+        const render = () => {
+          const query = input.value.trim().toLowerCase();
+          const visible = items.filter(item => item.title.toLowerCase().includes(query));
+          list.replaceChildren();
+          if (!visible.length) list.textContent = items.length ? '没有匹配的章节' : '还没有本机章节。联网后可在追更书架点下载按钮。';
+          for (const item of visible) {
+            const button = document.createElement('button');
+            button.className = 'btn list-row';
+            button.textContent = item.title;
+            button.onclick = () => { closeModal(); openItem(item); };
+            list.appendChild(button);
+          }
+        };
+        input.oninput = render;
+        render();
+      } catch {
+        list.textContent = '无法加载已下载章节，请刷新本机书库';
+      }
+    });
+  }
+
   function renderOnlineReads(reads, expanded) {
     return `<details class="online-reads" ${expanded ? 'open' : ''}>
       <summary><strong>追更书架 / 最近在看</strong><span class="muted">${reads.length} 本</span></summary>
@@ -2284,10 +2315,12 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           ${discoveryCover({ ...book, referer: book.bookUrl })}
           <div class="online-reads-copy">
             <strong title="${esc(book.title)}">${esc(book.title)}</strong>
+            <small class="muted">${esc(book.sourceName || '直连站点')}</small>
             <small class="muted" title="${esc(readingProgress(book))}">${esc(readingProgress(book) || '尚未开始阅读')}</small>
             ${book.isFavorite ? `<span class="online-favorite-badge">${icon('star', 12)} 已追更${book.checkedAt && !book.checkError ? ` · ${book.uncachedChapters} 章未缓存` : ''}</span>` : ''}
             ${book.isFavorite && book.checkError ? `<small class="muted" title="${esc(book.checkError)}">检查失败</small>` : ''}
           </div>
+          ${book.isFavorite ? `<button class="btn sm" data-read-index="${index}" data-read-action="offline" aria-label="查看离线章节">离线</button>` : ''}
           <button class="btn sm" data-read-index="${index}" data-read-action="resume">${book.lastChapterUrl ? '继续阅读' : '查看目录'}</button>
           ${book.isFavorite ? `<button class="btn icon-btn" data-read-index="${index}" data-read-action="check"
             title="检查更新" aria-label="检查更新">${icon('refresh', 14)}</button>
@@ -2518,7 +2551,8 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       if (button.dataset.readAction) {
         const read = reads[Number(button.dataset.readIndex)];
         const action = button.dataset.readAction;
-        if (action === 'resume') openDiscoveryBook(read, read);
+        if (action === 'offline') openOfflineChapters(read);
+        else if (action === 'resume') openDiscoveryBook(read, read);
         else if (action === 'check' || action === 'cache') runSubscription(button, read, action);
         else {
           button.disabled = true;

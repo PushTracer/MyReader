@@ -396,6 +396,18 @@ fun WebNovelScreen(
         }
     }
 
+    fun cacheRange(book: ScrapedSearchResult, chapters: List<ScrapedChapter>, record: OnlineReadingRecord, range: IntRange) {
+        val lang = mangaDexLang
+        val quality = mangaDexQuality
+        val indices = range.map { it - 1 }
+        taskManager.enqueue(title = "离线缓存：《${book.title}》", kind = TaskKind.IMPORT_LIBRARY) { reporter ->
+            val count = chapterCache.cacheSelected(record, book, chapters, lang, quality, scraper, indices) { done, total, title ->
+                reporter.update(done.toFloat() / total.coerceAtLeast(1), "$done/$total · $title")
+            }
+            "已确认 $count 章可离线阅读"
+        }
+    }
+
     fun triggerSearch(query: String = keywordOrUrl, sourceId: String? = null) {
         val q = query.trim()
         if (q.isEmpty()) return
@@ -895,6 +907,12 @@ fun WebNovelScreen(
                     val record = remember(readingRecords, selected) { readingStore.find(selected.sourceId, selected.bookUrl) }
                     Surface(Modifier.weight(1f).fillMaxHeight(), shape = RoundedCornerShape(18.dp)) {
                         key(selected.sourceId, selected.bookUrl, mangaDexLang) {
+                            val revision by chapterCache.cacheRevision.collectAsState()
+                            var cached by remember(catalog, mangaDexQuality) { mutableStateOf(emptySet<Int>()) }
+                            LaunchedEffect(revision, catalog, mangaDexQuality) {
+                                if (revision > 0) kotlinx.coroutines.delay(300L)
+                                cached = chapterCache.cachedIndices(selected, catalog, mangaDexQuality)
+                            }
                             DiscoveryDetailPane(
                                 book = selected,
                                 catalog = catalog,
@@ -911,6 +929,10 @@ fun WebNovelScreen(
                                 },
                                 onToggleFavorite = { toggleSubscription(selected) },
                                 pendingUpdates = record?.let { chapterUpdates[OnlineChapterCache.updateKey(it.key, mangaDexLang)]?.pending } ?: 0,
+                                cached = cached,
+                                onCacheRange = record?.takeIf { it.isFavorite }?.let { rec ->
+                                    { range -> cacheRange(selected, catalog, rec, range) }
+                                },
                                 onCacheLatest = record?.takeIf { it.isFavorite }?.let { rec ->
                                     { cacheLatest(selected, catalog, rec) }
                                 },

@@ -1451,6 +1451,10 @@ class DesktopApiTests(HttpTests):
                     task("cache")
                     task("cache")
                 self.assertEqual([chapter["url"] for chapter in chapters], cached)
+                route = "/api/novel/offline?" + myreader_pc_server.urllib.parse.urlencode({"key": read["key"]})
+                offline = self.json_request("GET", route)["items"]
+                self.assertEqual([media + " - Chapter 1", media + " - Chapter 2"], [entry["title"] for entry in offline])
+                self.assertFalse(any("_path" in entry for entry in offline))
                 item = self.catalog()[media + " - Chapter 1"]
                 self.assertEqual(media, item["mediaType"])
 
@@ -1877,7 +1881,7 @@ class DesktopApiTests(HttpTests):
 
     def test_wikisource_classics_search_catalog_text_and_save(self):
         source = {"sourceId": "builtin_novel_wikisource_zh"}
-        self.assertEqual("4.5.0-pc", self.json_request("GET", "/api/info")["version"])
+        self.assertEqual("4.6.0-pc", self.json_request("GET", "/api/info")["version"])
         with patch.object(pc_engines, "_public_fetch") as fetch:
             for simplified, traditional, page in (
                 ("水浒传", "水滸傳", "水滸傳_(120回本)"), ("红楼梦", "紅樓夢", "紅樓夢"),

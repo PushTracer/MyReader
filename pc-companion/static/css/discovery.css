@@ -247,7 +247,7 @@
 .online-reads summary .muted { margin-left: 9px; font-size: .85em; }
 .online-reads > p { margin: 7px 0 0; font-size: .88em; }
 .online-reads-strip { display: flex; gap: 8px; margin-top: 8px; padding-bottom: 4px; overflow-x: auto; scrollbar-width: thin; }
-.online-reads-card { display: flex; align-items: center; gap: 8px; flex: 0 0 min(314px, 97%); min-width: 0; padding: 6px;
+.online-reads-card { display: flex; align-items: center; gap: 8px; flex: 0 0 min(460px, 97%); min-width: 0; padding: 6px;
   border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
 .online-reads-card .discovery-cover { width: 34px; }
 .online-reads-card .discovery-cover .icon { width: 17px; }
@@ -359,3 +359,9 @@
 .tile-copy :is(strong, small) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tile-copy small { color: var(--muted); font-size: .84em; }
 
+
+.online-reads-card { flex-wrap: wrap; }
+.online-reads-card .online-reads-copy { min-width: 110px; }
+.online-reads-card .online-favorite-badge { flex-wrap: wrap; }
+[data-offline-items] { max-height: 52vh; overflow-y: auto; margin-top: 12px; }
+[data-offline-items] button.list-row { width: 100%; white-space: normal; text-align: start; justify-content: start; }

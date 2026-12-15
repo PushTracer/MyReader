@@ -319,6 +319,8 @@ internal fun DiscoveryDetailPane(
     onToggleFavorite: () -> Unit = {},
     pendingUpdates: Int = 0,
     onCacheLatest: (() -> Unit)? = null,
+    cached: Set<Int> = emptySet(),
+    onCacheRange: ((IntRange) -> Unit)? = null,
     onBack: () -> Unit,
     onOpenChapter: (Int) -> Unit,
     onDownload: (IntRange) -> Unit
@@ -334,8 +336,16 @@ internal fun DiscoveryDetailPane(
 
     var query by remember(book.sourceId, book.bookUrl) { mutableStateOf("") }
     var newestFirst by remember(book.sourceId, book.bookUrl) { mutableStateOf(false) }
-    val visibleIndices = remember(catalog, query, newestFirst) {
-        chapterIndices(catalog, query, newestFirst)
+    var offlineOnly by remember { mutableStateOf(false) }
+    var selectCache by remember { mutableStateOf(false) }
+    val visibleIndices = remember(catalog, query, newestFirst, offlineOnly, cached) {
+        val all = chapterIndices(catalog, query, newestFirst)
+        if (offlineOnly) all.filter { it in cached } else all
+    }
+    if (selectCache && catalog.isNotEmpty() && onCacheRange != null) {
+        OfflineRangeDialog(book, catalog, resumeIdx.coerceAtLeast(0) + 1, cacheOnly = true,
+            onDismiss = { selectCache = false },
+            onConfirm = { range -> selectCache = false; onCacheRange(range) })
     }
     var showRange by remember { mutableStateOf(false) }
     if (showRange && catalog.isNotEmpty()) {
@@ -426,6 +436,16 @@ internal fun DiscoveryDetailPane(
                     }
                 }
 
+                if (catalog.isNotEmpty() && (onCacheRange != null || cached.isNotEmpty() || offlineOnly)) {
+                    Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                        FilterChip(selected = offlineOnly, onClick = { offlineOnly = !offlineOnly },
+                            label = { Text("仅看已缓存 · ${cached.size}") })
+                        if (onCacheRange != null) {
+                            TextButton(onClick = { selectCache = true }, enabled = !loading) { Text("选章缓存") }
+                        }
+                    }
+                    if (offlineOnly && cached.isEmpty()) Text("当前目录还没有可离线阅读的章节")
+                }
                 if (onCacheLatest != null) {
                     TextButton(onClick = onCacheLatest, enabled = catalog.isNotEmpty() && !loading) {
                         Icon(Icons.Rounded.CloudDownload, null, Modifier.size(16.dp))
@@ -459,7 +479,7 @@ internal fun DiscoveryDetailPane(
                             }),
                             shape = RoundedCornerShape(14.dp)
                         )
-                        if (visibleIndices.isEmpty()) Text("没有匹配的章节，请换个关键词")
+                        if (visibleIndices.isEmpty() && query.isNotBlank()) Text("没有匹配的章节，请换个关键词")
                     }
                 }
                 if (loading) {
@@ -487,7 +507,7 @@ internal fun DiscoveryDetailPane(
                 )
             ) {
                 Text(
-                    text = "${if (isLastRead) "▸ " else ""}${idx + 1} · ${chap.title}",
+                    text = "${if (isLastRead) "▸ " else ""}${if (idx in cached) "已缓存 · " else ""}${idx + 1} · ${chap.title}",
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = if (isLastRead) FontWeight.SemiBold else FontWeight.Normal,
                     color = if (isLastRead) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
@@ -503,9 +523,9 @@ internal fun DiscoveryDetailPane(
 @Composable
 internal fun OfflineRangeDialog(
     book: ScrapedSearchResult, chapters: List<ScrapedChapter>, current: Int,
-    onDismiss: () -> Unit, onConfirm: (IntRange) -> Unit
+    cacheOnly: Boolean = false, onDismiss: () -> Unit, onConfirm: (IntRange) -> Unit
 ) {
-    val limit = book.offlineLimit
+    val limit = if (cacheOnly) 12 else book.offlineLimit
     val unit = if (book.isComic) "话" else "章"
     fun endOfBatch(first: Int) = minOf(chapters.size, first + limit - 1)
     var startText by remember { mutableStateOf(current.toString()) }
@@ -520,9 +540,10 @@ internal fun OfflineRangeDialog(
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("离线保存到书库") },
+        title = { Text(if (cacheOnly) "缓存到追更书架" else "离线保存到书库") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (cacheOnly) Text("跳过已有缓存，追更位置保持不变。需要独立文件请用离线保存。")
                 Text("按目录顺序编号，共 ${chapters.size} $unit，每批最多 $limit $unit。可跳过受限章节。")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
@@ -561,7 +582,7 @@ internal fun OfflineRangeDialog(
         },
         confirmButton = {
             Button(enabled = valid, onClick = { onConfirm(start..end) }) {
-                Text(if (valid) "保存 ${end - start + 1} $unit" else "保存")
+                Text(if (cacheOnly) "缓存" else if (valid) "保存 ${end - start + 1} $unit" else "保存")
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }

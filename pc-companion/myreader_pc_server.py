@@ -145,7 +145,7 @@ from pc_companion.thumbnails import PcThumbnailManager
 from pc_companion.vault import ApiError, PcVault, RequestBody
 
 
-PC_VERSION = "4.5.0-pc"
+PC_VERSION = "4.6.0-pc"
 STATIC_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static"
 
 
@@ -1903,6 +1903,16 @@ class PcLibraryIndex(NotesMixin):
                 "uncachedChapters": checked.get("uncached", 0),
                 "checkError": checked.get("error", "")}
 
+    def offline_chapters(self, key):
+        with self._lock:
+            if not key or not self._store.get_record("online_reads", key):
+                raise KeyError("Unknown subscription")
+            state = self._subscription_state(key)
+            cache, order = state.get("cached", {}), state.get("chapterOrder", {})
+            ids = list(dict.fromkeys(cache[url] for url in sorted(cache, key=lambda url: order.get(url, len(order)))))
+            return [public_item(self._items_by_id[item_id]) for item_id in ids
+                    if self._indexed_path(item_id) is not None]
+
     def start_subscriptions(self):
         if self._subscription_thread is not None:
             return
@@ -1973,7 +1983,9 @@ class PcLibraryIndex(NotesMixin):
                 details = PcWebNovelScraper.fetch_book_details(item["bookUrl"], source, lang)
                 chapters = list({chapter["url"]: chapter for chapter in details["chapters"]}.values())
                 missing = [chapter for chapter in chapters if chapter["url"] not in cached]
-                checked.update(available=len(chapters), uncached=len(missing))
+                # Maintain catalog order even when chapters are backfilled after a removal.
+                order = {chapter["url"]: i for i, chapter in enumerate(chapters)}
+                checked.update(available=len(chapters), uncached=len(missing), chapterOrder=order)
                 save()
                 if not cache:
                     return {"resultMessage": f"{len(missing)} uncached / {len(chapters)} chapters"}
@@ -2633,6 +2645,8 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                     result = {"sources": index.novel_sources()}
                 case ("novel", "reading-list"):
                     result = {"items": index.online_reads()}
+                case ("novel", "offline"):
+                    result = {"items": index.offline_chapters(query.get("key"))}
                 case ("novel", "image-proxy"):
                     source = index._source_runtime(index.novel_source(query["sourceId"])) if query.get("sourceId") else {}
                     data, mime = fetch_online_image(query.get("url"), query.get("referer", ""),
