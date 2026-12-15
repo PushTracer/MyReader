@@ -110,6 +110,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
@@ -124,6 +125,8 @@ fun WebNovelScreen(
     isPrimaryTab: Boolean = false,
     isExpandedScreen: Boolean = false,
     onBookDownloaded: (LibraryItemEntity) -> Unit,
+    resumeRequestKey: String? = null,
+    onResumeRequestConsumed: () -> Unit = {},
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -373,6 +376,21 @@ fun WebNovelScreen(
                 else catalogMessage = "原章节不在当前目录中，请选择章节；未改动已保存位置"
             }
         }
+    }
+
+    LaunchedEffect(resumeRequestKey) {
+        val key = resumeRequestKey ?: return@LaunchedEffect
+        val record = readingStore.records.value.firstOrNull { it.key == key }
+        if (record != null) {
+            val source = savedSources.firstOrNull { it.id == record.sourceId }
+                ?: withContext(Dispatchers.IO) {
+                    database.bookSourceDao().observeAll().catch { emit(emptyList()) }.first()
+                        .firstOrNull { it.id == record.sourceId }
+                }
+            activeSourceType = record.sourceType
+            openBookDetail(record.toSearchResult(source), record)
+        }
+        onResumeRequestConsumed()
     }
 
     fun toggleSubscription(book: ScrapedSearchResult) {
@@ -939,6 +957,10 @@ fun WebNovelScreen(
                                 message = catalogMessage,
                                 onRetry = { openBookDetail(selected) },
                                 savedRecord = record,
+                                readingAnchors = record?.let { readingStore.anchors(it.key) }.orEmpty(),
+                                onRestoreAnchor = { anchor ->
+                                    record?.let { openBookDetail(selected, anchor.restoreRequest(it)) }
+                                },
                                 mangaDexLang = mangaDexLang,
                                 onSelectMangaDexLang = { lang ->
                                     mangaDexLang = lang

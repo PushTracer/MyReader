@@ -1600,7 +1600,10 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         if (reads.length > 6) reads.pop();
       }
     }
-    return { recent: reads[0], reads, handoff };
+    const online = state.novel.reads.reduce((latest, read) => (
+      read.lastChapterUrl && (!latest || (read.lastReadAt || read.updatedAt) > (latest.lastReadAt || latest.updatedAt)) ? read : latest
+    ), null);
+    return { recent: reads[0], reads, handoff, online };
   }
 
   function updateProgressBar(container, pct) {
@@ -1612,8 +1615,31 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
 
   function updateShelfResume() {
     const host = $('#tab-bookshelf');
-    const strip = host.querySelector('.resume-strip');
-    const { recent, handoff, reads } = shelfResume();
+    const strip = host.querySelector('.resume-strip:not(.online-resume-strip)');
+    const onlineStrip = host.querySelector('.online-resume-strip');
+    const { recent, handoff, reads, online } = shelfResume();
+    if (!online && onlineStrip) {
+      onlineStrip.remove();
+      shelfWindow?.refresh();
+    } else if (online) {
+      const onlineKey = JSON.stringify([online.key, online.lastChapterUrl, online.lastChapterTitle, online.title, online.lastOffset]);
+      if (onlineStrip?.dataset.key !== onlineKey) {
+        const card = document.createElement('div');
+        card.className = 'resume-strip online-resume-strip';
+        card.dataset.key = onlineKey;
+        card.innerHTML = `<div class="resume-copy">
+          <span class="resume-label">发现续读</span>
+          <strong>${esc(online.title)} · ${esc(online.lastChapterTitle || '上次位置')}</strong></div>
+          <button class="btn primary resume-open" type="button">继续阅读</button>`;
+        card.querySelector('button').onclick = () => {
+          switchTab('novel');
+          openSavedRead(online);
+        };
+        if (onlineStrip) onlineStrip.replaceWith(card);
+        else host.prepend(card);
+        shelfWindow?.refresh();
+      }
+    }
     const resume = recent || handoff?.item;
     if (!resume) {
       if (strip) {
@@ -2279,6 +2305,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       if (revision !== onlineReadRevision) return;
       state.novel.reads = items;
       if (state.tab === 'novel' && !$('#online-reader').open) renderNovelTab();
+      else if (state.tab === 'bookshelf') updateShelfResume();
     } catch (err) {
       if (state.tab === 'novel') toast(`加载追更书架失败：${err.message}`);
     }
@@ -2294,6 +2321,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       state.novel.reads = [item, ...state.novel.reads.filter(read => read.key !== item.key)]
         .sort((a, b) => Number(b.isFavorite) - Number(a.isFavorite) || b.updatedAt - a.updatedAt);
       if (state.tab === 'novel' && !$('#online-reader').open && !document.hidden) renderNovelTab();
+      else if (state.tab === 'bookshelf') updateShelfResume();
       return item;
     });
   }
@@ -2311,7 +2339,8 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     }
   }
 
-  const offlineSnapshot = (book, opts) => api('/api/novel/offline?key=' + encodeURIComponent(book.key), opts);
+  const offlineSnapshot = (book, history = null) => api('/api/novel/offline?' + new URLSearchParams(
+    history == null ? { key: book.key } : { key: book.key, history }));
 
   function openPreparedReader(book, plan) {
     if (!plan?.chapters?.length) return false;
@@ -2319,16 +2348,42 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     return true;
   }
 
-  async function resumeTrackedRead(button, read) {
-    if (!read.isFavorite || !read.lastChapterUrl) return openDiscoveryBook(read, read);
-    button.disabled = true;
+  let onlineOpening = 0;
+
+  async function openSavedRead(read, anchor = null) {
+    const pending = ++onlineOpening;
+    const request = anchor ? { ...read, ...anchor } : read;
+    if (!request.lastChapterUrl) return openDiscoveryBook(read, request);
     try {
-      const { plan } = await offlineSnapshot(read);
-      if (!button.isConnected || state.tab !== 'novel') return;
-      if (plan?.chapters?.[0]?.url === read.lastChapterUrl && openPreparedReader(read, plan)) return;
+      const { plan } = await offlineSnapshot(read, anchor?.savedAt);
+      if (pending !== onlineOpening || state.tab !== 'novel') return;
+      if (plan?.chapters?.[0]?.url === request.lastChapterUrl && openPreparedReader(read, plan)) return;
     } catch { /* Without a usable local cache, use the normal online opening path. */ }
-    finally { button.disabled = false; }
-    if (button.isConnected && state.tab === 'novel') openDiscoveryBook(read, read);
+    if (pending === onlineOpening && state.tab === 'novel') openDiscoveryBook(read, request);
+  }
+
+  function openOnlinePositionHistory(read) {
+    openModal('阅读位置历史', '<div data-online-anchors role="status">正在读取本机历史…</div>', async modal => {
+      const list = modal.querySelector('[data-online-anchors]');
+      try {
+        const { anchors } = await api('/api/novel/reading-history?' + new URLSearchParams({ key: read.key }));
+        if (!modal.isConnected) return;
+        if (!anchors.length) {
+          list.textContent = '还没有跳转前的位置';
+          return;
+        }
+        list.className = 'list-table';
+        list.replaceChildren(...anchors.map(anchor => {
+          const button = document.createElement('button');
+          button.className = 'btn list-row';
+          button.textContent = anchor.lastChapterTitle || `第 ${anchor.lastChapterIndex + 1} 章`;
+          button.onclick = () => { closeModal(); openSavedRead(read, anchor); };
+          return button;
+        }));
+      } catch (err) {
+        if (modal.isConnected) list.textContent = err.message;
+      }
+    });
   }
 
   function openOfflineChapters(book) {
@@ -2400,6 +2455,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           </div>
           ${book.isFavorite ? `<button class="btn sm" data-read-index="${index}" data-read-action="offline" aria-label="查看离线章节">离线</button>` : ''}
           <button class="btn sm" data-read-index="${index}" data-read-action="resume">${book.lastChapterUrl ? '继续阅读' : '查看目录'}</button>
+          ${book.lastChapterUrl ? `<button class="btn sm" data-read-index="${index}" data-read-action="positions">位置历史</button>` : ''}
           ${book.isFavorite ? `<button class="btn icon-btn" data-read-index="${index}" data-read-action="check"
             title="检查更新" aria-label="检查更新">${icon('refresh', 14)}</button>
           <button class="btn icon-btn" data-read-index="${index}" data-read-action="cache"
@@ -2630,7 +2686,8 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         const read = reads[Number(button.dataset.readIndex)];
         const action = button.dataset.readAction;
         if (action === 'offline') openOfflineChapters(read);
-        else if (action === 'resume') resumeTrackedRead(button, read);
+        else if (action === 'resume') openSavedRead(read);
+        else if (action === 'positions') openOnlinePositionHistory(read);
         else if (action === 'check' || action === 'cache') runSubscription(button, read, action);
         else {
           button.disabled = true;
@@ -5367,7 +5424,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       const requests = [];
       if (changes.has('library') || changes.has('progress')) requests.push(pollLibraryVersion());
       if (changes.has('tasks')) requests.push(pollTasks());
-      if (changes.has('subscriptions') && state.tab === 'novel') requests.push(loadOnlineReads());
+      if (changes.has('subscriptions') && ['novel', 'bookshelf'].includes(state.tab)) requests.push(loadOnlineReads());
       if (changes.has('peers')) requests.push(refreshPeers().then(refreshHandoff));
       else if (changes.has('handoff')) requests.push(refreshHandoff());
       try {
@@ -5685,7 +5742,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     } catch {}
     await refreshCatalog();
     if (state.tab === 'bookshelf' && !$('#tab-bookshelf').firstElementChild) renderBookshelf();
-    await pollTasks();
+    await Promise.allSettled([pollTasks(), loadOnlineReads()]);
     startDesktopEvents();
   }
 

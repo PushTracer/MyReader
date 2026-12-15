@@ -314,6 +314,8 @@ internal fun DiscoveryDetailPane(
     message: String?,
     onRetry: () -> Unit,
     savedRecord: OnlineReadingRecord? = null,
+    readingAnchors: List<OnlineReadingAnchor> = emptyList(),
+    onRestoreAnchor: (OnlineReadingAnchor) -> Unit = {},
     mangaDexLang: String = "auto",
     onSelectMangaDexLang: (String) -> Unit = {},
     onToggleFavorite: () -> Unit = {},
@@ -343,6 +345,22 @@ internal fun DiscoveryDetailPane(
     var newestFirst by remember(book.sourceId, book.bookUrl) { mutableStateOf(false) }
     var offlineOnly by remember { mutableStateOf(false) }
     var selectCache by remember { mutableStateOf(false) }
+    var showAnchors by remember { mutableStateOf(false) }
+    if (showAnchors) {
+        AlertDialog(onDismissRequest = { showAnchors = false }, title = { Text("阅读位置历史") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    readingAnchors.forEach { anchor ->
+                        TextButton(onClick = { showAnchors = false; onRestoreAnchor(anchor) }) {
+                            val chapter = anchor.chapterTitle.ifBlank { "第 "+(anchor.chapterIndex + 1)+" 章" }
+                            val reason = if (anchor.reason == "sync") "同步前" else "跳章前"
+                            Text("$reason · $chapter", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showAnchors = false }) { Text("关闭") } })
+    }
     val visibleIndices = remember(catalog, query, newestFirst, offlineOnly, cached) {
         val all = chapterIndices(catalog, query, newestFirst)
         if (offlineOnly) all.filter { it in cached } else all
@@ -442,6 +460,9 @@ internal fun DiscoveryDetailPane(
                     }
                 }
 
+                if (readingAnchors.isNotEmpty()) {
+                    TextButton(onClick = { showAnchors = true }) { Text("阅读位置历史") }
+                }
                 if (offlinePlan != null && (onCacheRange != null || cached.isNotEmpty())) {
                     val unit = if (book.isComic) "话" else "章"
                     val through = offlinePlan.lastContinuousIndex

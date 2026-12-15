@@ -31,7 +31,8 @@ data class OnlineReadingRecord(
     val lastChapterIndex: Int = 0,
     val totalChapters: Int = 0,
     val lastOffset: Int = 0,
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val lastReadAt: Long = 0
 ) {
     val isComic: Boolean get() = sourceType == BookSourceEntity.SOURCE_TYPE_COMIC
 
@@ -48,6 +49,21 @@ data class OnlineReadingRecord(
     )
 }
 
+@Serializable
+internal data class OnlineReadingAnchor(
+    val chapterUrl: String,
+    val chapterTitle: String,
+    val chapterIndex: Int,
+    val offset: Int,
+    val reason: String,
+    val savedAt: Long
+) {
+    fun restoreRequest(record: OnlineReadingRecord): OnlineReadingRecord = record.copy(
+        lastChapterUrl = chapterUrl, lastChapterTitle = chapterTitle,
+        lastChapterIndex = chapterIndex, lastOffset = offset
+    )
+}
+
 /**
  * Crash-safe JSON persistence for Discovery online favorites ("追更书架") and reading progress
  * (last chapter URL/index + novel scroll or comic page offset), plus online reader preferences.
@@ -58,6 +74,45 @@ class OnlineReadingStore(private val storageFile: File) {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val lock = Any()
+    // Device-local history is separate: pairing shares active progress, not past positions.
+    private val historyFile = File(storageFile.absoluteFile.parentFile, storageFile.name + ".positions")
+    private val history = runCatching {
+        if (historyFile.isFile) json.decodeFromString<Map<String, List<OnlineReadingAnchor>>>(historyFile.readText(Charsets.UTF_8))
+        else emptyMap()
+    }.getOrDefault(emptyMap()).toMutableMap()
+
+    internal fun anchors(key: String): List<OnlineReadingAnchor> = synchronized(lock) { history[key].orEmpty() }
+
+    private fun rememberAnchorLocked(old: OnlineReadingRecord, next: OnlineReadingRecord, reason: String): Boolean {
+        if (old.lastChapterUrl.isBlank() || (old.lastChapterUrl == next.lastChapterUrl &&
+            (reason != "sync" || old.lastOffset == next.lastOffset))) return false
+        val anchor = OnlineReadingAnchor(old.lastChapterUrl, old.lastChapterTitle, old.lastChapterIndex,
+            old.lastOffset, reason, System.currentTimeMillis())
+        history[next.key] = (listOf(anchor) + history[old.key].orEmpty().filterNot {
+            it.chapterUrl == anchor.chapterUrl && it.offset == anchor.offset
+        }).take(8)
+        if (old.key != next.key) history.remove(old.key)
+        return true
+    }
+
+    private fun persistHistoryLocked() {
+        val keep = history.entries.sortedByDescending { it.value.firstOrNull()?.savedAt ?: 0L }
+            .take(200).associate { it.key to it.value }
+        history.keys.retainAll(keep.keys)
+        runCatching { writeAtomically(historyFile, json.encodeToString(keep)) }
+    }
+
+    private fun writeAtomically(target: File, encoded: String) {
+        val parent = target.absoluteFile.parentFile
+        parent?.mkdirs()
+        val tmp = File.createTempFile("reading-", ".tmp", parent)
+        try {
+            tmp.writeText(encoded, Charsets.UTF_8)
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            tmp.delete()
+        }
+    }
 
     private val _records = MutableStateFlow(loadFromDisk())
     val records: StateFlow<List<OnlineReadingRecord>> = _records.asStateFlow()
@@ -79,18 +134,7 @@ class OnlineReadingStore(private val storageFile: File) {
         val sorted = list
             .sortedWith(compareByDescending<OnlineReadingRecord> { it.isFavorite }.thenByDescending { it.updatedAt })
             .take(200)
-        runCatching {
-            val parent = storageFile.absoluteFile.parentFile
-            parent?.mkdirs()
-            val tmp = File.createTempFile("reading-", ".tmp", parent)
-            try {
-                tmp.writeText(json.encodeToString(sorted), Charsets.UTF_8)
-                Files.move(tmp.toPath(), storageFile.toPath(),
-                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            } finally {
-                tmp.delete()
-            }
-        }
+        runCatching { writeAtomically(storageFile, json.encodeToString(sorted)) }
         _records.value = sorted
     }
 
@@ -168,8 +212,10 @@ class OnlineReadingStore(private val storageFile: File) {
             val key = buildKey(book.sourceId, book.bookUrl)
             val current = _records.value.toMutableList()
             val idx = current.indexOfBook(book.sourceId, book.bookUrl)
+            val readTime = System.currentTimeMillis()
             val updated = if (idx >= 0) {
-                val old = current[idx].withSource(book)
+                val previous = current[idx]
+                val old = previous.withSource(book)
                 val next = old.copy(
                     title = book.title.ifBlank { old.title },
                     author = book.author.ifBlank { old.author },
@@ -180,8 +226,10 @@ class OnlineReadingStore(private val storageFile: File) {
                     lastChapterIndex = chapterIndex.coerceAtLeast(0),
                     totalChapters = totalChapters.coerceAtLeast(old.totalChapters),
                     lastOffset = offset.coerceAtLeast(0),
-                    updatedAt = System.currentTimeMillis()
+                    updatedAt = readTime,
+                    lastReadAt = readTime
                 )
+                if (rememberAnchorLocked(previous, next, "chapter")) persistHistoryLocked()
                 current[idx] = next
                 next
             } else {
@@ -201,7 +249,8 @@ class OnlineReadingStore(private val storageFile: File) {
                     lastChapterIndex = chapterIndex.coerceAtLeast(0),
                     totalChapters = totalChapters.coerceAtLeast(0),
                     lastOffset = offset.coerceAtLeast(0),
-                    updatedAt = System.currentTimeMillis()
+                    updatedAt = readTime,
+                    lastReadAt = readTime
                 )
                 current.add(0, created)
                 created
@@ -213,6 +262,7 @@ class OnlineReadingStore(private val storageFile: File) {
 
     fun remove(key: String) {
         synchronized(lock) {
+            if (history.remove(key) != null) persistHistoryLocked()
             persistLocked(_records.value.filterNot { it.key == key })
         }
     }
@@ -221,13 +271,16 @@ class OnlineReadingStore(private val storageFile: File) {
         synchronized(lock) {
             val local = _records.value.associateBy { it.key }.toMutableMap()
             var changed = false
+            var historyChanged = false
             for (record in incoming) {
                 val previous = local[record.key]
                 if (previous == null || record.updatedAt > previous.updatedAt) {
+                    if (previous != null && rememberAnchorLocked(previous, record, "sync")) historyChanged = true
                     local[record.key] = record
                     changed = true
                 }
             }
+            if (historyChanged) persistHistoryLocked()
             if (changed) persistLocked(local.values.toList())
         }
     }

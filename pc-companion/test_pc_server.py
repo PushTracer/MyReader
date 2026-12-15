@@ -1553,6 +1553,22 @@ class DesktopApiTests(HttpTests):
         self.assertEqual((10, 11, 1), (plan["through"], plan["firstGap"], plan["missing"]))
         self.assertEqual(0.6, next(item for item in self.index.online_reads() if item["key"] == read["key"])["lastOffset"])
 
+    def test_online_history_keeps_previous_offset_and_never_sends_it_as_active_progress(self):
+        base = "https://example.org/history"
+        body = {"sourceId": "builtin_novel_wikisource_zh", "bookUrl": base, "title": "Example"}
+        route = "/api/novel/reading-list"
+        self.post(route, {**body, "lastChapterUrl": base + "/one", "lastChapterTitle": "One", "lastOffset": 0.1})
+        self.post(route, {**body, "lastChapterUrl": base + "/one", "lastChapterTitle": "One", "lastOffset": 0.6})
+        read = self.post(route, {**body, "lastChapterUrl": base + "/two", "lastChapterTitle": "Two", "lastOffset": 0.4})
+        query = myreader_pc_server.urllib.parse.urlencode({"key": read["key"]})
+        history = "/api/novel/reading-history?" + query
+        first, = self.json_request("GET", history)["anchors"]
+        self.assertEqual(("One", 0.6), (first["lastChapterTitle"], first["lastOffset"]))
+        self.assertEqual(0.4, self.json_request("GET", route)["items"][0]["lastOffset"])
+        self.assertNotIn("history", read)
+        self.assertEqual(200, self.request("DELETE", route + "?" + query)[0])
+        self.json_request("GET", history, expected=404)
+
     def test_hide_covers_setting_defaults_and_persists_across_restart(self):
         route = "/api/settings"
         self.assertIs(self.json_request("GET", route)["hideCovers"], False)
@@ -1975,7 +1991,7 @@ class DesktopApiTests(HttpTests):
 
     def test_wikisource_classics_search_catalog_text_and_save(self):
         source = {"sourceId": "builtin_novel_wikisource_zh"}
-        self.assertEqual("5.1.0-pc", self.json_request("GET", "/api/info")["version"])
+        self.assertEqual("5.1.1-pc", self.json_request("GET", "/api/info")["version"])
         with patch.object(pc_engines, "_public_fetch") as fetch:
             for simplified, traditional, page in (
                 ("水浒传", "水滸傳", "水滸傳_(120回本)"), ("红楼梦", "紅樓夢", "紅樓夢"),
@@ -3900,11 +3916,11 @@ class SprintAApiTests(HttpTests):
             self.assertEqual((f"{novel['sourceId']}|{novel['bookUrl']}", "", 0, 100),
                              (favorite["key"], favorite["lastChapterUrl"], favorite["lastOffset"], favorite["updatedAt"]))
             progress = self.post(route, identity | reading)
-            self.assertEqual(favorite | reading | {"updatedAt": 200}, progress)
+            self.assertEqual(favorite | reading | {"updatedAt": 200, "lastReadAt": 200}, progress)
             comic = self.post(route, manga)
             self.assertEqual([progress, comic], self.json_request("GET", route)["items"])
             pinned_comic = self.post(route, {"sourceId": manga["sourceId"], "bookUrl": manga["bookUrl"], "isFavorite": True})
-            self.assertEqual(37, pinned_comic["lastOffset"])
+            self.assertEqual((37, 300), (pinned_comic["lastOffset"], pinned_comic["lastReadAt"]))
             self.assertEqual([pinned_comic, progress], self.json_request("GET", route)["items"])
             resumed = self.post(route, identity | {"lastChapterIndex": 4, "totalChapters": 23})
             self.assertEqual((reading["lastChapterUrl"], 0.375, 4),

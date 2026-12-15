@@ -335,6 +335,31 @@ def check_ui(base, index):
         assert find(".online-reader-body").evaluate("el => el.scrollTop / (el.scrollHeight - el.clientHeight)") > 0.45
         assert not network_attempts, network_attempts
         click(".online-reader-close")
+        print("OFFLINE_RESUME_UI_OK")
+
+        click('[data-tab="bookshelf"]')
+        find(".online-resume-strip").get_by_text("离线演练", exact=False).wait_for()
+        click(".online-resume-strip button")
+        find(".online-novel-prose").wait_for()
+        click(".online-reader-close")
+
+        index.save_online_read({
+            "sourceId": source, "bookUrl": base_book, "title": "离线演练",
+            "lastChapterUrl": urls[12], "lastChapterTitle": "第十三章",
+            "lastChapterIndex": 12, "lastOffset": 0.2, "totalChapters": 15,
+        })
+        page.reload(wait_until="domcontentloaded")
+        click('[data-tab="novel"]')
+        card.wait_for(state="attached")
+        if not find(".online-reads").evaluate("el => el.open"):
+            click(".online-reads summary")
+        card.locator('[data-read-action="positions"]').click()
+        find("[data-online-anchors]").get_by_text("第十二章", exact=True).click()
+        find(".online-novel-prose").wait_for()
+        assert find(".online-position").inner_text() == "离线 · 12 / 15"
+        assert not network_attempts, network_attempts
+        click(".online-reader-close")
+        print("POSITION_HISTORY_UI_OK")
         assert not errors, errors
         browser.close()
         print("DESKTOP_UI_OK")

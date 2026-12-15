@@ -148,7 +148,7 @@ from pc_companion.vault import ApiError, PcVault, RequestBody
 from pc_companion.profile import PREVIEW_BUILD
 
 
-PC_VERSION = "5.1.0-preview.3-pc" if PREVIEW_BUILD else "5.1.0-pc"
+PC_VERSION = "5.1.1-preview.1-pc" if PREVIEW_BUILD else "5.1.1-pc"
 STATIC_DIR = (Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static").resolve()
 
 
@@ -1864,8 +1864,21 @@ class PcLibraryIndex(NotesMixin):
             if ((kind == 0 and (type(offset) not in (int, float) or not 0 <= offset <= 1))
                     or (kind == 2 and (type(offset) is not int or offset < 0))):
                 raise ValueError("Invalid lastOffset")
-            item.update(sourceType=kind, isFavorite=favorite, lastOffset=offset, updatedAt=now_ms())
-            self._store.put_record("online_reads", key, item)
+            stamp = now_ms()
+            item.update(sourceType=kind, isFavorite=favorite, lastOffset=offset, updatedAt=stamp)
+            if body.get("lastChapterUrl"):
+                item["lastReadAt"] = stamp
+            with self._store.transaction():
+                if previous.get("lastChapterUrl") and item["lastChapterUrl"] != previous["lastChapterUrl"]:
+                    fields = ("lastChapterUrl", "lastChapterIndex", "lastChapterTitle", "lastOffset")
+                    history = self._store.setting(key, [], scope="online_positions")
+                    anchor = {**{field: previous[field] for field in fields},
+                              "savedAt": max(stamp, (history[0]["savedAt"] + 1) if history else stamp)}
+                    values = [old for old in history if (
+                        old.get("lastChapterUrl"), old.get("lastOffset")
+                    ) != (anchor["lastChapterUrl"], anchor["lastOffset"])]
+                    self._store.set_settings({key: [anchor, *values][:8]}, scope="online_positions")
+                self._store.put_record("online_reads", key, item)
             language = body.get("lang")
             if favorite and key not in self._subscription_jobs and language in ("auto", "zh", "zh-hk", "en", "ja"):
                 checked = self._subscription_state(key)
@@ -1877,8 +1890,17 @@ class PcLibraryIndex(NotesMixin):
     def remove_online_read(self, key):
         if not key:
             raise ValueError("A reading-list key is required")
+        with self._lock, self._store.transaction():
+            removed = bool(self._store.execute("DELETE FROM online_reads WHERE key=?", (key,)))
+            if removed:
+                self._store.set_settings({key: []}, scope="online_positions")
+            return removed
+
+    def online_anchors(self, key):
         with self._lock:
-            return bool(self._store.execute("DELETE FROM online_reads WHERE key=?", (key,)))
+            if not key or not self._store.get_record("online_reads", key):
+                raise ApiError(404, "未找到阅读记录")
+            return self._store.setting(key, [], scope="online_positions")
 
     def novel_sources(self):
         with self._lock:
@@ -1933,11 +1955,17 @@ class PcLibraryIndex(NotesMixin):
     def offline_chapters(self, key):
         return self.offline_snapshot(key)["items"]
 
-    def offline_snapshot(self, key):
+    def offline_snapshot(self, key, history_position=None):
         with self._lock:
             read = self._store.get_record("online_reads", key) if key else None
             if not read:
                 raise KeyError("Unknown subscription")
+            if history_position is not None:
+                anchors = self.online_anchors(key)
+                anchor = next((item for item in anchors if str(item.get("savedAt")) == history_position), None)
+                if not anchor:
+                    raise ApiError(404, "该位置已不在历史记录中")
+                read = {**read, **anchor}
             state = self._subscription_state(key)
             ready = self._ready_chapter_cache(state)
             order = state.get("chapterOrder", {})
@@ -1950,8 +1978,13 @@ class PcLibraryIndex(NotesMixin):
                 return {"items": items, "plan": None}
             gap = next((idx for idx in range(start, len(catalog)) if catalog[idx] not in ready), len(catalog))
             stop = min(start + self.OFFLINE_BATCH_CHAPTERS, len(catalog))
-            chapters = [{"url": catalog[idx], "index": idx, "title": self._items_by_id[ready[catalog[idx]]]["title"]}
-                        for idx in range(start, gap)]
+            prefix = read.get("title", "")[:100] + " - "
+            chapters = []
+            for idx in range(start, gap):
+                title = self._items_by_id[ready[catalog[idx]]]["title"].removeprefix(prefix)
+                if idx == start and resume and read.get("lastChapterTitle"):
+                    title = read["lastChapterTitle"]
+                chapters.append({"url": catalog[idx], "index": idx, "title": title})
             return {"items": items, "plan": {"start": start, "through": gap - 1, "firstGap": gap if gap < len(catalog) else None,
                                              "total": len(catalog), "missing": sum(url not in ready for url in catalog[start:stop]),
                                              "chapters": chapters, "lastOffset": read.get("lastOffset", 0) if resume else 0}}
@@ -2725,8 +2758,10 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                     result = {"sources": index.novel_sources()}
                 case ("novel", "reading-list"):
                     result = {"items": index.online_reads()}
+                case ("novel", "reading-history"):
+                    result = {"anchors": index.online_anchors(query.get("key"))}
                 case ("novel", "offline"):
-                    result = index.offline_snapshot(query.get("key"))
+                    result = index.offline_snapshot(query.get("key"), query.get("history"))
                 case ("novel", "offline-content"):
                     result = index.offline_chapter_content(query.get("key"), query.get("chapter"))
                 case ("novel", "image-proxy"):

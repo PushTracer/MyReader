@@ -101,6 +101,7 @@ import com.myreader.feature.pdf.PdfCompressorScreen
 import com.myreader.feature.pdf.PdfReaderScreen
 import com.myreader.feature.ppt.PptxViewerScreen
 import com.myreader.feature.reader.TextReaderScreen
+import com.myreader.feature.reader.scraper.OnlineReadingStore
 import com.myreader.feature.reader.scraper.WebNovelScreen
 import com.myreader.feature.storage.StorageSenseScreen
 import com.myreader.feature.tablet.LocalTabletNoteAccess
@@ -173,6 +174,13 @@ fun MyReaderApp(
 
     val navigation: MyReaderNavigation = viewModel()
     val activeTab by navigation.activeTab.collectAsState()
+    val onlineReadingStore = remember(context) { OnlineReadingStore.shared(context) }
+    val onlineReads by onlineReadingStore.records.collectAsState()
+    val onlineResume = remember(onlineReads) {
+        onlineReads.filter { it.lastChapterUrl.isNotBlank() }
+            .maxByOrNull { if (it.lastReadAt > 0) it.lastReadAt else it.updatedAt }
+    }
+    var requestedOnlineResume by remember { mutableStateOf<String?>(null) }
     var activeSubRoute by bindState(navigation.activeSubRoute, navigation::open)
     var gitHubEncryptedTabActive by remember { mutableStateOf(false) }
     val vaultUnlockState by container.privacyVaultManager.unlockState.collectAsState()
@@ -591,6 +599,11 @@ fun MyReaderApp(
                                     taskManager = container.backgroundTaskManager,
                                     navState = bookshelfNavState,
                                     onOpenItem = { openLibraryItem(it) },
+                                    onlineResume = onlineResume,
+                                    onResumeOnline = { key ->
+                                        requestedOnlineResume = key
+                                        selectPrimaryTab(PrimaryTab.NOVEL)
+                                    },
                                     onLivePreviewRemoteItem = { baseUrl, remote ->
                                         openLanLivePreview(baseUrl, remote, returnToLanSync = false)
                                     },
@@ -607,6 +620,8 @@ fun MyReaderApp(
                                 isPrimaryTab = true,
                                 isExpandedScreen = isExpanded,
                                 onBookDownloaded = { downloaded -> openLibraryItem(downloaded) },
+                                resumeRequestKey = requestedOnlineResume,
+                                onResumeRequestConsumed = { requestedOnlineResume = null },
                                 onBack = { selectPrimaryTab(PrimaryTab.BOOKSHELF) }
                             )
 

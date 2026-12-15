@@ -116,6 +116,7 @@ import com.myreader.core.storage.MyReaderDatabase
 import com.myreader.core.tasks.BackgroundTaskManager
 import com.myreader.core.tasks.TaskKind
 import java.io.File
+import com.myreader.feature.reader.scraper.OnlineReadingRecord
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -251,6 +252,8 @@ fun BookshelfScreen(
     taskManager: BackgroundTaskManager,
     navState: BookshelfViewState? = null,
     onOpenItem: (LibraryItemEntity) -> Unit,
+    onlineResume: OnlineReadingRecord? = null,
+    onResumeOnline: (String) -> Unit = {},
     onLivePreviewRemoteItem: (baseUrl: String, remote: LanCatalogItem) -> Unit = { _, _ -> },
     onOpenLanSync: () -> Unit = {},
     onOpenExternalSources: () -> Unit = {},
@@ -792,6 +795,21 @@ fun BookshelfScreen(
                         }
                     }
                     if (!selectionMode && recommendations) {
+                        if (activeRepo == null && onlineResume != null) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                Surface(onClick = { onResumeOnline(onlineResume.key) },
+                                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer) {
+                                    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                                        Text("发现续读", style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer)
+                                        Text(listOf(onlineResume.title, onlineResume.lastChapterTitle).filter { it.isNotBlank() }.joinToString(" · "),
+                                            style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
                         val handoffPair = peerHandoff
                         val handoffKey = handoffPair?.let { "${it.first.baseUrl}_${it.second.itemId}_${it.second.lastOpenedAt}" }
                         if (handoffPair != null && handoffKey != state.dismissedHandoffKey) {
