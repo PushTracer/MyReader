@@ -148,8 +148,8 @@ from pc_companion.vault import ApiError, PcVault, RequestBody
 from pc_companion.profile import PREVIEW_BUILD
 
 
-PC_VERSION = "5.0.1-preview.2-pc" if PREVIEW_BUILD else "5.0.1-pc"
-STATIC_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static"
+PC_VERSION = "5.0.1-preview.3-pc" if PREVIEW_BUILD else "5.0.1-pc"
+STATIC_DIR = (Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static").resolve()
 
 
 def now_ms():
@@ -862,6 +862,16 @@ class PcLibraryIndex(NotesMixin):
     def commit_upload(self, temp_path: Path, dest_path: Path, size: int, **metadata) -> dict:
         with self._lock, ExitStack() as stack:
             candidate = self._upload_destination(dest_path, size)
+            if EXT_TO_MEDIA_TYPE.get(candidate.suffix.lower()) == "COMIC":
+                staged = temp_path.resolve(strict=True)
+                try:
+                    # Validate the new bytes at their unique staging path. A prior index
+                    # of a same-size destination is not proof that the replacement is valid.
+                    if not ComicArchiveParser.is_valid(staged):
+                        raise ValueError("Comic archive has no readable image entries")
+                finally:
+                    _COMIC_ZIP_POOL.invalidate(staged)
+                ComicArchiveParser._cached.cache_clear()
             backup = None
             if candidate.exists():
                 _COMIC_ZIP_POOL.invalidate(candidate)
@@ -2241,7 +2251,7 @@ class PcLibraryIndex(NotesMixin):
 
 
 def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
-    static_root = Path(static_dir).absolute() if static_dir is not None else STATIC_DIR
+    static_root = Path(static_dir).resolve() if static_dir is not None else STATIC_DIR
 
     class MyReaderPcHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"

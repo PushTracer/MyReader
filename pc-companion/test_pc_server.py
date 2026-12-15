@@ -118,7 +118,7 @@ class EmbeddedServerTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
 
     def start_server(self, **kwargs):
         handle = start_embedded_server(self.root / "library", **kwargs)
@@ -2647,7 +2647,9 @@ class FlagshipApiTests(HttpTests):
         items = self.library()
         cache = self.root / ".myreader_thumbs"
         routes = {name: f"/api/thumb/{item['id']}" for name, item in items.items()}
-        with patch.object(pc_engines, "Image", None):
+        with (patch.object(pc_engines, "Image", None),
+              patch.object(pc_engines.PcThumbnailManager, "_windows_shell_thumbnail", return_value=None),
+              patch.object(pc_engines.PcThumbnailManager, "_windows_pdf_thumbnail", return_value=None)):
             for name in ("Image", "Comic", "EPUB3", "EPUB2", "EPUBFallback", "PDF"):
                 with self.subTest(name=name):
                     code, headers, data = self.request("GET", routes[name])

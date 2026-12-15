@@ -1,5 +1,6 @@
 pluginManagement {
     repositories {
+        gradlePluginPortal { content { includeGroup("com.google.devtools.ksp") } }
         maven { url = uri("https://maven.aliyun.com/repository/google") }
         maven { url = uri("https://maven.aliyun.com/repository/public") }
         maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
