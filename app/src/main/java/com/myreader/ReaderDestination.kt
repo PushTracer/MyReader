@@ -152,7 +152,9 @@ internal fun ReaderDestination(
     val lanProgress = remember(sub.remoteBaseUrl, sub.remoteOriginalItemId) {
         buildRemoteProgressCallback(sub)
     }
-    val progressCallback = externalProgress ?: lanProgress
+    val progressCallback: ((Long, Long, Float) -> Unit)? =
+        if (sub.noteReferenceOnly) { _, _, _ -> } else externalProgress ?: lanProgress
+    val persistLocalProgress = !sub.returnToExternalSources && !sub.noteReferenceOnly
     Column(Modifier.fillMaxSize()) {
         Box(
             Modifier.weight(1f).fillMaxWidth().then(
@@ -169,13 +171,13 @@ internal fun ReaderDestination(
                         database = container.database,
                         onRemoteProgressUpdate = progressCallback,
                         document = sub.document,
-                        persistLocalProgress = !sub.returnToExternalSources,
+                        persistLocalProgress = persistLocalProgress,
                         onBack = onClose
                     )
                     MediaType.IMAGE -> ImageViewerScreen(
                         initialItem = sub.item,
                         initialResolvedFile = sub.resolvedFile,
-                        galleryItems = if (sub.returnToExternalSources) emptyList() else publicImages,
+                        galleryItems = if (sub.returnToExternalSources || sub.noteReferenceOnly) emptyList() else publicImages,
                         remoteImageUrl = sub.remoteStreamUrl,
                         remoteImageHeaders = sub.remoteStreamHeaders,
                         document = sub.document,
@@ -189,7 +191,8 @@ internal fun ReaderDestination(
                         database = container.database,
                         onRemoteProgressUpdate = progressCallback,
                         document = sub.document,
-                        persistLocalProgress = !sub.returnToExternalSources,
+                        persistLocalProgress = persistLocalProgress,
+                        persistIntraChapterPosition = !sub.noteReferenceOnly,
                         onBack = onClose
                     )
                     MediaType.WORD -> WordEditorScreen(
@@ -198,7 +201,7 @@ internal fun ReaderDestination(
                         isExpandedScreen = useReaderSidebar,
                         libraryManager = container.libraryManager,
                         document = sub.document,
-                        readOnly = sub.returnToExternalSources || sub.isEphemeralLanPreview || sub.item.isPrivate,
+                        readOnly = sub.returnToExternalSources || sub.noteReferenceOnly || sub.isEphemeralLanPreview || sub.item.isPrivate,
                         onProgress = progressCallback,
                         onBack = onClose
                     )
@@ -209,7 +212,7 @@ internal fun ReaderDestination(
                         database = container.database,
                         onRemoteProgressUpdate = progressCallback,
                         document = sub.document,
-                        persistLocalProgress = !sub.returnToExternalSources,
+                        persistLocalProgress = persistLocalProgress,
                         onBack = onClose
                     )
                     MediaType.COMIC -> ComicReaderScreen(
@@ -219,7 +222,7 @@ internal fun ReaderDestination(
                         database = container.database,
                         onRemoteProgressUpdate = progressCallback,
                         document = sub.document,
-                        persistLocalProgress = !sub.returnToExternalSources,
+                        persistLocalProgress = persistLocalProgress,
                         onBack = onClose
                     )
                     MediaType.VIDEO -> VideoPlayerScreen(
@@ -231,7 +234,7 @@ internal fun ReaderDestination(
                         remoteEncryptedStreamSpec = sub.remoteEncryptedStreamSpec,
                         onRemoteProgressUpdate = progressCallback,
                         documentUri = sub.document?.uri,
-                        persistLocalProgress = !sub.returnToExternalSources,
+                        persistLocalProgress = persistLocalProgress,
                         onBack = onClose
                     )
                     MediaType.AUDIO -> AudiobookPlayerScreen(
@@ -242,7 +245,7 @@ internal fun ReaderDestination(
                         remoteStreamHeaders = sub.remoteStreamHeaders,
                         onRemoteProgressUpdate = progressCallback,
                         documentUri = sub.document?.uri,
-                        persistLocalProgress = !sub.returnToExternalSources,
+                        persistLocalProgress = persistLocalProgress,
                         onBack = onClose
                     )
                 }

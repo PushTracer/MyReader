@@ -60,6 +60,7 @@ internal sealed class SubRoute {
         val remoteEncryptedStreamSpec: RemoteEncryptedStreamSpec? = null,
         val document: ReaderDocument? = null,
         val returnToExternalSources: Boolean = false,
+        val noteReferenceOnly: Boolean = false,
         val openedAtMs: Long = System.currentTimeMillis()
     ) : SubRoute()
 }

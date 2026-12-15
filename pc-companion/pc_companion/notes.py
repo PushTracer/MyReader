@@ -2,6 +2,7 @@
 
 import base64
 import binascii
+import hashlib
 import html
 import io
 import json
@@ -57,6 +58,10 @@ def _terms(text):
 
 def _markdown(value):
     return re.sub(r"([\\\x60*_{}\[\]#!|~])", r"\\\1", html.escape(str(value), quote=False))
+
+
+def _export_key(value):
+    return hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:32]
 
 
 def _yaml(fields):
@@ -176,10 +181,11 @@ class NotesMixin:
                 notes = self.all_notes(book=book, tag=tag, text=text)
                 books = {}
                 archive_index = ["# MyReader Notes", ""]
-                for number, note in enumerate(notes, 1):
-                    books.setdefault(note["itemId"], []).append(dict(note, _exportId=f"note-{number:05d}"))
-                for number, group in enumerate(books.values(), 1):
-                    name = f"book-{number:04d}"
+                for note in notes:
+                    entry = f"note-{_export_key(note['itemId'])}-{_export_key(note['id'])}"
+                    books.setdefault(note["itemId"], []).append(dict(note, _exportId=entry))
+                for book_id, group in books.items():
+                    name = f"book-{_export_key(book_id)}"
                     title = group[0]["itemTitle"]
                     book_tags = sorted({t for note in group for t in note.get("tags", ())}, key=str.casefold)
                     archive_index.append(f"- [[books/{name}]] · {_markdown(' '.join(title.splitlines()))}")

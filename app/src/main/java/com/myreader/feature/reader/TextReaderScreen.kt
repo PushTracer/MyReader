@@ -240,6 +240,7 @@ fun TextReaderScreen(
     onRemoteProgressUpdate: ((position: Long, total: Long, progress: Float) -> Unit)? = null,
     document: ReaderDocument? = null,
     persistLocalProgress: Boolean = true,
+    persistIntraChapterPosition: Boolean = true,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -277,8 +278,9 @@ fun TextReaderScreen(
     var autoScrollActive by remember { mutableStateOf(false) }
     var horizontalPaging by remember { mutableStateOf(initialPrefs.horizontalPaging) }
     val initialIntra = remember(item.id) {
-        runCatching { prefs.loadIntraChapterPosition(item.id, item.lastPosition.toInt().coerceAtLeast(0)) }
-            .getOrDefault(0 to 0)
+        if (!persistIntraChapterPosition) 0 to 0 else
+            runCatching { prefs.loadIntraChapterPosition(item.id, item.lastPosition.toInt().coerceAtLeast(0)) }
+                .getOrDefault(0 to 0)
     }
     var currentPageInChapter by remember(item.id) { mutableIntStateOf(initialIntra.first) }
     val pendingScrollY = initialIntra.second
@@ -451,7 +453,8 @@ fun TextReaderScreen(
     if (loadedChapter >= 0) {
         PageProgressEffect(item.id, chapters.size, database, persistLocalProgress, onRemoteProgressUpdate) { loadedChapter }
     }
-    LaunchedEffect(item.id, scrollState) {
+    LaunchedEffect(item.id, scrollState, persistIntraChapterPosition) {
+        if (!persistIntraChapterPosition) return@LaunchedEffect
         trackReaderPosition({
             if (loadedChapter == currentChapterIndex && hasRestoredInitialIntra) {
                 Triple(currentChapterIndex, currentPageInChapter, scrollState.value)

@@ -410,7 +410,7 @@ fun MyReaderApp(
         when (val current = activeSubRoute) {
             is SubRoute.OpenItem -> {
                 val durationSec = ((System.currentTimeMillis() - current.openedAtMs) / 1000L).coerceAtLeast(0L)
-                if (!current.item.isPrivate && durationSec >= 5L) {
+                if (!current.item.isPrivate && !current.noteReferenceOnly && durationSec >= 5L) {
                     container.readingStatsManager.recordSession(
                         itemId = current.item.id,
                         title = current.item.title,
@@ -533,7 +533,30 @@ fun MyReaderApp(
                 onBack = { closeSubRoute() }
             )
 
-            SubRoute.Notebook -> NotebookScreen(container.database) { closeSubRoute() }
+            SubRoute.Notebook -> NotebookScreen(
+                database = container.database,
+                onOpenSource = { row ->
+                    scope.launch {
+                        val current = withContext(Dispatchers.IO) {
+                            container.database.libraryDao().getById(row.book.id)?.takeIf {
+                                !it.isPrivate && it.resolvedType() == row.book.resolvedType() && File(it.filePath).isFile
+                            }
+                        }
+                        if (activeSubRoute != SubRoute.Notebook) return@launch
+                        if (current == null || row.mark.position < 0) {
+                            Toast.makeText(context, "原文已移除或无法定位", Toast.LENGTH_SHORT).show()
+                        } else {
+                            activeSubRoute = SubRoute.OpenItem(
+                                current.copy(lastPosition = row.mark.position),
+                                File(current.filePath),
+                                noteReferenceOnly = true
+                            )
+                            Toast.makeText(context, "查看原文，不改动阅读进度", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+                onBack = { closeSubRoute() }
+            )
 
             SubRoute.ReadingInsights -> SkinBackgroundScaffold(skin = activeSkin) {
                 ReadingInsightsScreen(

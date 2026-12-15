@@ -399,6 +399,26 @@ def check_ui(base, index):
         click("#modal-close-btn")
         print("SYNC_POSITION_UNDO_UI_OK")
 
+        # Open a real note on another chapter without changing durable progress.
+        note_path = index.primary_dir / "笔记原文素材.txt"
+        note_path.write_text("第一章\n原文定位的第一章。" + "甲。" * 100 +
+                             "\n第二章\n书库的当前章节。" + "乙。" * 100, encoding="utf-8")
+        source_item = next(item for item in index.rescan() if item["title"] == "笔记原文素材")
+        index.update_progress({"itemId": source_item["id"], "lastPosition": 1, "totalUnits": 2,
+                               "progress": 0.5, "lastOpenedAt": source_item["createdAt"] + 1})
+        index.add_desktop_note(source_item["id"], {"kind": "clipping", "position": 0,
+            "label": "旧摘录", "excerpt": "原文定位的第一章。"})
+        page.reload(wait_until="domcontentloaded")
+        click('[data-tab="tools"]')
+        page.get_by_text("书签笔记与 Markdown 导出", exact=True).click()
+        find(".note-row").filter(has_text="旧摘录").get_by_role("button", name="回到原文").click()
+        find("#reader-overlay").get_by_text("原文定位的第一章。", exact=False).last.wait_for()
+        click("#txt-back")
+        find(".note-row").filter(has_text="旧摘录").wait_for()
+        assert index._items_by_id[source_item["id"]]["lastPosition"] == 1
+        click("#modal-close-btn")
+        print("NOTE_SOURCE_UI_OK")
+
         # Simulate the native window interface, not the app logic. The real
         # desktop UI must store only local IDs and restore on explicit request.
         page.add_init_script("""window.pywebview = {api: { toggle_fullscreen() {

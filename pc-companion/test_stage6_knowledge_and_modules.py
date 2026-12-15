@@ -228,11 +228,24 @@ class Stage6KnowledgeAndModulesTests(unittest.TestCase):
             self.assertIn("---\n", combined_notes)
             self.assertIn("[[books/book-", combined_notes)
             self.assertIn("![Video screenshot](../assets/", combined_notes)
+            original_notes = {name: zf.read(name) for name in note_mds}
+
+        old_paths = {name for name in names if name.startswith(("books/", "notes/", "assets/"))}
+        self._json("POST", f"/api/notes/{items['Novel']}", {
+            "kind": "clipping", "position": 2, "label": "更新的笔记",
+            "excerpt": "后加内容", "tags": ["重点"],
+        })
+        _, _, updated_zip = self._request("GET", "/api/notes/archive.zip")
+        with ZipFile(io.BytesIO(updated_zip)) as updated:
+            self.assertTrue(old_paths.issubset(updated.namelist()))
+            for name, data in original_notes.items():
+                self.assertEqual(data, updated.read(name))
+
 
         # Delete note
         del_code, _, _ = self._request("DELETE", f"/api/notes/{items['Novel']}/{txt_note['id']}")
         self.assertEqual(200, del_code)
-        self.assertEqual(2, self._json("GET", "/api/notes/all")["totalCount"])
+        self.assertEqual(3, self._json("GET", "/api/notes/all")["totalCount"])
 
 
 if __name__ == "__main__":

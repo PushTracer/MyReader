@@ -446,7 +446,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     switchDocument(documentTabs.get(key));
   }
 
-  function readerContext(item, onClose, remotePeer = null, overlay = $('#reader-overlay')) {
+  function readerContext(item, onClose, remotePeer = null, overlay = $('#reader-overlay'), referenceOnly = false) {
     let progressSaved = Promise.resolve(true);
     let progressQueuedNotice = false;
     return {
@@ -462,7 +462,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       getSettings: () => state.settings,
       updateSettings,
       saveProgress: (itemId, lastPosition, totalUnits, progress) => {
-        if (item.vaulted) return Promise.resolve(true);
+        if (item.vaulted || referenceOnly) return Promise.resolve(true);
         const endpoint = remotePeer ? '/api/lan/proxy/progress' : '/api/progress';
         const body = {
           itemId,
@@ -511,7 +511,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     };
   }
 
-  function launchItem(item, overrideUrl = null, onCloseExtra = null, remotePeer = null, tab = null) {
+  function launchItem(item, overrideUrl = null, onCloseExtra = null, remotePeer = null, tab = null, referenceOnly = false) {
     remotePeer = currentPeer(remotePeer);
     const shell = $('#reader-overlay');
     const overlay = tab ? document.createElement('div') : shell;
@@ -560,7 +560,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         card?.querySelector(`[data-item-action="${opener.dataset.itemAction}"]`)?.focus({ preventScroll: true });
       }
       const elapsedSec = Math.floor((Date.now() - openedAt) / 1000);
-      if (!overrideUrl && elapsedSec >= 5) {
+      if (!overrideUrl && !referenceOnly && elapsedSec >= 5) {
         api('/api/stats/session', {
           method: 'POST',
           body: JSON.stringify({
@@ -582,7 +582,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         if (state.tab === 'bookshelf' && state.activeRepoKey === 'local' && !shelf.inert) updateShelfResume();
         return pollLibraryVersion();
       });
-    }, remotePeer, overlay);
+    }, remotePeer, overlay, referenceOnly);
     const R = readers;
     if (type === 'PDF') R.openPdfReader(item, ctx, overrideUrl);
     else if (type === 'TEXT' || type === 'EPUB') R.openTextReader(item, ctx);
@@ -5352,7 +5352,20 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
 
 
   function openNotesCenterModal() {
-    return openNotesCenter({ api, openModal, closeModal, toast, esc, icon });
+    return openNotesCenter({
+      api, openModal, closeModal, toast, esc, icon,
+      openSource: note => {
+        const item = localItemsById.get(note.itemId);
+        if (!item || item.vaulted || normalizeMediaType(item.mediaType) !== normalizeMediaType(note.mediaType) ||
+            !Number.isSafeInteger(note.position) || note.position < 0) {
+          toast('原文已移除或无法定位');
+          return;
+        }
+        closeModal();
+        launchItem({ ...item, lastPosition: note.position }, null, openNotesCenterModal, null, null, true);
+        toast('查看原文，不改动阅读进度');
+      }
+    });
   }
 
   let peerRequest = 0;

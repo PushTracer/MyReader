@@ -70,7 +70,8 @@ function noteRow(note, { esc }) {
         <img class="note-image" loading="lazy" src="/api/notes/${esc(endpoint)}/image" alt="视频截图 ${videoTimestamp(note.position)}" />
       </a>` : ''}
     </div>
-    <button class="btn sm danger" data-delete="/api/${kind === 'bookmark' ? 'bookmarks' : 'notes'}/${esc(endpoint)}">删除</button>
+    <div class="assistant-actions"><button class="btn sm" type="button" data-note-source="${esc(endpoint)}">回到原文</button>
+    <button class="btn sm danger" data-delete="/api/${kind === 'bookmark' ? 'bookmarks' : 'notes'}/${esc(endpoint)}">删除</button></div>
   </article>`;
 }
 
@@ -119,6 +120,12 @@ export async function openNotesCenter(ctx) {
       search.oninput = book.onchange = tag.onchange = render;
       card.querySelector('[data-ask]').onclick = () => openLibraryQuestion(ctx);
       list.onclick = async event => {
+        const source = event.target.closest('[data-note-source]');
+        if (source) {
+          const match = notes.find(note => [note.itemId, note.id].map(encodeURIComponent).join('/') === source.dataset.noteSource);
+          if (match) ctx.openSource(match);
+          return;
+        }
         const button = event.target.closest('[data-delete]');
         if (!button) return;
         button.disabled = true;

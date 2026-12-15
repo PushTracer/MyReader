@@ -209,7 +209,11 @@ private fun AssistantSettingsDialog(
 }
 
 @Composable
-internal fun NotebookScreen(database: MyReaderDatabase, onBack: () -> Unit) {
+internal fun NotebookScreen(
+    database: MyReaderDatabase,
+    onOpenSource: (Clipping) -> Unit,
+    onBack: () -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val books by remember(database) { database.libraryDao().observePublicItems().catch { emit(emptyList()) } }
@@ -285,6 +289,7 @@ internal fun NotebookScreen(database: MyReaderDatabase, onBack: () -> Unit) {
                             if (row.excerpt.isNotBlank()) Text(row.excerpt, maxLines = 4)
                             if (row.mark.note.isNotBlank()) Text(row.mark.note, maxLines = 4)
                             if (row.tags.isNotEmpty()) Text(row.tags.joinToString("  ") { "#$it" })
+                            TextButton(onClick = { onOpenSource(row) }) { Text("回到原文") }
                             val frame = remember(row) { clippingFrame(context, row) }
                             if (frame != null) {
                                 AsyncImage(frame, "视频截图", modifier = Modifier.fillMaxWidth().heightIn(max = 170.dp))
