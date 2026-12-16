@@ -55,6 +55,7 @@ import webbrowser
 from pc_http import EmbeddedHTTPServer
 from pc_companion.common import EXT_TO_MEDIA_TYPE, MEDIA_TO_EXT, THUMB_DIR_NAME, facade_attr, is_in_vault
 from pc_companion.lan import DISCOVERY_UDP_PORT, _lan_broadcasts, detect_local_ipv4s
+from pc_companion.profile import PREVIEW_BUILD, preview_profile_dir
 
 DEFAULT_HTTP_PORT = 18923
 DEFAULT_STORAGE_DIR = Path.home() / "MyReaderStorage"
@@ -89,6 +90,8 @@ MEDIA_TO_EXT = {
 
 
 def storage_config_path(override=None):
+    if PREVIEW_BUILD and not override:
+        return preview_profile_dir() / "config.json"
     configured = override or os.environ.get("MYREADER_CONFIG_FILE")
     if configured:
         return Path(configured).expanduser().resolve()
@@ -131,7 +134,7 @@ def configured_storage_dirs(storage_dirs=None, config_file=None):
             return dirs
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         pass
-    return [DEFAULT_STORAGE_DIR]
+    return [preview_profile_dir() / "Library" if PREVIEW_BUILD else DEFAULT_STORAGE_DIR]
 
 
 def format_bytes(size: int) -> str:
@@ -187,13 +190,14 @@ def start_udp_beacon(index: PcLibraryIndex, port: int, stop_event: threading.Eve
 
 
 class EmbeddedServerHandle:
-    def __init__(self, port, index=None, cleanup=None, *, enable_beacon=False):
+    def __init__(self, port, index=None, cleanup=None, *, enable_beacon=False, allow_lan=False):
         self.port = port
         self.url = f"http://127.0.0.1:{port}"
         self.index = index  # An attached server owns its own index and lifecycle.
         self._cleanup = cleanup
         self._lock = threading.Lock()
         self._enable_beacon = enable_beacon
+        self.allow_lan = bool(allow_lan)
 
     def set_sharing_paused(self, paused):
         with self._lock:
@@ -231,21 +235,25 @@ def _is_myreader_server(port):
     return False
 
 
-def start_embedded_server(storage_dirs=None, port=DEFAULT_HTTP_PORT, device_name=None, enable_beacon=True, *, config_file=None, index_factory=None, handler_factory=None):
+def start_embedded_server(storage_dirs=None, port=DEFAULT_HTTP_PORT, device_name=None, enable_beacon=True,
+                          *, config_file=None, index_factory=None, handler_factory=None, local_only=False):
     """Start a LAN-capable HTTP server, or attach to a MyReader already on port."""
     dirs = configured_storage_dirs(storage_dirs, config_file)
     if device_name is None:
         device_name = f"PC · {socket.gethostname()}"
 
+    host = "127.0.0.1" if local_only else "0.0.0.0"
+    isolated = local_only or PREVIEW_BUILD
+    enable_beacon = enable_beacon and not local_only
     try:
-        server = EmbeddedHTTPServer(("0.0.0.0", port), None)
+        server = EmbeddedHTTPServer((host, port), None)
     except OSError as exc:
         # An exclusive Windows listener or reserved port can report WSAEACCES.
         if not port or (exc.errno != errno.EADDRINUSE and getattr(exc, "winerror", None) not in (10013, 10048)):
             raise
-        if _is_myreader_server(port):
+        if not isolated and _is_myreader_server(port):
             return EmbeddedServerHandle(port)
-        server = EmbeddedHTTPServer(("0.0.0.0", 0), None)
+        server = EmbeddedHTTPServer((host, 0), None)
 
     with ExitStack() as cleanup:
         index_cleanup = cleanup.enter_context(ExitStack())
@@ -254,10 +262,11 @@ def start_embedded_server(storage_dirs=None, port=DEFAULT_HTTP_PORT, device_name
         index = (index_factory or _index_factory())(dirs[0], dirs[1:], device_name, config_file=config_file)
         index_cleanup.callback(index.close)
         server.RequestHandlerClass = (handler_factory or _handler_factory())(index, bound_port)
-        try:
-            index.lan.start()
-        except OSError as exc:
-            print(f"UDP discovery listener unavailable: {exc}")
+        if not local_only:
+            try:
+                index.lan.start()
+            except OSError as exc:
+                print(f"UDP discovery listener unavailable: {exc}")
 
         if enable_beacon:
             index.start_dns_sd(bound_port)
@@ -272,10 +281,12 @@ def start_embedded_server(storage_dirs=None, port=DEFAULT_HTTP_PORT, device_name
         cleanup.callback(thread.join)
         cleanup.callback(server.shutdown)
         index.start_index_refresh()
-        index.start_peer_handshakes(bound_port)
-        index.start_lan_sync()
+        if not local_only:
+            index.start_peer_handshakes(bound_port)
+            index.start_lan_sync()
         index.start_subscriptions()
-        return EmbeddedServerHandle(bound_port, index, cleanup.pop_all(), enable_beacon=enable_beacon)
+        return EmbeddedServerHandle(bound_port, index, cleanup.pop_all(), enable_beacon=enable_beacon,
+                                    allow_lan=not local_only)
 
 
 def reveal_file(path):

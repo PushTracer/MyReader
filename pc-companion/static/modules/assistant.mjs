@@ -88,30 +88,70 @@ async function send(api, body, status, button) {
   }
 }
 
-function readContext(passages) {
-  return passages.slice().sort((a, b) => a.unit - b.unit)
-    .map(({ unit, text }) => `[${unit + 1}]\n${text}`).join('\n\n').slice(0, 16000);
+export function readEvidence(passages, current, { here = false, textBook = true } = {}) {
+  const eligible = passages.filter(row => Number.isSafeInteger(row.unit) && row.unit >= 0 &&
+    (here ? row.unit === current : row.unit <= current) && typeof row.text === 'string' && row.text.trim());
+  const references = [];
+  let content = '';
+  for (const row of eligible.sort((a, b) => a.unit - b.unit)) {
+    const number = references.length + 1;
+    const label = textBook ? `章节 ${row.unit + 1}` : `第 ${row.unit + 1} 页`;
+    const heading = (content ? '\n\n' : '') + `[${number}] ${label}\n`;
+    const remaining = 16000 - content.length - heading.length;
+    if (remaining < 24) break;
+    const excerpt = row.text.slice(0, remaining);
+    content += heading + excerpt;
+    references.push({ number, label, position: row.unit, excerpt });
+  }
+  return { text: content, references };
 }
 
-export function openReaderAssistant(ctx, item, selection, unit, textBook = true) {
+export function answerCitations(answer, count) {
+  return [...new Set([...String(answer).matchAll(/\[([1-9][0-9]{0,3})\]/g)]
+    .map(match => Number(match[1])).filter(number => number <= count))];
+}
+
+function renderReaderCitations(container, answer, references, onOpen) {
+  container.replaceChildren();
+  if (!references.length) return;
+  const cited = answerCitations(answer, references.length);
+  const heading = document.createElement('p');
+  heading.textContent = cited.length ? '模型引用的资料（不代表已证实）' : '回答没有有效引用；以下为提供的资料';
+  container.append(heading);
+  for (const number of cited.length ? cited : references.map(row => row.number)) {
+    const row = references[number - 1];
+    const link = document.createElement(onOpen ? 'button' : 'span');
+    if (onOpen) {
+      link.type = 'button';
+      link.className = 'btn sm';
+      link.onclick = () => onOpen(row);
+    }
+    link.textContent = `[${number}] ${row.label}`;
+    container.append(link);
+  }
+}
+
+export function openReaderAssistant(ctx, item, selection, unit, textBook = true, onJump = null) {
   const passages = readBooks.get(item.id) || [];
-  const chapter = readContext(passages.filter(entry => entry.unit === unit));
-  const book = readContext(passages);
+  const chapter = readEvidence(passages, unit, { here: true, textBook });
+  const book = readEvidence(passages, unit, { textBook });
+  const selected = { text: selection.slice(0, 3000), references: [] };
   const options = [
-    ['definition', selection.slice(0, 3000)], ['translation', selection.slice(0, 3000)],
-    ['recap', book], ['chapter-outline', textBook ? chapter : ''], ['book-outline', book],
+    ['definition', selected], ['translation', selected],
+    ['recap', book], ['chapter-outline', textBook ? chapter : { text: '', references: [] }], ['book-outline', book],
     ['relationships', book]
   ];
   ctx.openModal('阅读助手', `
     <form class="reading-assistant-form">
       <button type="button" class="btn" data-mark>将所选文字记录为已读</button>
       <label>操作<select name="operation" class="select-input">
-        ${options.map(([op, text]) => `<option value="${op}" ${text ? '' : 'disabled'}>${actions[op]}</option>`).join('')}
+        ${options.map(([op, payload]) => `<option value="${op}" ${payload.text ? '' : 'disabled'}>${actions[op]}</option>`).join('')}
       </select></label>
-      <p class="muted">回顾、大纲和人物关系只使用本次打开应用后手动记录的已读片段。</p>
-      <details><summary>查看将发送给模型的文字</summary><pre class="assistant-result" data-preview></pre></details>
-      <button type="submit" class="btn primary">发送给已配置的模型</button>
+      <p class="muted">回顾、大纲和人物关系只使用本次打开应用后手动记录、且不在当前位置之后的片段。</p>
+      <details open><summary>查看将发送给模型的文字</summary><pre class="assistant-result" data-preview></pre></details>
+      <button type="submit" class="btn primary">发送预览中的文字</button>
       <div role="status" class="assistant-result" aria-live="polite"></div>
+      <div class="assistant-actions" data-citations></div>
     </form>`, card => {
     const form = card.querySelector('form');
     const mark = card.querySelector('[data-mark]');
@@ -119,12 +159,18 @@ export function openReaderAssistant(ctx, item, selection, unit, textBook = true)
     const status = form.querySelector('[role=status]');
     const operation = form.elements.operation;
     const payloads = new Map(options);
-    operation.value = options.find(([, text]) => text)?.[0] || '';
+    const citations = card.querySelector('[data-citations]');
+    operation.value = options.find(([, payload]) => payload.text)?.[0] || '';
     const preview = () => {
-      button.disabled = !payloads.get(operation.value);
-      card.querySelector('[data-preview]').textContent = payloads.get(operation.value) || '请先选择或记录已读文字。';
+      const text = payloads.get(operation.value)?.text;
+      button.disabled = !text;
+      card.querySelector('[data-preview]').textContent = text || '请先选择或记录已读文字。';
     };
-    operation.onchange = preview;
+    operation.onchange = () => {
+      citations.replaceChildren();
+      status.textContent = '';
+      preview();
+    };
     preview();
     mark.disabled = !selection;
     mark.onclick = () => {
@@ -136,15 +182,22 @@ export function openReaderAssistant(ctx, item, selection, unit, textBook = true)
       readBooks.set(item.id, updated);
       if (readBooks.size > 24) readBooks.delete(readBooks.keys().next().value);
       ctx.toast('已记录选中的文字');
-      openReaderAssistant(ctx, item, selection, unit, textBook);
+      openReaderAssistant(ctx, item, selection, unit, textBook, onJump);
     };
     form.onsubmit = async event => {
       event.preventDefault();
-      const text = payloads.get(operation.value);
-      if (!text) return;
+      const payload = payloads.get(operation.value);
+      if (!payload?.text) return;
       operation.disabled = mark.disabled = true;
-      const result = await send(ctx.api, { operation: operation.value, itemId: item.id, text }, status, button);
-      if (result) status.textContent = result.answer;
+      citations.replaceChildren();
+      const result = await send(ctx.api, { operation: operation.value, itemId: item.id, text: payload.text }, status, button);
+      if (result) {
+        status.textContent = result.answer;
+        renderReaderCitations(citations, result.answer, payload.references, onJump ? source => {
+          ctx.closeModal();
+          onJump(source.position);
+        } : null);
+      }
       operation.disabled = false;
       mark.disabled = !selection;
       preview();
@@ -152,29 +205,77 @@ export function openReaderAssistant(ctx, item, selection, unit, textBook = true)
   });
 }
 
-export function openLibraryQuestion(ctx) {
-  ctx.openModal('跨书库笔记问答', `
+export function openLibraryQuestion(ctx, activeScope = {}) {
+  const filtered = Object.values(activeScope).some(Boolean);
+  ctx.openModal('笔记问答', `
     <form class="reading-assistant-form">
       <label>问题<input name="question" class="text-input" required maxlength="1500" /></label>
-      <p class="muted">发送时会选取本机公开书库中的相关文字笔记。视频截图与私密库内容不会发送。</p>
-      <button type="submit" class="btn primary">发送问题和相关笔记</button>
+      ${filtered ? '<label><input name="onlyFiltered" type="checkbox" checked /> 仅用当前筛选的笔记</label>' : ''}
+      <p class="muted">先在本机预览选中的公开笔记；只有确认发送才会请求模型。图片与私密库不发送。</p>
+      <div data-qa-preview hidden>
+        <p class="muted" data-qa-provider></p>
+        <pre class="assistant-result" data-qa-evidence></pre>
+      </div>
+      <button type="submit" class="btn primary">预览相关笔记（仅本机）</button>
       <div role="status" class="assistant-result" aria-live="polite"></div>
-      <ol class="assistant-sources"></ol>
+      <div class="assistant-actions" data-qa-sources></div>
     </form>`, card => {
-    const form = card.querySelector('form');
-    const status = form.querySelector('[role=status]');
-    const sources = form.querySelector('ol');
+    const form = card.querySelector('form'), status = form.querySelector('[role=status]');
+    const sources = form.querySelector('[data-qa-sources]'), preview = form.querySelector('[data-qa-preview]');
+    const button = form.querySelector('[type=submit]'), question = form.elements.question;
+    const useFilter = form.elements.onlyFiltered;
+    let reviewed = null;
+    let busy = false;
+    const reset = () => {
+      reviewed = null;
+      preview.hidden = true;
+      sources.replaceChildren();
+      status.textContent = '';
+      button.textContent = '预览相关笔记（仅本机）';
+      button.disabled = false;
+    };
+    form.oninput = reset;
     form.onsubmit = async event => {
       event.preventDefault();
-      sources.replaceChildren();
-      const result = await send(ctx.api, { operation: 'library-qa', question: form.elements.question.value.trim() },
-        status, form.querySelector('[type=submit]'));
-      if (!result) return;
-      status.textContent = result.answer;
-      for (const source of result.sources) {
-        const line = document.createElement('li');
-        line.textContent = source.label ? `${source.itemTitle} · ${source.label}` : source.itemTitle;
-        sources.append(line);
+      if (busy) return;
+      const q = question.value.trim();
+      if (!q) return;
+      const scope = useFilter?.checked ? activeScope : {};
+      busy = question.disabled = button.disabled = true;
+      if (useFilter) useFilter.disabled = true;
+      try {
+        if (!reviewed) {
+          const candidate = await ctx.api('/api/assistant/preview', {
+            method: 'POST', body: JSON.stringify({ question: q, scope })
+          });
+          preview.hidden = false;
+          form.querySelector('[data-qa-provider]').textContent = candidate.endpoint
+            ? `发送目标：${new URL(candidate.endpoint).host} / ${candidate.model}` : '尚未配置模型';
+          form.querySelector('[data-qa-evidence]').textContent = candidate.notes.map(row =>
+            `[${row.number}] ${row.book} · ${row.label}\n${row.excerpt}\n${row.note}`).join('\n\n') || '没有符合范围的相关笔记。';
+          if (candidate.notes.length && candidate.endpoint) {
+            reviewed = candidate;
+            button.textContent = '发送问题和预览中的笔记';
+          }
+        } else {
+          const result = await send(ctx.api, {
+            operation: 'library-qa', question: q, scope, evidenceDigest: reviewed.digest
+          }, status, button);
+          if (!result) {
+            reviewed = null;
+            button.textContent = '预览相关笔记（仅本机）';
+            return;
+          }
+          status.textContent = result.answer;
+          renderReaderCitations(sources, result.answer, result.sources.map(source => ({
+            ...source, label: source.label ? `${source.itemTitle} · ${source.label}` : source.itemTitle
+          })), ctx.openSource || null);
+        }
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        busy = question.disabled = button.disabled = false;
+        if (useFilter) useFilter.disabled = false;
       }
     };
   });

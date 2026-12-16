@@ -49,6 +49,25 @@ class OnlineReadingRecoveryTest {
     }
 
     @Test
+    fun previousChapterAndPreSyncAnchorsPersistWithoutEnteringTheSyncRecord() {
+        val file = temp.newFile()
+        val book = ScrapedSearchResult("作品", "book", sourceId = "s")
+        val store = OnlineReadingStore(file)
+        store.saveProgress(book, 0, "第一章", "one", 3, 12)
+        store.saveProgress(book, 0, "第一章", "one", 3, 45)
+        val current = store.saveProgress(book, 1, "第二章", "two", 3, 9)
+        store.mergeFromLan(listOf(current.copy(updatedAt = current.updatedAt + 1, lastOffset = 87)))
+        val reopened = OnlineReadingStore(file)
+        val anchors = reopened.anchors(current.key)
+        assertEquals(listOf("sync", "chapter"), anchors.map { it.reason })
+        assertEquals(listOf(9, 45), anchors.map { it.offset })
+        assertEquals("one", anchors.last().restoreRequest(requireNotNull(reopened.find("s", "book"))).lastChapterUrl)
+        assertFalse(file.readText().contains("savedAt"))
+        reopened.remove(current.key)
+        assertTrue(OnlineReadingStore(file).anchors(current.key).isEmpty())
+    }
+
+    @Test
     fun directLinkAdoptsResolvedSourceWithoutLosingProgress() {
         val file = temp.newFile()
         val store = OnlineReadingStore(file)

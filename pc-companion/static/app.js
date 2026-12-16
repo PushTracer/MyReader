@@ -1,8 +1,11 @@
 import { readers } from './readers.js';
+import { initUiLanguage, setUiLanguage, currentUiLanguage, uiText } from './modules/ui_language.mjs';
 import { openAssistantSettings } from './modules/assistant.mjs';
 import { ICONS, icon } from './modules/icons.mjs';
 import { openNotesCenter } from './modules/notes.mjs';
-import { SKINS } from './modules/skins.mjs';
+import { SKINS, READING_SURFACES, UI_SHAPES, hasOption } from './modules/skins.mjs';
+import { SMART_SHELVES, applySmartShelf } from './modules/smart_shelf.mjs';
+import { DESKTOP_SHORTCUTS, normalizeShortcuts, shortcutAction, workspaceSnapshot, restorePublicWorkspace } from './modules/reader_workspace.mjs';
 import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
 
 /**
@@ -48,6 +51,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     folders: [],
     category: 'ALL',
     folderFilter: '',
+    smartShelf: 'all',
     sortBy: 'recent',
     searchQuery: '',
     view: 'grid',
@@ -57,9 +61,13 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       skinId: 'paper_light',
       fxMode: 'none', // none | particles | aurora
       accentOverride: '',
+      readingSurface: 'follow',
+      uiShape: 'soft',
+      skinProfiles: [],
       fontScale: 1.0,
       hideCovers: false,
       videoSpeed: 1.0,
+      uiLanguage: 'zh-CN',
       reader: {}
     },
     tasks: [],
@@ -169,14 +177,25 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     const fontChanged = fontScale !== root.style.getPropertyValue('--font-scale');
     root.setAttribute('data-skin', SKINS.some(sk => sk.id === s.skinId) ? s.skinId : 'paper_light');
     root.style.setProperty('--font-scale', fontScale);
+    root.dataset.readingSurface = hasOption(s.readingSurface, READING_SURFACES) ? s.readingSurface : 'follow';
+    root.dataset.uiShape = hasOption(s.uiShape, UI_SHAPES) ? s.uiShape : 'soft';
     if (/^#[0-9a-f]{6}$/i.test(s.accentOverride)) {
-      const [r, g, b] = s.accentOverride.slice(1).match(/../g).map(hex => {
-        const c = parseInt(hex, 16) / 255;
-        return c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4;
-      });
-      const luminance = .2126 * r + .7152 * g + .0722 * b;
-      root.style.setProperty('--accent', s.accentOverride);
-      root.style.setProperty('--accent-contrast', luminance > .179 ? '#000' : '#fff');
+      const luminance = hex => /^#[0-9a-f]{6}$/i.test(hex) ? hex.slice(1).match(/../g)
+        .map(h => parseInt(h, 16)/255)
+        .reduce((v,c,i) => v+(c <= .04045 ? c/12.92 : ((c+.055)/1.055)**2.4)*[.2126,.7152,.0722][i],0) : 1;
+      const background = luminance(getComputedStyle(root).getPropertyValue('--bg').trim());
+      const contrast = a => (Math.max(a,background)+.05)/(Math.min(a,background)+.05);
+      let effective=s.accentOverride;
+      if(contrast(luminance(effective))<4.5) {
+        const toward=background>.18?0:255;
+        const src=effective.slice(1).match(/../g).map(h=>parseInt(h,16));
+        for(let f=.1; f<1.05; f+=.1) {
+          effective='#'+src.map(c=>Math.round(c+(toward-c)*Math.min(1,f)).toString(16).padStart(2,'0')).join('');
+          if(contrast(luminance(effective))>=4.5) break;
+        }
+      }
+      root.style.setProperty('--accent', effective);
+      root.style.setProperty('--accent-contrast', luminance(effective) > .179 ? '#000' : '#fff');
     } else {
       root.style.removeProperty('--accent');
       root.style.removeProperty('--accent-contrast');
@@ -192,8 +211,32 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       activeFxMode = mode;
       restartFxCanvas(mode);
     }
+    setUiLanguage(s.uiLanguage);
+    syncNativePresentation();
     if (fontChanged) shelfWindow?.measure();
   }
+
+  let nativePresentationKey = '';
+  function syncNativePresentation() {
+    const bridge = window.pywebview?.api;
+    if (!bridge?.set_presentation) return;
+    const theme = getComputedStyle(document.documentElement);
+    const args = [
+      currentUiLanguage(),
+      theme.colorScheme.includes('dark'),
+      theme.getPropertyValue('--bg').trim(),
+      theme.getPropertyValue('--text').trim()
+    ];
+    const key = JSON.stringify(args);
+    if (key === nativePresentationKey) return;
+    nativePresentationKey = key;
+    Promise.resolve(bridge.set_presentation(...args)).catch(() => { nativePresentationKey = ''; });
+  }
+  window.addEventListener('pywebviewready', syncNativePresentation);
+  matchMedia('(forced-colors: active)').addEventListener('change', () => {
+    nativePresentationKey = '';
+    syncNativePresentation();
+  });
 
   function restartFxCanvas(mode) {
     stopFxCanvas();
@@ -352,21 +395,63 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   const documentTabs = new Map();
   let activeDocument = null;
   let documentRequest = 0;
+  const workspaceKey = 'myreader.readerWorkspace.v1';
+  const workspaceEnabledKey = 'myreader.rememberWorkspace';
+  const shortcutKey = 'myreader.desktopShortcuts.v1';
+
+  function readJsonPreference(key) {
+    try { return JSON.parse(readLocal(key) || 'null'); } catch { return null; }
+  }
+
+  let desktopShortcuts = normalizeShortcuts(readJsonPreference(shortcutKey));
+  let rememberWorkspace = readLocal(workspaceEnabledKey) === 'true';
+  let mostRecentWorkspaceDocument = null;
+
+  function saveReaderWorkspace() {
+    if (!rememberWorkspace) return;
+    const snapshot = workspaceSnapshot([...documentTabs.values()], mostRecentWorkspaceDocument);
+    mostRecentWorkspaceDocument = snapshot.active;
+    writeLocal(workspaceKey, JSON.stringify(snapshot));
+  }
+
+  function restoreReaderWorkspace() {
+    if (!rememberWorkspace || !window.pywebview?.api) return false;
+    const { items, active } = restorePublicWorkspace(readJsonPreference(workspaceKey), localItemsById);
+    if (!active) { toast('没有可在当前书库恢复的本地标签页'); return false; }
+    for (const item of items) {
+      if (documentTabs.size >= 12) break;
+      const key = JSON.stringify(['local', item.id]);
+      if (!documentTabs.has(key)) documentTabs.set(key, { key, item, peer: null });
+    }
+    const tab = documentTabs.get(JSON.stringify(['local', active.id]));
+    renderDocumentTabs();
+    if (tab) switchDocument(tab);
+    return Boolean(tab);
+  }
 
   function renderDocumentTabs() {
     const strip = $('#document-tabs');
     strip.classList.toggle('hidden', !documentTabs.size);
     strip.classList.toggle('document-tabs-active', activeDocument !== null);
+    const focused = document.activeElement?.closest?.('#document-tabs button');
+    const focusData = focused ? { ...focused.dataset } : null;
     strip.innerHTML = `
-      <button type="button" class="btn sm" data-reader-action="library">${icon('chevron-left', 15)} 书库</button>
-      ${[...documentTabs.values()].map((tab, i) => `<span class="document-tab">
-        <button type="button" class="btn sm" data-reader-index="${i}" aria-pressed="${tab === activeDocument}"
-          title="${esc(tab.item.title)}">${esc(tab.item.title)}</button>
-        <button type="button" class="btn sm icon-btn" data-reader-close="${i}" aria-label="关闭 ${esc(tab.item.title)}">
-          ${icon('x', 13)}</button>
-      </span>`).join('')}
-      <button type="button" class="btn sm icon-btn" data-reader-action="open" aria-label="打开文件" title="打开文件 (Ctrl+O)">
+      <button type="button" class="document-library" data-reader-action="library" aria-label="返回书库">${icon('chevron-left', 15)}<span>书库</span></button>
+      <div class="document-tab-list">${[...documentTabs.values()].map((tab, i) => `<span class="document-tab ${tab === activeDocument ? 'selected' : ''}">
+        <button type="button" class="document-tab-label" data-reader-index="${i}" aria-current="${tab === activeDocument ? 'page' : 'false'}"
+          dir="auto" title="${esc(tab.item.title)}">${esc(tab.item.title)}</button>
+        <button type="button" class="document-tab-close" data-reader-close="${i}" aria-label="${esc(uiText('关闭'))} ${esc(tab.item.title)}">
+          ${icon('x', 14)}</button>
+      </span>`).join('')}</div>
+      <button type="button" class="document-open" data-reader-action="open" aria-label="打开文件" title="${esc(uiText('打开文件'))}${desktopShortcuts.open ? ' (' + esc(desktopShortcuts.open) + ')' : ''}">
         ${icon('plus', 16)}</button>`;
+    if (focusData) {
+      const control = [...strip.querySelectorAll('button')].find(el => Object.entries(focusData)
+        .every(([key, value]) => el.dataset[key] === value));
+      (control || strip.querySelector('[data-reader-action="library"]'))?.focus({ preventScroll: true });
+    }
+    const current = strip.querySelector('[aria-current="page"]');
+    current?.closest('.document-tab')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 
   function switchDocument(tab) {
@@ -393,6 +478,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     } else {
       documentTabs.delete(tab.key);
       renderDocumentTabs();
+      saveReaderWorkspace();
     }
   }
 
@@ -409,7 +495,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     switchDocument(documentTabs.get(key));
   }
 
-  function readerContext(item, onClose, remotePeer = null, overlay = $('#reader-overlay')) {
+  function readerContext(item, onClose, remotePeer = null, overlay = $('#reader-overlay'), referenceOnly = false) {
     let progressSaved = Promise.resolve(true);
     let progressQueuedNotice = false;
     return {
@@ -425,7 +511,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       getSettings: () => state.settings,
       updateSettings,
       saveProgress: (itemId, lastPosition, totalUnits, progress) => {
-        if (item.vaulted) return Promise.resolve(true);
+        if (item.vaulted || referenceOnly) return Promise.resolve(true);
         const endpoint = remotePeer ? '/api/lan/proxy/progress' : '/api/progress';
         const body = {
           itemId,
@@ -474,18 +560,20 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     };
   }
 
-  function launchItem(item, overrideUrl = null, onCloseExtra = null, remotePeer = null, tab = null) {
+  function launchItem(item, overrideUrl = null, onCloseExtra = null, remotePeer = null, tab = null, referenceOnly = false) {
     remotePeer = currentPeer(remotePeer);
     const shell = $('#reader-overlay');
     const overlay = tab ? document.createElement('div') : shell;
     if (tab) {
       overlay.className = 'overlay document-reader';
-      shell.replaceChildren(overlay);
+      shell.replaceChildren($('#document-tabs'), overlay);
       shell.classList.remove('hidden');
       shell.classList.add('has-document-tabs');
       tab.keep = false;
       activeDocument = tab;
+      if (!tab.peer && !tab.item.vaulted) mostRecentWorkspaceDocument = tab.item.id;
       renderDocumentTabs();
+      saveReaderWorkspace();
     }
     const type = normalizeMediaType(item.mediaType);
     const openedAt = Date.now();
@@ -496,6 +584,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     const ctx = readerContext(item, progressSaved => {
       if (tab) {
         overlay.remove();
+        $('#document-tabs-home').after($('#document-tabs'));
         shell.classList.add('hidden');
         shell.classList.remove('has-document-tabs');
         tab.saved = progressSaved;
@@ -503,6 +592,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         tab.keep = false;
         activeDocument = null;
         renderDocumentTabs();
+        saveReaderWorkspace();
       }
       background.forEach(el => { el.inert = false; });
       if (state.tab === 'bookshelf') {
@@ -520,7 +610,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         card?.querySelector(`[data-item-action="${opener.dataset.itemAction}"]`)?.focus({ preventScroll: true });
       }
       const elapsedSec = Math.floor((Date.now() - openedAt) / 1000);
-      if (!overrideUrl && elapsedSec >= 5) {
+      if (!overrideUrl && !referenceOnly && elapsedSec >= 5) {
         api('/api/stats/session', {
           method: 'POST',
           body: JSON.stringify({
@@ -542,7 +632,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         if (state.tab === 'bookshelf' && state.activeRepoKey === 'local' && !shelf.inert) updateShelfResume();
         return pollLibraryVersion();
       });
-    }, remotePeer, overlay);
+    }, remotePeer, overlay, referenceOnly);
     const R = readers;
     if (type === 'PDF') R.openPdfReader(item, ctx, overrideUrl);
     else if (type === 'TEXT' || type === 'EPUB') R.openTextReader(item, ctx);
@@ -562,7 +652,8 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     }
     if (tab) tab.close = () => ctx.closeReader();
     background.forEach(el => { el.inert = true; });
-    ctx.overlay.querySelector('button')?.focus({ preventScroll: true });
+    const first = tab ? $('#document-tabs [aria-current="page"]') : ctx.overlay.querySelector('button');
+    first?.focus({ preventScroll: true });
   }
 
   let remoteRequest = 0;
@@ -609,16 +700,16 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   function selectRepository(repoKey) {
     if (repoKey !== state.activeRepoKey) {
       remoteRequest++;
-      const { category, folderFilter, sortBy, searchQuery } = state;
+      const { category, folderFilter, sortBy, searchQuery, smartShelf } = state;
       repositoryViews.set(state.activeRepoKey, {
-        category, folderFilter, sortBy, searchQuery,
+        category, folderFilter, sortBy, searchQuery, smartShelf,
         scroll: restoreScroll ?? $('#tab-bookshelf').scrollTop
       });
       state.activeRepoKey = repoKey;
       state.activeRepoDeviceId = peerDeviceId(state.lanPeers.find(peer => peerKey(peer) === repoKey));
       state.batch = { active: false, ids: new Set(), busy: false };
       const { scroll, ...filters } = repositoryViews.get(repoKey) ||
-        { scroll: 0, category: 'ALL', folderFilter: '', sortBy: 'recent', searchQuery: '' };
+        { scroll: 0, category: 'ALL', folderFilter: '', sortBy: 'recent', searchQuery: '', smartShelf: 'all' };
       Object.assign(state, filters);
       $('#global-search').value = state.searchQuery;
       restoreScroll = scroll;
@@ -748,6 +839,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         <button class="btn primary" type="submit" disabled>保存设置</button>
       </form>
       <h3>冲突记录</h3><div data-sync-log></div>
+      <h3>同步前的阅读位置</h3><div data-position-undo class="list-table"></div>
       <p class="muted" role="status"></p>`, async modal => {
       const form = modal.querySelector('form');
       const status = modal.querySelector('[role="status"]');
@@ -760,6 +852,30 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
             <span>${esc(kinds[event.kind] || event.kind)} · ${event.chosen === 'desktop' ? '采用电脑记录' : '采用对端记录'}</span>
             <span class="muted">${new Date(Math.max(event.desktopAt, event.peerAt)).toLocaleString()}</span></div>`).join('') ||
             '<p class="muted">暂无冲突记录</p>';
+        const history = modal.querySelector('[data-position-undo]');
+        if (!log.restore?.length) history.textContent = '暂无可恢复的位置';
+        for (const entry of log.restore || []) {
+          const row = document.createElement('div');
+          row.className = 'list-row';
+          const details = document.createElement('span');
+          details.textContent = entry.title + ' · 同步前 ' + percent(entry.before) + '% / 同步后 ' + percent(entry.after) + '%';
+          const undo = document.createElement('button');
+          undo.type = 'button';
+          undo.className = 'btn sm';
+          undo.disabled = !entry.canRestore;
+          undo.textContent = entry.canRestore ? '还原同步前位置' : '此后已更新';
+          undo.onclick = async () => {
+            undo.disabled = true;
+            try {
+              await api('/api/lan/restore-position', { method: 'POST', body: JSON.stringify({ id: entry.id }) });
+              row.remove();
+              status.textContent = '已恢复本机位置。下次同步仍按当前规则处理。';
+              refreshCatalog().catch(() => {});
+            } catch (error) { status.textContent = error.message; }
+          };
+          row.append(details, undo);
+          history.append(row);
+        }
         form.querySelector('button').disabled = false;
       } catch (err) { status.textContent = err.message; }
       form.onsubmit = async event => {
@@ -1346,14 +1462,69 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     }
   }
 
+  function openReaderWorkspaceSettings() {
+    openModal('快捷键与阅读工作区', `<form class="vault-form">
+      <label><input type="checkbox" name="workspace" ${rememberWorkspace ? 'checked' : ''}> 记住本机阅读标签页</label>
+      <p class="muted">只在本机保存书目标识，不保存私密或远程标签页。下次可在书库菜单主动恢复。</p>
+      ${DESKTOP_SHORTCUTS.map(([id, label, normal, alt]) => `<label>${esc(label)}
+        <select name="${id}" aria-label="${esc(label)}">
+          ${[normal, alt, ''].map(value => `<option value="${esc(value)}" ${desktopShortcuts[id] === value ? 'selected' : ''}>${esc(value || '关闭')}</option>`).join('')}
+        </select></label>`).join('')}
+      <button type="submit" class="btn primary">保存设置</button>
+    </form>`, card => {
+      const form = card.querySelector('form');
+      form.onsubmit = event => {
+        event.preventDefault();
+        desktopShortcuts = normalizeShortcuts(Object.fromEntries(DESKTOP_SHORTCUTS.map(([id]) => [id, form.elements[id].value])));
+        writeLocal(shortcutKey, JSON.stringify(desktopShortcuts));
+        const previouslyEnabled = rememberWorkspace;
+        rememberWorkspace = form.elements.workspace.checked;
+        writeLocal(workspaceEnabledKey, String(rememberWorkspace));
+        if (!rememberWorkspace) writeLocal(workspaceKey, 'null');
+        else if (!previouslyEnabled || documentTabs.size) saveReaderWorkspace();
+        renderDocumentTabs();
+        closeModal();
+        toast('已保存设置');
+      };
+    });
+  }
+
   function openDesktopSettings() {
     openModal('设置', `<div class="modal-action-stack">
+      <label class="language-setting" for="ui-language"><span>界面语言</span>
+        <select id="ui-language" class="select-input" aria-label="界面语言">
+          <option value="zh-CN" ${currentUiLanguage() === 'zh-CN' ? 'selected' : ''}>简体中文</option>
+          <option value="en" ${currentUiLanguage() === 'en' ? 'selected' : ''}>English</option>
+        </select>
+      </label>
+      <button class="btn" data-desktop-setting="workspace">${icon('list')} 快捷键与阅读工作区</button>
       <button class="btn" data-desktop-setting="skin">${icon('palette')} 皮肤与阅读设置</button>
       <button class="btn" data-desktop-setting="assistant">${icon('book')} 阅读助手</button>
       <button class="btn" data-desktop-setting="sync">${icon('sliders')} 局域网同步</button>
       <button class="btn" data-desktop-setting="storage">${icon('folder')} 仓库位置</button>
     </div>`, card => {
-      const actions = { skin: openSkinStudioModal,
+      card.querySelector('#ui-language').onchange = async event => {
+        const select = event.currentTarget;
+        const previous = state.settings.uiLanguage;
+        select.disabled = true;
+        const next = select.value;
+        state.settings.uiLanguage = next;
+        applySettingsToDom();
+        renderDocumentTabs();
+        try {
+          await api('/api/settings', { method: 'POST', body: JSON.stringify({ uiLanguage: next }) });
+          toast('已保存设置');
+        } catch {
+          state.settings.uiLanguage = previous;
+          select.value = currentUiLanguage() === 'en' && previous !== 'en' ? 'zh-CN' : previous;
+          applySettingsToDom();
+          renderDocumentTabs();
+          toast('未能保存界面语言');
+        } finally {
+          select.disabled = false;
+        }
+      };
+      const actions = { skin: openSkinStudioModal, workspace: openReaderWorkspaceSettings,
         assistant: () => openAssistantSettings({ api, openModal, toast }), sync: openLanSyncSettings, storage: openStorageLocation };
       card.querySelectorAll('[data-desktop-setting]').forEach(button => {
         button.onclick = () => { closeModal(); actions[button.dataset.desktopSetting](); };
@@ -1585,7 +1756,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   }
 
   function shelfResume() {
-    if (state.batch.active || state.activeRepoKey !== 'local' || state.searchQuery.trim() || state.category !== 'ALL' || state.folderFilter) {
+    if (state.batch.active || state.activeRepoKey !== 'local' || state.searchQuery.trim() || state.category !== 'ALL' || state.folderFilter || state.smartShelf !== 'all') {
       return {};
     }
     const handoff = state.handoff?.available ? state.handoff : null;
@@ -1600,7 +1771,10 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         if (reads.length > 6) reads.pop();
       }
     }
-    return { recent: reads[0], reads, handoff };
+    const online = state.novel.reads.reduce((latest, read) => (
+      read.lastChapterUrl && (!latest || (read.lastReadAt || read.updatedAt) > (latest.lastReadAt || latest.updatedAt)) ? read : latest
+    ), null);
+    return { recent: reads[0], reads, handoff, online };
   }
 
   function updateProgressBar(container, pct) {
@@ -1612,8 +1786,31 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
 
   function updateShelfResume() {
     const host = $('#tab-bookshelf');
-    const strip = host.querySelector('.resume-strip');
-    const { recent, handoff, reads } = shelfResume();
+    const strip = host.querySelector('.resume-strip:not(.online-resume-strip)');
+    const onlineStrip = host.querySelector('.online-resume-strip');
+    const { recent, handoff, reads, online } = shelfResume();
+    if (!online && onlineStrip) {
+      onlineStrip.remove();
+      shelfWindow?.refresh();
+    } else if (online) {
+      const onlineKey = JSON.stringify([online.key, online.lastChapterUrl, online.lastChapterTitle, online.title, online.lastOffset]);
+      if (onlineStrip?.dataset.key !== onlineKey) {
+        const card = document.createElement('div');
+        card.className = 'resume-strip online-resume-strip';
+        card.dataset.key = onlineKey;
+        card.innerHTML = `<div class="resume-copy">
+          <span class="resume-label">发现续读</span>
+          <strong>${esc(online.title)} · ${esc(online.lastChapterTitle || '上次位置')}</strong></div>
+          <button class="btn primary resume-open" type="button">继续阅读</button>`;
+        card.querySelector('button').onclick = () => {
+          switchTab('novel');
+          openSavedRead(online);
+        };
+        if (onlineStrip) onlineStrip.replaceWith(card);
+        else host.prepend(card);
+        shelfWindow?.refresh();
+      }
+    }
     const resume = recent || handoff?.item;
     if (!resume) {
       if (strip) {
@@ -1762,6 +1959,36 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       .forEach(button => { button.disabled = batch.busy || !batch.ids.size; });
   }
 
+  let demoLoading = false;
+
+  async function loadBundledDemo() {
+    if (demoLoading || state.activeRepoKey !== 'local') return;
+    demoLoading = true;
+    renderBookshelf();
+    try {
+      const result = await api('/api/preview/demo', { method: 'POST', body: '{}' });
+      if (state.tab === 'bookshelf' && state.activeRepoKey === 'local') {
+        state.searchQuery = $('#global-search').value = '';
+        state.category = 'ALL';
+        state.smartShelf = 'all';
+        state.folderFilter = result.folder;
+        $('#tab-bookshelf').scrollTop = 0;
+      }
+      await refreshCatalog();
+      toast(result.preserved
+        ? '未覆盖已修改或同名的样例，可在测试样例文件夹查看'
+        : result.added ? '已载入 ' + result.added + ' 个离线样例' : '测试样例已在书库');
+    } catch (error) {
+      toast('未能载入测试样例：' + error.message);
+    } finally {
+      demoLoading = false;
+      if (state.tab === 'bookshelf') {
+        renderBookshelf();
+        document.querySelector('[data-shelf-action="load-demo"]')?.focus({ preventScroll: true });
+      }
+    }
+  }
+
   function renderBookshelf() {
     const host = $('#tab-bookshelf');
     if (host.inert) {
@@ -1776,16 +2003,18 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     const peer = getActivePeer();
     const items = peer ? state.remoteCatalog : state.catalog;
     const query = state.searchQuery.trim().toLowerCase();
-    const unfiltered = !query && state.category === 'ALL' && !state.folderFilter;
+    const smartShelf = peer ? 'all' : state.smartShelf;
+    const unfiltered = !query && state.category === 'ALL' && !state.folderFilter && smartShelf === 'all';
     const focus = host.contains(document.activeElement) ? document.activeElement : null;
-    const list = items.filter(item => {
+    const matched = items.filter(item => {
       const type = normalizeMediaType(item.mediaType);
       const category = type === 'TEXT' || type === 'EPUB' ? 'NOVEL' : type;
       return (state.category === 'ALL' || state.category === category)
         && (!state.folderFilter || folderName(item) === state.folderFilter)
         && (!query || [item.title, folderName(item), type, coverType(item)[0]].some(v => String(v || '').toLowerCase().includes(query)));
     });
-    list.sort((a, b) => {
+    const list = applySmartShelf(matched, smartShelf);
+    if (smartShelf !== 'series') list.sort((a, b) => {
       if (state.sortBy === 'name') return (a.title || '').localeCompare(b.title || '', 'zh-CN');
       if (state.sortBy === 'size') return (b.fileSizeBytes || 0) - (a.fileSizeBytes || 0);
       if (state.sortBy === 'progress') return (b.progress || 0) - (a.progress || 0);
@@ -1816,6 +2045,11 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           </div>`;
 
     host.innerHTML = `
+      ${!peer && !batch.active && state.info?.previewDemoAvailable ? `
+        <div class="shelf-demo-preview">
+          <div><strong>内置离线样例</strong><span>含 48 页高清 PDF 漫画</span></div>
+          <button type="button" class="btn sm" data-shelf-action="load-demo" ${demoLoading ? 'disabled' : ''}>${demoLoading ? '载入中…' : '载入测试样例'}</button>
+        </div>` : ''}
       <div class="shelf-filter">
         <div class="format-filters" role="group" aria-label="文件格式">
           ${CATEGORIES.map(([key, label]) => `<button type="button" class="format-filter" data-cat="${key}" aria-pressed="${state.category === key}">${label}</button>`).join('')}
@@ -1827,8 +2061,13 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
               ${folders.map(f => `<option value="${esc(f)}" ${state.folderFilter === f ? 'selected' : ''}>${esc(f)}</option>`).join('')}
             </select>${icon('chevron-down', 13)}
           </label>
+          ${peer ? '' : `<label class="filter-select">
+            <select id="smart-shelf" aria-label="动态书架">
+              ${SMART_SHELVES.map(([key, label]) => `<option value="${key}" ${smartShelf === key ? 'selected' : ''}>${label}</option>`).join('')}
+            </select>${icon('chevron-down', 13)}
+          </label>`}
           <label class="filter-select">
-            <select id="sort-select" aria-label="排序">
+            <select id="sort-select" aria-label="排序" ${smartShelf === 'series' ? 'disabled' : ''}>
               ${[['recent', '最近阅读'], ['name', '名称'], ['size', '文件大小'], ['progress', '阅读进度']].map(([key, label]) =>
                 `<option value="${key}" ${state.sortBy === key ? 'selected' : ''}>${label}</option>`).join('')}
             </select>${icon('chevron-down', 13)}
@@ -1922,18 +2161,26 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           if (handoff?.item && handoff.peer) openItem(handoff.item, null, null, handoff.peer);
           break;
         }
+        case 'load-demo': void loadBundledDemo(); break;
         case 'import': $('#file-upload-input').click(); break;
         case 'retry': loadActiveRemoteCatalog(peer); break;
         case 'reset':
           state.searchQuery = $('#global-search').value = '';
           state.category = 'ALL';
           state.folderFilter = '';
+          state.smartShelf = 'all';
           renderBookshelf();
           $('#global-search').focus();
           break;
       }
     };
     host.querySelector('#folder-filter').onchange = e => { state.folderFilter = e.target.value; host.scrollTop = 0; renderBookshelf(); };
+    const smartControl = host.querySelector('#smart-shelf');
+    if (smartControl) smartControl.onchange = e => {
+      state.smartShelf = e.target.value;
+      host.scrollTop = 0;
+      renderBookshelf();
+    };
     host.querySelector('#sort-select').onchange = e => { state.sortBy = e.target.value; host.scrollTop = 0; renderBookshelf(); };
     if (focus?.id) document.getElementById(focus.id)?.focus({ preventScroll: true });
     if (focus?.dataset.cat) host.querySelector(`[data-cat="${focus.dataset.cat}"]`)?.focus({ preventScroll: true });
@@ -2279,6 +2526,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       if (revision !== onlineReadRevision) return;
       state.novel.reads = items;
       if (state.tab === 'novel' && !$('#online-reader').open) renderNovelTab();
+      else if (state.tab === 'bookshelf') updateShelfResume();
     } catch (err) {
       if (state.tab === 'novel') toast(`加载追更书架失败：${err.message}`);
     }
@@ -2294,6 +2542,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       state.novel.reads = [item, ...state.novel.reads.filter(read => read.key !== item.key)]
         .sort((a, b) => Number(b.isFavorite) - Number(a.isFavorite) || b.updatedAt - a.updatedAt);
       if (state.tab === 'novel' && !$('#online-reader').open && !document.hidden) renderNovelTab();
+      else if (state.tab === 'bookshelf') updateShelfResume();
       return item;
     });
   }
@@ -2302,7 +2551,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     button.disabled = true;
     try {
       await novelPost(`subscriptions/${action}`, { key: readingKey(book), lang });
-      toast(action === 'cache' ? '章节缓存任务已加入队列' : '追更检查已加入队列');
+      toast(action === 'check' ? '追更检查已加入队列' : '章节缓存任务已加入队列');
       await pollTasks();
     } catch (err) {
       toast(err.message);
@@ -2311,16 +2560,89 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     }
   }
 
+  const offlineSnapshot = (book, history = null) => api('/api/novel/offline?' + new URLSearchParams(
+    history == null ? { key: book.key } : { key: book.key, history }));
+
+  function openPreparedReader(book, plan) {
+    if (!plan?.chapters?.length) return false;
+    openOnlineReader({ book, chapters: plan.chapters, offline: true, totalChapters: plan.total }, 0, plan.lastOffset);
+    return true;
+  }
+
+  let onlineOpening = 0;
+
+  async function openSavedRead(read, anchor = null) {
+    const pending = ++onlineOpening;
+    const request = anchor ? { ...read, ...anchor } : read;
+    if (!request.lastChapterUrl) return openDiscoveryBook(read, request);
+    try {
+      const { plan } = await offlineSnapshot(read, anchor?.savedAt);
+      if (pending !== onlineOpening || state.tab !== 'novel') return;
+      if (plan?.chapters?.[0]?.url === request.lastChapterUrl && openPreparedReader(read, plan)) return;
+    } catch { /* Without a usable local cache, use the normal online opening path. */ }
+    if (pending === onlineOpening && state.tab === 'novel') openDiscoveryBook(read, request);
+  }
+
+  function openOnlinePositionHistory(read) {
+    openModal('阅读位置历史', '<div data-online-anchors role="status">正在读取本机历史…</div>', async modal => {
+      const list = modal.querySelector('[data-online-anchors]');
+      try {
+        const { anchors } = await api('/api/novel/reading-history?' + new URLSearchParams({ key: read.key }));
+        if (!modal.isConnected) return;
+        if (!anchors.length) {
+          list.textContent = '还没有跳转前的位置';
+          return;
+        }
+        list.className = 'list-table';
+        list.replaceChildren(...anchors.map(anchor => {
+          const button = document.createElement('button');
+          button.className = 'btn list-row';
+          button.textContent = anchor.lastChapterTitle || `第 ${anchor.lastChapterIndex + 1} 章`;
+          button.onclick = () => { closeModal(); openSavedRead(read, anchor); };
+          return button;
+        }));
+      } catch (err) {
+        if (modal.isConnected) list.textContent = err.message;
+      }
+    });
+  }
+
   function openOfflineChapters(book) {
     openModal('离线章节', `
       <p class="muted">${esc(book.title)} · ${esc(book.sourceName || '本机缓存')}</p>
+      <p data-offline-plan class="muted" role="status"></p>
+      <div data-offline-controls class="discovery-modal-actions"></div>
       <input class="text-input" type="search" placeholder="筛选已下载章节" aria-label="筛选已下载章节" />
       <div class="list-table" data-offline-items aria-live="polite">正在检查本机文件…</div>`, async modal => {
       const list = modal.querySelector('[data-offline-items]');
       const input = modal.querySelector('input');
       try {
-        const { items } = await api('/api/novel/offline?key=' + encodeURIComponent(book.key));
+        const { items, plan } = await offlineSnapshot(book);
         if (!modal.isConnected) return;
+        const message = modal.querySelector('[data-offline-plan]');
+        const controls = modal.querySelector('[data-offline-controls]');
+        const unit = book.sourceType === 2 ? '话' : '章';
+        if (plan) {
+          if (plan.through < plan.start) message.textContent = `第 ${plan.start + 1} ${unit} 尚不能离线读`;
+          else if (plan.firstGap == null) message.textContent = '从当前位置可离线读到目录末尾';
+          else message.textContent = `可离线读至第 ${plan.through + 1} ${unit} · 第 ${plan.firstGap + 1} ${unit} 未缓存`;
+          const addAction = (label, onClick) => {
+            const button = document.createElement('button');
+            button.className = 'btn sm';
+            button.textContent = label;
+            button.onclick = () => onClick(button);
+            controls.append(button);
+          };
+          if (plan.missing > 0 && plan.maxPrepareMiB > 0) {
+            message.textContent += ' · 本次最多 ' + plan.maxPrepareMiB + ' MiB';
+          }
+          if (plan.chapters.length) addAction('离线续读', () => { closeModal(); openPreparedReader(book, plan); });
+          if (plan.missing > 0) addAction(`只补缺失 ${plan.missing} ${unit}`, button => {
+            runSubscription(button, book, 'prepare');
+          });
+        } else {
+          message.textContent = '没有可核对的续读目录，仍可打开下方已下载的章节';
+        }
         const render = () => {
           const query = input.value.trim().toLowerCase();
           const visible = items.filter(item => item.title.toLowerCase().includes(query));
@@ -2342,9 +2664,11 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     });
   }
 
-  function renderOnlineReads(reads, expanded) {
+  function renderOnlineReads(reads, expanded, updateCount) {
     return `<details class="online-reads" ${expanded ? 'open' : ''}>
       <summary><strong>追更书架 / 最近在看</strong><span class="muted">${reads.length} 本</span></summary>
+      <button type="button" class="source-chip" data-action="tracking-updates"
+        aria-pressed="${Boolean(state.novel.trackingUpdatesOnly)}">只看有更新 · ${updateCount}</button>
       ${reads.length ? `<div class="online-reads-strip">${reads.map((book, index) => `
         <article class="online-reads-card">
           ${discoveryCover({ ...book, referer: book.bookUrl })}
@@ -2357,6 +2681,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           </div>
           ${book.isFavorite ? `<button class="btn sm" data-read-index="${index}" data-read-action="offline" aria-label="查看离线章节">离线</button>` : ''}
           <button class="btn sm" data-read-index="${index}" data-read-action="resume">${book.lastChapterUrl ? '继续阅读' : '查看目录'}</button>
+          ${book.lastChapterUrl ? `<button class="btn sm" data-read-index="${index}" data-read-action="positions">位置历史</button>` : ''}
           ${book.isFavorite ? `<button class="btn icon-btn" data-read-index="${index}" data-read-action="check"
             title="检查更新" aria-label="检查更新">${icon('refresh', 14)}</button>
           <button class="btn icon-btn" data-read-index="${index}" data-read-action="cache"
@@ -2454,7 +2779,9 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     const sources = ns.sources.filter(s => (s.sourceType ?? 0) === ns.type && s.enabled !== false);
     const resultSources = new Map(ns.results.map(r => [r.sourceId, r.sourceName]));
     const shown = ns.filter ? ns.results.filter(r => r.sourceId === ns.filter) : ns.results;
-    const reads = ns.reads.filter(read => read.sourceType === ns.type);
+    const tracking = ns.reads.filter(read => read.sourceType === ns.type);
+    const recentUpdates = tracking.filter(read => read.isFavorite && !read.checkError && read.recentUpdates > 0);
+    const reads = ns.trackingUpdatesOnly ? recentUpdates : tracking;
     const oldStrip = host.querySelector('.online-reads-strip');
     const readsScroll = restore?.readsScroll ?? oldStrip?.scrollLeft ?? 0;
     const expanded = ns.readsExpanded.has(ns.type);
@@ -2485,7 +2812,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           ${sources.length ? `<span>全源搜索</span>${keywords.map(word => `<button type="button" class="source-chip" data-keyword="${esc(word)}">${esc(word)}</button>`).join('')}` : ''}
         </div>
       </div>
-      ${reads.length ? renderOnlineReads(reads, expanded) : ''}
+      ${tracking.length ? renderOnlineReads(reads, expanded, recentUpdates.length) : ''}
       <div class="discovery-panes ${ns.showDetail ? 'show-detail' : ''} ${!shown.length ? 'no-results' : ''}">
         <section class="discovery-master" aria-labelledby="discovery-results-title">
           <div class="discovery-master-head">
@@ -2583,11 +2910,17 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     host.onclick = e => {
       const button = e.target.closest('button');
       if (!button) return;
+      if (button.dataset.action === 'tracking-updates') {
+        ns.trackingUpdatesOnly = !ns.trackingUpdatesOnly;
+        renderNovelTab();
+        return;
+      }
       if (button.dataset.readAction) {
         const read = reads[Number(button.dataset.readIndex)];
         const action = button.dataset.readAction;
         if (action === 'offline') openOfflineChapters(read);
-        else if (action === 'resume') openDiscoveryBook(read, read);
+        else if (action === 'resume') openSavedRead(read);
+        else if (action === 'positions') openOnlinePositionHistory(read);
         else if (action === 'check' || action === 'cache') runSubscription(button, read, action);
         else {
           button.disabled = true;
@@ -3159,7 +3492,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       ${comic ? `<div class="online-reading-modes">${segments([['scroll', '条漫竖滑'], ['pages', '左右翻页']],
           scroll ? 'scroll' : 'pages', '漫画阅读模式')}
         <button class="btn" id="online-rtl" type="button" aria-pressed="${rtl}">日漫右向左翻页</button>
-        </div>${mangaDex ? mangaOptions(detail) : ''}` : `<div class="online-typography">
+        </div>${mangaDex && !detail.offline ? mangaOptions(detail) : ''}` : `<div class="online-typography">
           <button class="btn" type="button" data-font="-1" aria-label="缩小字号">A-</button>
           <button class="btn" type="button" data-font="1" aria-label="放大字号">A+</button>
           <label class="manga-option">行距<select class="text-input" data-line-height>
@@ -3188,12 +3521,14 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       clearTimeout(saveTimer);
       if (!ready) return;
       const entry = chapters[chapter];
-      const signature = JSON.stringify([entry.url, chapter, position, chapters.length]);
+      const sourceIndex = detail.offline ? entry.index : chapter;
+      const sourceTotal = detail.offline ? detail.totalChapters : chapters.length;
+      const signature = JSON.stringify([entry.url, sourceIndex, position, sourceTotal]);
       if (signature === lastSaved) return;
       lastSaved = signature;
       changed = true;
       saveOnlineRead(detail, { lastChapterUrl: entry.url, lastChapterTitle: entry.title,
-        lastChapterIndex: chapter, lastOffset: position, totalChapters: chapters.length, lang: detail.lang }).then(() => {
+        lastChapterIndex: sourceIndex, lastOffset: position, totalChapters: sourceTotal, lang: detail.lang }).then(() => {
         saveFailed = false;
       }).catch(err => {
         if (lastSaved === signature) lastSaved = '';
@@ -3303,22 +3638,28 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       const download = pageNav.querySelector('[data-download-current]');
       download.disabled = false;
       download.title = '';
+      download.hidden = Boolean(detail.offline);
       download.innerHTML = `${icon('download', 15)} 下载本${comic ? '话' : '章'}`;
       heading.textContent = chapters[chapter].title;
-      dialog.querySelector('.online-position').textContent = `${chapter + 1} / ${chapters.length}`;
+      dialog.querySelector('.online-position').textContent = detail.offline
+        ? `离线 · ${chapters[chapter].index + 1} / ${detail.totalChapters}` : `${chapter + 1} / ${chapters.length}`;
       dialog.querySelector('[data-step="-1"]').disabled = chapter === 0;
       dialog.querySelector('[data-step="1"]').disabled = chapter + 1 === chapters.length;
       body.innerHTML = '<p class="shelf-loading" role="status"><span class="spinner-dot"></span>正在加载章节…</p>';
       body.setAttribute('aria-busy', 'true');
       body.scrollTop = 0;
       try {
-        const data = await api('/api/novel/chapter-content', {
-          method: 'POST', signal: current.signal,
-          body: JSON.stringify({ chapterUrl: chapters[chapter].url, sourceId: book.sourceId, quality: detail.quality })
-        });
+        const data = detail.offline
+          ? await api('/api/novel/offline-content?' + new URLSearchParams({ key: book.key, chapter: chapters[chapter].url }),
+            { signal: current.signal })
+          : await api('/api/novel/chapter-content', {
+            method: 'POST', signal: current.signal,
+            body: JSON.stringify({ chapterUrl: chapters[chapter].url, sourceId: book.sourceId, quality: detail.quality })
+          });
         if (current.signal.aborted || !dialog.open) return;
         if (comic) {
-          imageUrls = (data.images || []).map(url => novelImageUrl(url, data.referer, book.sourceId));
+          imageUrls = detail.offline ? (data.pageUrls || [])
+            : (data.images || []).map(url => novelImageUrl(url, data.referer, book.sourceId));
           if (!imageUrls.length) throw new Error('这个章节没有返回可显示的图片');
           position = Math.max(0, Math.min(imageUrls.length - 1, Math.trunc(requestedOffset)));
           pageNav.hidden = false;
@@ -4765,107 +5106,171 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   /* =======================================================================
      SKIN STUDIO & BACKGROUND TASK CENTER MODALS
      ======================================================================= */
+  const SKIN_FORMAT = 'myreader-desktop-skin-v2';
+  const SKIN_DEFAULT = { skinId: 'paper_light', fxMode: 'none', fontScale: 1, accentOverride: '',
+    readingSurface: 'follow', uiShape: 'soft' };
   function desktopSkin(value) {
-    if (value?.format !== 'myreader-desktop-skin-v1' ||
-        !SKINS.some(sk => sk.id === value.skinId) ||
+    const legacy = value?.format === 'myreader-desktop-skin-v1';
+    if ((!legacy && value?.format !== SKIN_FORMAT) || !SKINS.some(sk => sk.id === value.skinId) ||
         !['none', 'particles', 'aurora'].includes(value.fxMode) ||
         typeof value.accentOverride !== 'string' ||
         (value.accentOverride !== '' && !/^#[0-9a-f]{6}$/i.test(value.accentOverride)) ||
-        !Number.isFinite(value.fontScale) || value.fontScale < .85 || value.fontScale > 1.25) {
+        !Number.isFinite(value.fontScale) || value.fontScale < .85 || value.fontScale > 1.25 ||
+        (!legacy && (!hasOption(value.readingSurface, READING_SURFACES) || !hasOption(value.uiShape, UI_SHAPES)))) {
       throw new Error('无效的桌面皮肤');
     }
-    return { skinId: value.skinId, fxMode: value.fxMode,
-      accentOverride: value.accentOverride, fontScale: value.fontScale };
+    return { skinId: value.skinId, fxMode: value.fxMode, accentOverride: value.accentOverride,
+      fontScale: value.fontScale, readingSurface: legacy ? 'follow' : value.readingSurface,
+      uiShape: legacy ? 'soft' : value.uiShape };
+  }
+  function appearanceProfiles(prefs) {
+    const profiles = Array.isArray(prefs) ? prefs.slice(0,8) : [];
+    return profiles.flatMap(row => {
+      if(typeof row?.name !== 'string' || !row.name.trim() || row.name.length > 28) return [];
+      try {return [{name:row.name, preset:desktopSkin({format:SKIN_FORMAT,...row.preset})}];}
+      catch {return [];}
+    });
   }
 
   function openSkinStudioModal() {
     const s = state.settings;
-    const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
-    openModal('皮肤与动效工坊', `
-      <div class="skin-grid">
-        ${SKINS.map(sk => `
-          <button class="skin-choice" data-skin="${sk.id}" data-skin-pick="${sk.id}" aria-pressed="${s.skinId === sk.id}">
-            <span class="skin-sample"><span></span>${s.skinId === sk.id ? icon('check', 14) : ''}</span>
-            <strong>${sk.name}</strong>
-            <span class="muted">${sk.desc}</span>
-          </button>
-        `).join('')}
-      </div>
-      <div class="chip-row">
-        <span class="muted">动态氛围背景：</span>
-        <button class="chip ${s.fxMode === 'none' ? 'active' : ''}" data-fx="none">静谧无动效</button>
-        <button class="chip ${s.fxMode === 'particles' ? 'active' : ''}" data-fx="particles">流光微粒</button>
-        <button class="chip ${s.fxMode === 'aurora' ? 'active' : ''}" data-fx="aurora">极光柔晕</button>
-      </div>
-      <label style="display:flex;align-items:center;gap:12px;">
-        <span>自定义强调色：</span>
-        <input id="skin-accent" type="color" value="${esc(accent)}" />
-        <button class="btn sm" id="skin-accent-reset">恢复主题默认</button>
-      </label>
-      <label>全局界面缩放：<strong id="skin-fs-lbl">${Math.round((s.fontScale || 1) * 100)}%</strong>
-        <input id="skin-fs" type="range" min="0.85" max="1.25" step="0.05" value="${s.fontScale || 1}" style="width:100%;" />
-      </label>
-      <div class="filter-actions">
-        <button class="btn sm" id="skin-export">导出桌面皮肤</button>
-        <button class="btn sm" id="skin-import">导入桌面皮肤</button>
-        <button class="btn sm" id="skin-default">恢复默认外观</button>
-        <input id="skin-file" type="file" accept=".json" hidden />
-      </div>
-      <div class="muted" role="status" id="skin-status">桌面皮肤只保存主题、强调色、动效和缩放。阅读时暂停背景动效。</div>
+    let profiles = appearanceProfiles(s.skinProfiles);
+    const copy = uiText;
+    const optionList = (values, selected) => Object.entries(values).map(([key,label]) =>
+      `<option value="${key}" ${key === selected ? 'selected' : ''}>${copy(label)}</option>`).join('');
+    function snapshot() {
+      const now=state.settings;
+      return desktopSkin({format:SKIN_FORMAT, ...Object.fromEntries(Object.entries(SKIN_DEFAULT)
+        .map(([k,v])=>[k,now[k] ?? v]))});
+    }
+    const accent = s.accentOverride || getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
+    openModal(copy('皮肤与动效工坊'), `
+      <section class="skin-section" aria-label="${copy('应用外观')}">
+        <div class="skin-section-title"><strong>${copy('应用外观')}</strong> <span class="muted">${copy('书库、导航与标题栏')}</span></div>
+        <div class="skin-grid">
+          ${SKINS.map(sk => `
+            <button class="skin-choice" data-skin="${sk.id}" data-skin-pick="${sk.id}" aria-pressed="${s.skinId === sk.id}">
+              <span class="skin-sample"><span></span>${s.skinId === sk.id ? icon('check', 14) : ''}</span>
+              <strong>${copy(sk.name)}</strong>
+              <span class="muted">${copy(sk.desc)}</span>
+            </button>
+          `).join('')}
+        </div>
+        <div class="skin-controls">
+          <label>${copy('强调色')} <input id="skin-accent" type="color" value="${esc(accent)}" /></label>
+          <button class="btn sm" id="skin-accent-reset">${copy('使用预设色')}</button>
+          <label>${copy('界面缩放')} <strong id="skin-fs-lbl">${Math.round((s.fontScale || 1) * 100)}%</strong>
+            <input id="skin-fs" type="range" min="0.85" max="1.25" step="0.05" value="${s.fontScale || 1}" />
+          </label>
+          <label>${copy('界面圆角')} <select id="skin-shape" class="select-input">${optionList(UI_SHAPES,s.uiShape)}</select></label>
+        </div>
+        <div class="chip-row">
+          <span class="muted">${copy('动态背景')}</span>
+          ${Object.entries({none:'静谧无动效',particles:'流光微粒',aurora:'极光柔晕'}).map(([id,label]) =>
+            `<button class="chip ${s.fxMode===id?'active':''}" data-fx="${id}">${copy(label)}</button>`).join('')}
+        </div>
+      </section>
+      <section class="skin-section" aria-label="${copy('独立阅读背景')}">
+        <div class="skin-section-title"><strong>${copy('独立阅读背景')}</strong></div>
+        <label class="skin-reading-controls">${copy('阅读纸色')}
+          <select id="skin-reading" class="select-input">${optionList(READING_SURFACES,s.readingSurface)}</select>
+        </label>
+        <div class="skin-reading-preview" data-user-content><strong>Aa　沿河图记</strong><span>石阶上的风，从傍晚吹到河面。 Read at your pace.</span></div>
+        <span class="muted">${copy('阅读背景不更改图片 PDF、漫画和视频的原色。')}</span>
+      </section>
+      <section class="skin-section" aria-label="${copy('我的搭配')}">
+        <div class="skin-section-title"><strong>${copy('我的搭配')}</strong> <span class="muted">${copy('保存当前外观和阅读纸色')}</span></div>
+        <div class="skin-custom">
+          <input id="skin-custom-name" class="text-input" maxlength="28" placeholder="${copy('例如：深夜阅读')}" aria-label="${copy('搭配名称')}">
+          <button class="btn sm" id="skin-save-custom">${copy('保存搭配')}</button>
+        </div>
+        <div id="skin-custom-list" class="skin-custom-list"></div>
+        <div class="filter-actions">
+          <button class="btn sm" id="skin-export">${copy('导出桌面皮肤')}</button>
+          <button class="btn sm" id="skin-import">${copy('导入桌面皮肤')}</button>
+          <button class="btn sm" id="skin-default">${copy('恢复默认外观')}</button>
+          <input id="skin-file" type="file" accept=".json" hidden />
+        </div>
+        <div class="muted" role="status" id="skin-status">${copy('改动即时预览。视频和阅读时暂停背景动效。')}</div>
+      </section>
     `, (m) => {
-      const fileInput = m.querySelector('#skin-file');
-      const status = m.querySelector('#skin-status');
+      m.classList.add('skin-workbench');
+      const fileInput = m.querySelector('#skin-file'), status=m.querySelector('#skin-status');
+      const btnGrid=m.querySelector('.skin-grid');
+      function setOptions() {
+        const s=state.settings;
+        for(const b of btnGrid.querySelectorAll('[data-skin-pick]')) {
+          const selected=b.dataset.skinPick===s.skinId;
+          b.setAttribute('aria-pressed',String(selected));
+          b.querySelector('.skin-sample .icon')?.remove();
+          if(selected) b.querySelector('.skin-sample').insertAdjacentHTML('beforeend',icon('check',14));
+        }
+        for(const b of m.querySelectorAll('[data-fx]')) b.classList.toggle('active',b.dataset.fx===s.fxMode);
+        m.querySelector('#skin-accent').value=s.accentOverride||getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
+        m.querySelector('#skin-fs').value=s.fontScale;
+        m.querySelector('#skin-fs-lbl').textContent=Math.round(s.fontScale*100)+'%';
+        m.querySelector('#skin-shape').value=s.uiShape;
+        m.querySelector('#skin-reading').value=s.readingSurface;
+      }
+      function modify(values) { const request=updateSettings(values); setOptions(); return request; }
+      function renderProfiles() {
+        m.querySelector('#skin-custom-list').innerHTML=profiles.map((p,i)=>`<span class="skin-custom-row">
+          <button class="chip" type="button" data-skin-apply="${i}"><span data-user-content>${esc(p.name)}</span></button>
+          <button class="btn sm" type="button" data-skin-remove="${i}" aria-label="${copy('移除此搭配')}">${icon('x',14)}</button>
+        </span>`).join('');
+      }
+      renderProfiles();
+      m.querySelector('#skin-custom-list').onclick=e=>{
+        const apply=e.target.closest('[data-skin-apply]'), remove=e.target.closest('[data-skin-remove]');
+        if(apply) modify(profiles[Number(apply.dataset.skinApply)].preset);
+        if(remove) { profiles=profiles.filter((_,i)=>i!==Number(remove.dataset.skinRemove)); updateSettings({skinProfiles:profiles}); renderProfiles(); }
+      };
+      const field=m.querySelector('#skin-custom-name');
+      m.querySelector('#skin-save-custom').onclick=()=>{
+        const name=field.value.trim();
+        if(!name) {status.textContent=copy('请填写搭配名称。');field.focus();return;}
+        if(profiles.some(p=>p.name===name)) {status.textContent=copy('已有同名搭配。');return;}
+        if(profiles.length>=8) {status.textContent=copy('最多保存八套搭配。');return;}
+        profiles=[...profiles,{name,preset:snapshot()}];
+        field.value='';
+        updateSettings({skinProfiles:profiles});
+        renderProfiles();
+        status.textContent=copy('已保存搭配。');
+      };
       m.querySelector('#skin-export').onclick = () => {
-        const format = 'myreader-desktop-skin-v1';
         try {
-          const current = state.settings;
-          const preset = desktopSkin({ format, skinId: current.skinId, fxMode: current.fxMode || 'none',
-            accentOverride: current.accentOverride || '', fontScale: current.fontScale || 1 });
+          const preset = snapshot();
           const link = document.createElement('a');
-          link.href = URL.createObjectURL(new Blob([JSON.stringify({ format, ...preset }, null, 2)], { type: 'application/json' }));
+          link.href = URL.createObjectURL(new Blob([JSON.stringify({ format:SKIN_FORMAT, ...preset }, null, 2)], { type: 'application/json' }));
           link.download = 'MyReader-' + preset.skinId + '.json';
           link.click();
           setTimeout(() => URL.revokeObjectURL(link.href), 30000);
-        } catch { status.textContent = '外观参数异常，请恢复默认外观后再试。'; }
+        } catch { status.textContent = copy('外观参数异常，请恢复默认外观后再试。'); }
       };
       m.querySelector('#skin-import').onclick = () => fileInput.click();
       fileInput.onchange = async () => {
-        const file = fileInput.files?.[0];
-        fileInput.value = '';
-        if (!file) return;
+        const file=fileInput.files?.[0];
+        fileInput.value='';
+        if(!file)return;
         try {
-          if (file.size > 16384) throw new Error('size');
-          const preset = desktopSkin(JSON.parse(await file.text()));
-          const name = SKINS.find(sk => sk.id === preset.skinId).name;
-          if (m.isConnected && confirm(`应用桌面皮肤「${name}」及其动效和缩放设置？`)) {
-            updateSettings(preset);
-            openSkinStudioModal();
-          }
-        } catch { status.textContent = '无法识别此桌面皮肤，请使用 MyReader 导出的 JSON 文件。'; }
+          if(file.size>16384)throw new Error('size');
+          const preset=desktopSkin(JSON.parse(await file.text()));
+          const name=copy(SKINS.find(sk=>sk.id===preset.skinId).name);
+          if(m.isConnected && confirm(copy('应用桌面皮肤？')+' '+name)) modify(preset);
+        } catch {status.textContent=copy('无法识别此桌面皮肤，请使用 MyReader 导出的 JSON 文件。');}
       };
-      m.querySelector('#skin-default').onclick = () => {
-        updateSettings({ skinId: 'paper_light', fxMode: 'none', fontScale: 1, accentOverride: '' });
-        openSkinStudioModal();
+      m.querySelector('#skin-default').onclick=()=>modify(SKIN_DEFAULT);
+      btnGrid.onclick=e=>{const b=e.target.closest('[data-skin-pick]');if(b) modify({skinId:b.dataset.skinPick});};
+      m.querySelectorAll('[data-fx]').forEach(b=>{b.onclick=()=>modify({fxMode:b.dataset.fx});});
+      m.querySelector('#skin-accent').oninput=e=>updateSettings({accentOverride:e.target.value});
+      m.querySelector('#skin-accent-reset').onclick=()=>modify({accentOverride:''});
+      m.querySelector('#skin-fs').oninput=e=>{
+        const v=Number(e.target.value);
+        m.querySelector('#skin-fs-lbl').textContent=Math.round(v*100)+'%';
+        updateSettings({fontScale:v});
       };
-      m.querySelectorAll('[data-skin-pick]').forEach(b => {
-        b.onclick = () => {
-          updateSettings({ skinId: b.dataset.skinPick });
-          openSkinStudioModal();
-        };
-      });
-      m.querySelectorAll('[data-fx]').forEach(b => {
-        b.onclick = () => { updateSettings({ fxMode: b.dataset.fx }); openSkinStudioModal(); };
-      });
-      m.querySelector('#skin-accent').oninput = (e) => updateSettings({ accentOverride: e.target.value });
-      m.querySelector('#skin-accent-reset').onclick = () => {
-        updateSettings({ accentOverride: '' });
-        m.querySelector('#skin-accent').value = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
-      };
-      m.querySelector('#skin-fs').oninput = (e) => {
-        const v = Number(e.target.value);
-        m.querySelector('#skin-fs-lbl').textContent = `${Math.round(v * 100)}%`;
-        updateSettings({ fontScale: v });
-      };
+      m.querySelector('#skin-reading').onchange=e=>modify({readingSurface:e.target.value});
+      m.querySelector('#skin-shape').onchange=e=>modify({uiShape:e.target.value});
     });
   }
 
@@ -5005,13 +5410,14 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   }
 
   function renderShelfLocation(shelf, peer) {
-    $('#shelf-location').classList.toggle('hidden', !shelf || (!peer && !state.folderFilter && state.category === 'ALL'));
+    $('#shelf-location').classList.toggle('hidden', !shelf || (!peer && !state.folderFilter && state.category === 'ALL' && state.smartShelf === 'all'));
     if (!shelf) return;
     $('#location-local').classList.toggle('hidden', !peer);
     const path = $('#location-path');
     const segments = [['repo', peer ? peer.deviceName || peer.host : TAB_TITLES.bookshelf]];
     if (state.folderFilter) segments.push(['folder', state.folderFilter]);
     if (state.category !== 'ALL') segments.push(['format', CATEGORIES.find(([id]) => id === state.category)?.[1] || state.category]);
+    if (!peer && state.smartShelf !== 'all') segments.push(['smart', SMART_SHELVES.find(([id]) => id === state.smartShelf)?.[1] || '动态书架']);
     const key = JSON.stringify(segments);
     if (path.dataset.key === key) return;
     path.dataset.key = key;
@@ -5037,7 +5443,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       primary.innerHTML = `${icon(peer ? state.remoteError ? 'refresh' : 'sync' : 'plus', 17)}<span>${label}</span>`;
     }
     $('#workspace-back').classList.toggle('hidden', shelf && !peer && !state.batch.active &&
-      !state.searchQuery && !state.folderFilter && state.category === 'ALL');
+      !state.searchQuery && !state.folderFilter && state.category === 'ALL' && state.smartShelf === 'all');
     renderShelfLocation(shelf, peer);
     renderRepositories();
   }
@@ -5053,6 +5459,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       <button class="btn" id="btn-batch-select" ${state.batch.busy ? 'disabled' : ''}>${icon('select')} ${state.batch.active ? '退出多选' : '批量选择'}</button>
       ${!peer ? `<button class="btn" id="workspace-folder">${icon('folder-plus')} 新建文件夹</button>` : ''}
       ${!peer && window.pywebview?.api ? `<button class="btn" id="workspace-open-folder">${icon('folder')} 添加文件夹</button>` : ''}
+      ${!peer && window.pywebview?.api && rememberWorkspace ? `<button class="btn" id="workspace-resume-tabs">${icon('book')} 恢复上次阅读工作区</button>` : ''}
       ${!peer ? `<button class="btn" id="workspace-subscriptions">${icon('star')} 追更书架</button>` : ''}
       <button class="btn" id="workspace-refresh">${icon('refresh')} ${peer ? '刷新目录' : '重新扫描文件'}</button>
       ${peer ? `<button class="btn danger" id="workspace-remove">${icon('x')} 移除仓库</button>` : ''}
@@ -5069,6 +5476,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         };
       });
       m.querySelector('#workspace-open-folder')?.addEventListener('click', () => { closeModal(); chooseDesktopPaths(true); });
+      m.querySelector('#workspace-resume-tabs')?.addEventListener('click', () => { closeModal(); restoreReaderWorkspace(); });
       m.querySelector('#workspace-subscriptions')?.addEventListener('click', () => {
         closeModal();
         state.novel.readsExpanded.add(state.novel.type);
@@ -5122,7 +5530,20 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
 
 
   function openNotesCenterModal() {
-    return openNotesCenter({ api, openModal, closeModal, toast, esc, icon });
+    return openNotesCenter({
+      api, openModal, closeModal, toast, esc, icon,
+      openSource: note => {
+        const item = localItemsById.get(note.itemId);
+        if (!item || item.vaulted || normalizeMediaType(item.mediaType) !== normalizeMediaType(note.mediaType) ||
+            !Number.isSafeInteger(note.position) || note.position < 0) {
+          toast('原文已移除或无法定位');
+          return;
+        }
+        closeModal();
+        launchItem({ ...item, lastPosition: note.position }, null, openNotesCenterModal, null, null, true);
+        toast('查看原文，不改动阅读进度');
+      }
+    });
   }
 
   let peerRequest = 0;
@@ -5203,8 +5624,14 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   function applyShelfProgress({ id, lastPosition, totalUnits, progress, lastOpenedAt }) {
     const item = localItemsById.get(id);
     if (!item || lastOpenedAt < item.lastOpenedAt) return;
+    const filteredByProgress = state.tab === 'bookshelf' && ['active', 'unfinished', 'downloaded'].includes(state.smartShelf);
+    const matchedBefore = filteredByProgress && applySmartShelf([item], state.smartShelf).length;
     Object.assign(item, { lastPosition, totalUnits, progress, lastOpenedAt });
     if (state.activeRepoKey !== 'local') return;
+    if (filteredByProgress && matchedBefore !== applySmartShelf([item], state.smartShelf).length) {
+      renderBookshelf();
+      return;
+    }
     const card = localCardsById.get(id);
     if (!card) return;
     const pct = percent(progress);
@@ -5316,7 +5743,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       const requests = [];
       if (changes.has('library') || changes.has('progress')) requests.push(pollLibraryVersion());
       if (changes.has('tasks')) requests.push(pollTasks());
-      if (changes.has('subscriptions') && state.tab === 'novel') requests.push(loadOnlineReads());
+      if (changes.has('subscriptions') && ['novel', 'bookshelf'].includes(state.tab)) requests.push(loadOnlineReads());
       if (changes.has('peers')) requests.push(refreshPeers().then(refreshHandoff));
       else if (changes.has('handoff')) requests.push(refreshHandoff());
       try {
@@ -5446,8 +5873,9 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       $('#novel-query').focus();
     } else if (state.tab !== 'bookshelf') switchTab('bookshelf');
     else if (state.batch.active) toggleBatch();
-    else if (state.searchQuery || state.category !== 'ALL' || state.folderFilter) {
+    else if (state.searchQuery || state.category !== 'ALL' || state.folderFilter || state.smartShelf !== 'all') {
       if (state.searchQuery) state.searchQuery = $('#global-search').value = '';
+      else if (state.smartShelf !== 'all') state.smartShelf = 'all';
       else if (state.category !== 'ALL') state.category = 'ALL';
       else state.folderFilter = '';
       $('#tab-bookshelf').scrollTop = 0;
@@ -5456,6 +5884,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   }
 
   async function init() {
+    initUiLanguage();
     document.querySelectorAll('[data-icon]').forEach(el => el.insertAdjacentHTML('afterbegin', icon(el.dataset.icon)));
     document.querySelectorAll('.nav-btn').forEach(btn => {
       btn.onclick = () => switchTab(btn.dataset.tab);
@@ -5474,7 +5903,8 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       const level = e.target.closest('button')?.dataset.level;
       if (!level) return;
       if (level === 'repo') state.folderFilter = '';
-      state.category = 'ALL';
+      if (level !== 'smart') state.category = 'ALL';
+      state.smartShelf = 'all';
       $('#tab-bookshelf').scrollTop = 0;
       renderBookshelf();
       const path = $('#location-path');
@@ -5492,6 +5922,8 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       else syncPeer(peer);
     };
     $('#btn-workspace-more').onclick = openWorkspaceMenu;
+    $('#btn-desktop-settings').onclick = openDesktopSettings;
+    window.myreaderOpenDesktopSettings = openDesktopSettings;
     $('#workspace-back').onclick = navigateBack;
     fileInput.onchange = () => { uploadFiles(fileInput.files); fileInput.value = ''; };
 
@@ -5555,21 +5987,24 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     };
 
     window.addEventListener('keydown', e => {
-      const ctrl = e.ctrlKey || e.metaKey;
-      const key = e.key.toLowerCase();
+      if (!window.pywebview?.api) return;
       const shortcuts = {
-        o: () => chooseDesktopPaths(e.shiftKey),
-        w: () => {
+        open: () => chooseDesktopPaths(e.shiftKey),
+        close: () => {
           if (activeDocument) closeDocument(activeDocument);
           else if ($('#online-reader').open) $('#online-reader').close();
           else $('#reader-overlay').querySelector('[id$="-back"]')?.click();
         },
-        r: () => refreshWorkspace().catch(err => toast(err.message)),
-        ',': openDesktopSettings
+        refresh: () => refreshWorkspace().catch(err => toast(err.message)),
+        settings: openDesktopSettings,
+        fullscreen: () => {
+          const control = $('#video-fullscreen');
+          if (control) control.click();
+          else window.pywebview.api.toggle_fullscreen();
+        }
       };
-      const action = e.key === 'F11' ? () => window.pywebview.api.toggle_fullscreen()
-        : ctrl ? shortcuts[key] : null;
-      if (window.pywebview?.api && typeof action === 'function') {
+      const action = shortcuts[shortcutAction(e, desktopShortcuts)];
+      if (typeof action === 'function') {
         e.preventDefault();
         e.stopImmediatePropagation();
         if (!e.repeat) action();
@@ -5596,6 +6031,14 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           }
         }
         return;
+      }
+      if (!$('#reader-overlay').classList.contains('hidden') && e.key === 'Tab') {
+        const targets = [...$('#reader-overlay').querySelectorAll('button, input, select, textarea, a[href], [tabindex="0"]')]
+          .filter(el => !el.disabled && el.getClientRects().length);
+        const first = targets[0], last = targets.at(-1);
+        if ((e.shiftKey && document.activeElement === first) || (!e.shiftKey && document.activeElement === last)) {
+          e.preventDefault(); (e.shiftKey ? last : first)?.focus();
+        }
       }
       if ($('#online-reader').open || !$('#reader-overlay').classList.contains('hidden')) return;
       if (e.key === 'Escape' && !e.isComposing && !e.defaultPrevented) {
@@ -5634,7 +6077,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     } catch {}
     await refreshCatalog();
     if (state.tab === 'bookshelf' && !$('#tab-bookshelf').firstElementChild) renderBookshelf();
-    await pollTasks();
+    await Promise.allSettled([pollTasks(), loadOnlineReads()]);
     startDesktopEvents();
   }
 

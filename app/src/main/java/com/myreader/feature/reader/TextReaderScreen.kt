@@ -144,6 +144,9 @@ import com.myreader.core.storage.ReaderDocument
 import kotlinx.coroutines.CancellationException
 import com.myreader.core.storage.MediaType
 import com.myreader.feature.knowledge.AssistantAction
+import com.myreader.feature.knowledge.AssistantEvidence
+import com.myreader.feature.knowledge.AssistantReference
+import com.myreader.feature.knowledge.prepareAssistantEvidence
 import com.myreader.feature.knowledge.ReadingAssistantDialog
 import com.myreader.feature.knowledge.recapIndices
 import com.myreader.core.storage.MyReaderDatabase
@@ -240,9 +243,12 @@ fun TextReaderScreen(
     onRemoteProgressUpdate: ((position: Long, total: Long, progress: Float) -> Unit)? = null,
     document: ReaderDocument? = null,
     persistLocalProgress: Boolean = true,
+    persistIntraChapterPosition: Boolean = true,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val (tapLayout, setTapLayout) = rememberReaderTapLayout()
+    val (chrome, setChrome) = rememberReaderChrome()
     val scope = rememberCoroutineScope()
     val skin = LocalSkinConfig.current
     val prefs = remember(context) { TextReaderPrefs(context) }
@@ -275,8 +281,9 @@ fun TextReaderScreen(
     var autoScrollActive by remember { mutableStateOf(false) }
     var horizontalPaging by remember { mutableStateOf(initialPrefs.horizontalPaging) }
     val initialIntra = remember(item.id) {
-        runCatching { prefs.loadIntraChapterPosition(item.id, item.lastPosition.toInt().coerceAtLeast(0)) }
-            .getOrDefault(0 to 0)
+        if (!persistIntraChapterPosition) 0 to 0 else
+            runCatching { prefs.loadIntraChapterPosition(item.id, item.lastPosition.toInt().coerceAtLeast(0)) }
+                .getOrDefault(0 to 0)
     }
     var currentPageInChapter by remember(item.id) { mutableIntStateOf(initialIntra.first) }
     val pendingScrollY = initialIntra.second
@@ -296,7 +303,7 @@ fun TextReaderScreen(
     var showHud by remember { mutableStateOf(true) }
     var showAssistant by remember { mutableStateOf(false) }
     var showTocSheet by remember { mutableStateOf(false) }
-    var showTabletTocRail by remember(isExpandedScreen) { mutableStateOf(false) }
+    var showTabletTocRail by rememberSaveable(item.id) { mutableStateOf(false) }
     var showTypographySheet by remember { mutableStateOf(false) }
     var showSearchDialog by remember { mutableStateOf(false) }
     var showPurifyDialog by remember { mutableStateOf(false) }
@@ -449,7 +456,8 @@ fun TextReaderScreen(
     if (loadedChapter >= 0) {
         PageProgressEffect(item.id, chapters.size, database, persistLocalProgress, onRemoteProgressUpdate) { loadedChapter }
     }
-    LaunchedEffect(item.id, scrollState) {
+    LaunchedEffect(item.id, scrollState, persistIntraChapterPosition) {
+        if (!persistIntraChapterPosition) return@LaunchedEffect
         trackReaderPosition({
             if (loadedChapter == currentChapterIndex && hasRestoredInitialIntra) {
                 Triple(currentChapterIndex, currentPageInChapter, scrollState.value)
@@ -656,14 +664,15 @@ fun TextReaderScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(chapters.size, currentChapterIndex, safePageIdx, chapterPages.size, pageStep) {
+                        .pointerInput(chapters.size, currentChapterIndex, safePageIdx, chapterPages.size, pageStep, tapLayout) {
                             detectTapGestures(
                                 onTap = { tap ->
                                     val fx = tap.x / size.width.coerceAtLeast(1)
-                                    when {
-                                        fx > 0.68f -> nextPageOrChapter()
-                                        fx < 0.32f -> prevPageOrChapter()
-                                        else -> showHud = !showHud
+                                    val fy = tap.y / size.height.coerceAtLeast(1)
+                                    when (readerTapAction(tapLayout, fx, fy, edge = 0.32f)) {
+                                        ReaderTapAction.NEXT -> nextPageOrChapter()
+                                        ReaderTapAction.PREVIOUS -> prevPageOrChapter()
+                                        ReaderTapAction.CONTROLS -> showHud = !showHud
                                     }
                                 }
                             )
@@ -777,12 +786,13 @@ fun TextReaderScreen(
                                     if (direction > 0) nextChapter() else prevChapter()
                                 }
                             )
-                            .pointerInput(chapters.size, currentChapterIndex) {
+                            .pointerInput(chapters.size, currentChapterIndex, tapLayout) {
                                 detectTapGestures(
                                     onTap = { tap ->
                                         val fx = tap.x / size.width.coerceAtLeast(1)
-                                        when {
-                                            fx > 0.72f -> {
+                                        val fy = tap.y / size.height.coerceAtLeast(1)
+                                        when (readerTapAction(tapLayout, fx, fy, edge = 0.28f)) {
+                                            ReaderTapAction.NEXT -> {
                                                 if (scrollState.value < scrollState.maxValue - 24) {
                                                     scope.launch {
                                                         scrollState.animateScrollTo(
@@ -792,7 +802,7 @@ fun TextReaderScreen(
                                                     }
                                                 } else nextChapter()
                                             }
-                                            fx < 0.28f -> {
+                                            ReaderTapAction.PREVIOUS -> {
                                                 if (scrollState.value > 24) {
                                                     scope.launch {
                                                         scrollState.animateScrollTo(
@@ -802,7 +812,7 @@ fun TextReaderScreen(
                                                     }
                                                 } else prevChapter()
                                             }
-                                            else -> showHud = !showHud
+                                            ReaderTapAction.CONTROLS -> showHud = !showHud
                                         }
                                     }
                                 )
@@ -1010,6 +1020,7 @@ fun TextReaderScreen(
                             .padding(horizontal = 18.dp, vertical = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        ReaderTapPicker(tapLayout, setTapLayout, chrome, setChrome)
                         PageNavigator(currentChapterIndex, chapters.size, "章") { chapter ->
                             if (chapter != currentChapterIndex) {
                                 currentPageInChapter = 0
@@ -1037,7 +1048,7 @@ fun TextReaderScreen(
                                 active = false,
                                 onClick = { showTypographySheet = true }
                             )
-                            ReaderActionPill(
+                            if (!chrome.compact || isSpeaking) ReaderActionPill(
                                 icon = if (isSpeaking) Icons.Rounded.Stop else Icons.Rounded.Headphones,
                                 label = if (isSpeaking) "停听书" else "听书",
                                 active = isSpeaking,
@@ -1046,13 +1057,13 @@ fun TextReaderScreen(
                                     else ttsManager.speakText(displayChapterText, "$currentTitle · ${item.title}")
                                 }
                             )
-                            ReaderActionPill(
+                            if (!chrome.compact) ReaderActionPill(
                                 icon = Icons.Rounded.TextFields,
                                 label = "声源",
                                 active = showTtsSettingsSheet || sleepMinutes > 0,
                                 onClick = { showTtsSettingsSheet = true }
                             )
-                            ReaderActionPill(
+                            if (!chrome.compact || autoScrollActive) ReaderActionPill(
                                 icon = if (autoScrollActive) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
                                 label = if (autoScrollActive) "停滚屏" else "自动滚屏",
                                 active = autoScrollActive,
@@ -1500,30 +1511,39 @@ fun TextReaderScreen(
         ReadingAssistantDialog(
             "AI 伴读",
             AssistantAction.entries.filter { it != AssistantAction.NOTES },
-            { showAssistant = false }
-        ) { action, input ->
-            when (action) {
-                AssistantAction.DEFINE, AssistantAction.TRANSLATE -> input
-                AssistantAction.CHAPTER, AssistantAction.CHARACTERS -> chapterText.take(24_000)
-                AssistantAction.RECAP -> {
-                    val earlier = recapIndices(currentChapterIndex, chapters.size, limit = 12).map { index ->
-                        chapters[index].title.take(180) + "\n" + engine.loadChapterContent(index, purifyRules).takeLast(1500)
+            { showAssistant = false },
+            onOpenReference = { reference ->
+                reference.position?.toInt()?.takeIf { it in chapters.indices }?.let { chapter ->
+                    showAssistant = false
+                    if (currentChapterIndex != chapter) {
+                        currentPageInChapter = 0
+                        currentChapterIndex = chapter
                     }
-                    val pagesRead = if (horizontalPaging) {
-                        chapterPages.take(currentPageInChapter).joinToString("\n").takeLast(3500)
-                    } else ""
-                    (earlier + pagesRead).joinToString("\n\n")
                 }
-                AssistantAction.BOOK -> {
-                    val catalog = chapters.joinToString("\n") { it.title.take(100) }.take(5000)
-                    val samples = if (chapters.size <= 16) chapters.indices.toList()
-                    else List(16) { (chapters.lastIndex.toLong() * it / 15).toInt() }
-                    val excerpts = samples.map { index ->
-                        chapters[index].title.take(160) + "\n" + engine.loadChapterContent(index, purifyRules).take(950)
-                    }
-                    catalog + "\n\n" + excerpts.joinToString("\n\n")
+            }
+        ) { action, input, includeUnread ->
+            if (action == AssistantAction.DEFINE || action == AssistantAction.TRANSLATE) AssistantEvidence(input)
+            else {
+                val position = currentChapterIndex
+                val currentText = if (loadedChapter != position) "" else if (includeUnread) chapterText.take(16_000)
+                    else if (horizontalPaging) chapterPages.take(currentPageInChapter).joinToString("\n").takeLast(3500)
+                    else ""
+                val current = chapters.getOrNull(position)?.let { chapter ->
+                    AssistantReference(chapter.title, currentText, position.toLong())
                 }
-                AssistantAction.NOTES -> ""
+                val indices = when {
+                    action == AssistantAction.CHAPTER -> emptyList()
+                    includeUnread && action == AssistantAction.BOOK && chapters.size > 16 ->
+                        List(16) { (chapters.lastIndex.toLong() * it / 15).toInt() }
+                    includeUnread && action == AssistantAction.BOOK -> chapters.indices.toList()
+                    else -> recapIndices(position, chapters.size, limit = 12).toList()
+                }
+                val samples = indices.filter { it != position }.map { index ->
+                    val body = engine.loadChapterContent(index, purifyRules)
+                    val brief = if (action == AssistantAction.RECAP) body.takeLast(1400) else body.take(1100)
+                    AssistantReference(chapters[index].title, brief, index.toLong())
+                }
+                prepareAssistantEvidence((samples + listOfNotNull(current)).sortedBy { it.position })
             }
         }
     }

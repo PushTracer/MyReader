@@ -1,5 +1,11 @@
 package com.myreader.feature.comic
 
+import com.myreader.feature.reader.ReaderTapAction
+import com.myreader.feature.reader.ReaderTapPicker
+import com.myreader.feature.reader.readerTapAction
+import com.myreader.feature.reader.rememberReaderTapLayout
+import com.myreader.feature.reader.rememberReaderChrome
+import com.myreader.feature.reader.rememberReaderLookAhead
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import kotlinx.coroutines.delay
@@ -119,6 +125,9 @@ fun ComicReaderScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val (tapLayout, setTapLayout) = rememberReaderTapLayout()
+    val (chrome, setChrome) = rememberReaderChrome()
+    val lookAhead = rememberReaderLookAhead(chrome)
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val config = LocalConfiguration.current
@@ -294,8 +303,8 @@ fun ComicReaderScreen(
                 rememberPageRender(activeEngine, currentPage + 1, renderW, autoCropMargins, activeEngine::renderPage)
             } else null
             val ready = primary.bitmap != null && (!paired || secondary?.bitmap != null)
-            LaunchedEffect(primary, secondary, ready) {
-                if (!ready) return@LaunchedEffect
+            LaunchedEffect(primary, secondary, ready, lookAhead) {
+                if (!ready || !lookAhead) return@LaunchedEffect
                 delay(160)
                 activeEngine.prefetchAround(primary.index, renderW, autoCropMargins, paired)
             }
@@ -303,7 +312,7 @@ fun ComicReaderScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(rtlMangaMode, dualSpread, coverAlone, currentPage, totalPages) {
+                    .pointerInput(rtlMangaMode, dualSpread, coverAlone, currentPage, totalPages, tapLayout) {
                         detectTapGestures(
                             onDoubleTap = {
                                 if (scale > 1.1f) {
@@ -315,10 +324,11 @@ fun ComicReaderScreen(
                             },
                             onTap = { tap ->
                                 val fx = tap.x / size.width.coerceAtLeast(1)
-                                when {
-                                    fx > 0.65f -> if (rtlMangaMode) goPrev() else goNext()
-                                    fx < 0.35f -> if (rtlMangaMode) goNext() else goPrev()
-                                    else -> showHud = !showHud
+                                val fy = tap.y / size.height.coerceAtLeast(1)
+                                when (readerTapAction(tapLayout, fx, fy, rtlMangaMode)) {
+                                    ReaderTapAction.NEXT -> goNext()
+                                    ReaderTapAction.PREVIOUS -> goPrev()
+                                    ReaderTapAction.CONTROLS -> showHud = !showHud
                                 }
                             }
                         )
@@ -470,13 +480,14 @@ fun ComicReaderScreen(
                 ) {
                     PageNavigator(currentPage, totalPages, onJump = ::jumpToPage)
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ReaderTapPicker(tapLayout, setTapLayout, chrome, setChrome)
                         FilterChip(
                             selected = webtoonMode,
                             onClick = { webtoonMode = !webtoonMode },
                             leadingIcon = { Icon(Icons.Rounded.ViewAgenda, null, Modifier.size(16.dp)) },
                             label = { Text("条漫长滑") }
                         )
-                        FilterChip(
+                        if (!chrome.compact || autoCropMargins) FilterChip(
                             selected = autoCropMargins,
                             onClick = { autoCropMargins = !autoCropMargins },
                             leadingIcon = { Icon(Icons.Rounded.Crop, null, Modifier.size(16.dp)) },

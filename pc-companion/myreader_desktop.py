@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+import ipaddress
 import json
 import os
 import queue
@@ -13,7 +14,7 @@ import sys
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, suppress
+from contextlib import ExitStack, closing, suppress
 from http.client import HTTPConnection
 from pathlib import Path
 
@@ -26,7 +27,11 @@ from myreader_pc_server import (
 )
 
 
-TITLE = "MyReader Desktop"
+from pc_companion.profile import PREVIEW_BUILD, preview_profile_dir
+from pc_companion.native_presentation import TRAY, apply_caption, initial_palette, language, tray_state
+
+
+TITLE = "MyReader Desktop Preview" if PREVIEW_BUILD else "MyReader Desktop"
 SMOKE_OK = "DESKTOP_EXE_SMOKE_OK"
 
 
@@ -84,9 +89,18 @@ def run_smoke_test(storage_dirs=None):
     rule = '@XPath://p/text()@js: result.toUpperCase()'
     if _legado_rule(page, rule, time.monotonic() + 2) != ["READY"]:
         raise RuntimeError("The bundled Legado rule engine did not initialize")
-    with tempfile.TemporaryDirectory(prefix="myreader-smoke-") as temp_dir:
+    with tempfile.TemporaryDirectory(prefix="myreader-smoke-") as temp_dir, ExitStack() as restore:
+        verify_demo = PREVIEW_BUILD and not storage_dirs
+        if verify_demo:
+            old_appdata = os.environ.get("LOCALAPPDATA")
+            if old_appdata is None:
+                restore.callback(os.environ.pop, "LOCALAPPDATA", None)
+            else:
+                restore.callback(os.environ.__setitem__, "LOCALAPPDATA", old_appdata)
+            os.environ["LOCALAPPDATA"] = temp_dir
+            storage_dirs = [preview_profile_dir() / "Library"]
         server_handle = start_embedded_server(storage_dirs or [temp_dir], port=0, enable_beacon=False,
-                                              config_file=Path(temp_dir) / "config.json")
+                                              config_file=Path(temp_dir) / "config.json", local_only=True)
         try:
             for path in ("/", "/api/info", "/api/version", "/api/progress", "/api/storage/location",
                          "/static/app.js", "/static/readers.js", "/static/styles.css",
@@ -109,6 +123,23 @@ def run_smoke_test(storage_dirs=None):
                         asset = "index.html" if path == "/" else "vault_sw.js" if path == "/vault-sw.js" else path.removeprefix("/static/")
                         if (path == "/" or path == "/vault-sw.js" or path.startswith("/static/")) and body != (STATIC_DIR / asset).read_bytes():
                             raise RuntimeError(f"Served content differs from the bundled {asset}")
+            if verify_demo:
+                # Drive the actual embedded server and assets, never a user's real profile.
+                origin = f"http://127.0.0.1:{server_handle.port}"
+                for added, existing in ((5, 0), (0, 5)):
+                    with closing(HTTPConnection("127.0.0.1", server_handle.port, timeout=12)) as connection:
+                        connection.request("POST", "/api/preview/demo", "{}",
+                                           {"Origin": origin, "Content-Type": "application/json"})
+                        with connection.getresponse() as response:
+                            result = json.loads(response.read())
+                            if response.status != 200 or result != {
+                                "added": added, "existing": existing, "preserved": 0, "folder": "测试样例"
+                            }:
+                                raise RuntimeError("Embedded preview sample install or duplicate protection failed")
+                entries = server_handle.index.catalog_dtos()
+                if {item["mediaType"] for item in entries} != {"VIDEO", "WORD", "TEXT", "COMIC", "PDF"}:
+                    raise RuntimeError("The embedded preview sample catalog is incomplete")
+                _write_cli("DESKTOP_EMBEDDED_DEMO_OK")
         finally:
             server_handle.stop()
     _write_cli(SMOKE_OK)
@@ -124,6 +155,29 @@ class DesktopBridge:
         self._imports = threading.Lock()
         self._closing = threading.Event()
         self._window = None
+        self._hwnd = 0
+        self._refresh_tray = None
+        saved = self._index.settings() if self._index is not None else {}
+        self._ui_language = language(saved.get("uiLanguage"))
+        self._palette = initial_palette(STATIC_DIR / "css" / "base.css", saved.get("skinId"))
+
+    def _label(self, key):
+        return TRAY[self._ui_language][key]
+
+    def _apply_caption(self):
+        return apply_caption(self._hwnd, *self._palette)
+
+    def set_presentation(self, locale, dark, caption, foreground):
+        old = self._ui_language
+        self._ui_language = language(locale)
+        self._palette = (dark is True, caption, foreground)
+        if old != self._ui_language:
+            with suppress(Exception):
+                self._window.set_title(self._label("preview" if PREVIEW_BUILD else "title"))
+            if self._refresh_tray:
+                with suppress(Exception):
+                    self._refresh_tray()
+        return self._apply_caption()
 
     def _drop(self, paths):
         if paths:
@@ -228,7 +282,8 @@ def _run_native_window(server, webview_data_dir, activations):
     bounds_file = webview_data_dir.parent / "desktop-window.json"
     options = {"width": 1380, "height": 880, **_window_options(bounds_file)}
     bridge = DesktopBridge(server.index, activations)
-    window = webview.create_window(TITLE, url=url, min_size=(960, 620), js_api=bridge,
+    window = webview.create_window(bridge._label("preview" if PREVIEW_BUILD else "title"),
+                                   url=url, min_size=(960, 620), js_api=bridge,
                                    text_select=True, zoomable=True, **options)
     bridge._window = window
     tray_ready = threading.Event()
@@ -257,23 +312,43 @@ def _run_native_window(server, webview_data_dir, activations):
             window.restore()
         window.show()
 
+    def sharing_paused():
+        return server.index is not None and server.index.sharing_paused.is_set()
+
+    def sharing_address():
+        if server.index is None or not server.allow_lan or sharing_paused():
+            return None
+        try:
+            for candidate in detect_local_ipv4s():
+                address = ipaddress.IPv4Address(candidate)
+                if not address.is_loopback and not address.is_unspecified and not address.is_link_local:
+                    return f"http://{address}:{int(server.port)}"
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def menu_state():
+        return tray_state(managed=server.index is not None, supported=server.allow_lan,
+                          paused=sharing_paused(), address=sharing_address())
+
     def copy_lan(*_):
-        ips = detect_local_ipv4s()
-        if not ips:
-            _show_message("No LAN address is available.")
+        address = sharing_address()
+        if not address:
             return
-        address = f"http://{ips[0]}:{server.port}"
         try:
             _windows_powershell(f"Set-Clipboard -Value '{address}'", timeout=5, sta=True).check_returncode()
         except Exception:
-            _show_message(f"Could not copy the address: {address}")
-
-    def sharing_paused(_):
-        return server.index is not None and server.index.sharing_paused.is_set()
+            _show_message(bridge._label("copy_failed"), title=bridge._label("preview" if PREVIEW_BUILD else "title"))
 
     def toggle_sharing(tray, _):
-        server.set_sharing_paused(not sharing_paused(None))
-        tray.update_menu()
+        if server.index is not None and server.allow_lan:
+            server.set_sharing_paused(not sharing_paused())
+            tray.update_menu()
+
+    def show_settings(*_):
+        show_window()
+        with suppress(Exception):
+            window.evaluate_js("window.myreaderOpenDesktopSettings?.()")
 
     def exit_tray(*_):
         exiting.set()
@@ -286,12 +361,23 @@ def _run_native_window(server, webview_data_dir, activations):
     icon_path = STATIC_DIR.parent / "assets" / "myreader.ico"
     with Image.open(icon_path) as bitmap:
         tray_image = bitmap.copy()
-    tray = Icon("MyReaderDesktop", tray_image, TITLE, Menu(
-        MenuItem("Open MyReader", show_window, default=True),
-        MenuItem("Copy LAN address", copy_lan),
-        MenuItem("Pause LAN sharing", toggle_sharing, checked=sharing_paused, enabled=lambda _: server.index is not None),
-        MenuItem("Exit", exit_tray),
+    tray = Icon("MyReaderDesktop", tray_image, bridge._label("preview" if PREVIEW_BUILD else "title"), Menu(
+        MenuItem(lambda _: bridge._label("open"), show_window, default=True),
+        MenuItem(lambda _: bridge._label("settings"), show_settings),
+        Menu.SEPARATOR,
+        MenuItem(lambda _: bridge._label(menu_state()[0]), lambda: None, enabled=False),
+        MenuItem(lambda _: bridge._label("resume" if sharing_paused() else "pause"), toggle_sharing,
+                 enabled=lambda _: menu_state()[1], visible=lambda _: menu_state()[1]),
+        MenuItem(lambda _: bridge._label("copy"), copy_lan, enabled=lambda _: menu_state()[2]),
+        Menu.SEPARATOR,
+        MenuItem(lambda _: bridge._label("exit"), exit_tray),
     ))
+
+    def refresh_tray():
+        tray.title = bridge._label("preview" if PREVIEW_BUILD else "title")
+        tray.update_menu()
+
+    bridge._refresh_tray = refresh_tray
     window.events.closing += close_window
     startup_complete = threading.Event()
     failure = []
@@ -307,6 +393,9 @@ def _run_native_window(server, webview_data_dir, activations):
             window.destroy()
 
     def watch_initialization():
+        with suppress(Exception):
+            bridge._hwnd = int(window.native.Handle.ToInt64())
+            bridge._apply_caption()
         if webview.renderer == "edgechromium":
             native_webview = window.native.webview
 
@@ -327,12 +416,44 @@ def _run_native_window(server, webview_data_dir, activations):
                     threading.Thread(target=bridge._drop, args=(paths,), daemon=True,
                                      name="MyReader native drop").start()
 
+            hooked_fullscreen = False
+            fullscreen_owned = False
+
+            def on_web_fullscreen_changed(core, _):
+                # WebView2's Fullscreen API covers the client area. The host mirrors it into
+                # pywebview's real fullscreen mode, and restores only a mode it entered.
+                nonlocal fullscreen_owned
+                try:
+                    native = window.native
+                    if core.ContainsFullScreenElement and not native.is_fullscreen:
+                        native.toggle_fullscreen()
+                        fullscreen_owned = True
+                    elif not core.ContainsFullScreenElement and fullscreen_owned:
+                        if native.is_fullscreen:
+                            native.toggle_fullscreen()
+                        fullscreen_owned = False
+                        bridge._hwnd = int(native.Handle.ToInt64())
+                        bridge._apply_caption()
+                except Exception:
+                    fullscreen_owned = False
+
+            def hook_fullscreen():
+                nonlocal hooked_fullscreen
+                core = native_webview.CoreWebView2
+                if core is not None and not hooked_fullscreen:
+                    core.ContainsFullScreenElementChanged += on_web_fullscreen_changed
+                    hooked_fullscreen = True
+
             def initialized(sender, args):
                 if not args.IsSuccess:
                     failure.append(f"Edge WebView2 initialization failed: {args.InitializationException}")
                     startup_complete.set()
                     return
+                with suppress(Exception):
+                    hook_fullscreen()
 
+            with suppress(Exception):
+                hook_fullscreen()
             native_webview.WebMessageReceived += receive_native_drop
             native_webview.NavigationStarting += guard_navigation
             native_webview.CoreWebView2InitializationCompleted += initialized
@@ -360,9 +481,9 @@ def _run_native_window(server, webview_data_dir, activations):
         raise RuntimeError(failure[0] if failure else "The native window did not start")
 
 
-def _show_message(message, flags=0):
+def _show_message(message, flags=0, *, title=None):
     if sys.platform == "win32":
-        ctypes.windll.user32.MessageBoxW(None, message, TITLE, flags)
+        ctypes.windll.user32.MessageBoxW(None, message, title or TITLE, flags)
     else:
         _write_cli(message, error=True)
 
@@ -372,11 +493,11 @@ def resolve_webview_data_dir(primary_dir, *, migrate=True):
     if sys.platform == "win32":
         local_app_data = os.environ.get("LOCALAPPDATA")
         cache_root = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
-        destination = cache_root / "MyReader" / "WebView2"
+        destination = preview_profile_dir() / "WebView2" if PREVIEW_BUILD else cache_root / "MyReader" / "WebView2"
     else:
         destination = Path.home() / ".cache" / "myreader" / "webview"
 
-    if not migrate:
+    if not migrate or PREVIEW_BUILD:
         return destination
 
     legacy = Path(primary_dir) / ".myreader_webview"
@@ -402,7 +523,7 @@ def resolve_webview_data_dir(primary_dir, *, migrate=True):
     return destination
 
 
-def run_desktop(storage_dirs, port, device_name, enable_beacon, paths=()):
+def run_desktop(storage_dirs, port, device_name, enable_beacon, paths=(), *, local_only=False):
     enable_high_dpi()
     storage_dirs = configured_storage_dirs(storage_dirs)
     profile = resolve_webview_data_dir(storage_dirs[0], migrate=False)
@@ -424,7 +545,9 @@ def run_desktop(storage_dirs, port, device_name, enable_beacon, paths=()):
                 return 0
             instance.listen(activate)
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="MyReader startup") as startup:
-            server = startup.submit(start_embedded_server, storage_dirs, port, device_name, enable_beacon).result()
+            server = startup.submit(
+                start_embedded_server, storage_dirs, port, device_name, enable_beacon, local_only=local_only
+            ).result()
         try:
             primary = server.index.primary_dir if server.index else Path(storage_dirs[0]).resolve()
             webview_data_dir = resolve_webview_data_dir(primary)
@@ -466,16 +589,24 @@ def main():
 
     parser = argparse.ArgumentParser(description=TITLE)
     parser.add_argument("--dir", action="append", type=Path, help="Storage folder (repeat for additional folders)")
-    parser.add_argument("--port", type=int, default=DEFAULT_HTTP_PORT, help="Preferred HTTP port")
+    parser.add_argument("--port", type=int, default=0 if PREVIEW_BUILD else DEFAULT_HTTP_PORT, help="Preferred HTTP port")
+    if PREVIEW_BUILD:
+        parser.add_argument("--enable-lan", action="store_true", help="Allow LAN testing with the preview library")
     parser.add_argument("--name", help="Device name shown to other MyReader devices")
     parser.add_argument("--no-beacon", action="store_true", help="Disable UDP discovery broadcasts")
     parser.add_argument("--smoke-test", action="store_true", help="Verify the embedded server and exit")
+    parser.add_argument("--expect-version", help="Require this embedded version during a smoke test")
     parser.add_argument("paths", nargs="*", help="Local files or folders to open")
     args = parser.parse_args()
     try:
+        if args.expect_version and not args.smoke_test:
+            parser.error("--expect-version requires --smoke-test")
         if args.smoke_test:
+            if args.expect_version and args.expect_version != PC_VERSION:
+                raise RuntimeError(f"Expected {args.expect_version}, got {PC_VERSION}")
             return run_smoke_test(args.dir)
-        return run_desktop(args.dir, args.port, args.name, not args.no_beacon, args.paths)
+        local_only = PREVIEW_BUILD and not args.enable_lan
+        return run_desktop(args.dir, args.port, args.name, not args.no_beacon, args.paths, local_only=local_only)
     except Exception as exc:
         if args.smoke_test:
             _write_cli(f"MyReader smoke test failed: {exc}", error=True)

@@ -98,7 +98,9 @@ class LanSyncServer(
                 ?: dao.getAllPublicSnapshot().firstOrNull {
                     fingerprints.matches(it, update.contentFingerprint, update.title, update.mediaType, update.fileSizeBytes)
                 }
-            target != null && database.mergeLanItem(target.id, update)
+            val recovery = context?.let { LanProgressRecovery.shared(it) }
+            target != null && database.mergeLanItem(target.id, update,
+                onProgressReplaced = if (recovery == null) null else recovery::record)
         },
         privateCatalogProvider = {
             database.libraryDao().getAllPrivateSnapshot()

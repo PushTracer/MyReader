@@ -1,5 +1,11 @@
 package com.myreader.feature.pdf
 
+import com.myreader.feature.reader.ReaderTapAction
+import com.myreader.feature.reader.ReaderTapPicker
+import com.myreader.feature.reader.readerTapAction
+import com.myreader.feature.reader.rememberReaderTapLayout
+import com.myreader.feature.reader.rememberReaderChrome
+import com.myreader.feature.reader.rememberReaderLookAhead
 import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
@@ -39,6 +45,9 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import com.myreader.feature.knowledge.AssistantAction
+import com.myreader.feature.knowledge.AssistantEvidence
+import com.myreader.feature.knowledge.AssistantReference
+import com.myreader.feature.knowledge.prepareAssistantEvidence
 import com.myreader.feature.knowledge.ReadingAssistantDialog
 import com.myreader.feature.knowledge.recapIndices
 import androidx.compose.foundation.verticalScroll
@@ -86,6 +95,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -176,6 +186,9 @@ fun PdfReaderScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val (tapLayout, setTapLayout) = rememberReaderTapLayout()
+    val (chrome, setChrome) = rememberReaderChrome()
+    val lookAhead = rememberReaderLookAhead(chrome)
     val scope = rememberCoroutineScope()
     val skin = LocalSkinConfig.current
     val density = LocalDensity.current
@@ -339,9 +352,10 @@ fun PdfReaderScreen(
     var nightInvert by remember { mutableStateOf(skin.isDark) }
     var lockZoomAcrossPages by remember { mutableStateOf(false) }
     var showHud by remember { mutableStateOf(true) }
-    var showTabletSidebar by remember(isExpandedScreen) { mutableStateOf(false) }
+    var tabletPanelRequested by rememberSaveable(item.id) { mutableStateOf(false) }
+    val showTabletSidebar = isExpandedScreen && tabletPanelRequested
     var showToolsSheet by remember { mutableStateOf(false) }
-    var sidebarTab by remember { mutableIntStateOf(0) } // 0: 目录, 1: 书签, 2: 搜索
+    var sidebarTab by rememberSaveable(item.id) { mutableIntStateOf(0) } // 0: 目录, 1: 书签, 2: 搜索
     var searchQuery by remember { mutableStateOf("") }
     var showTextCopySheet by remember { mutableStateOf(false) }
     val verticalListState = rememberLazyListState(initialFirstVisibleItemIndex = currentPage.coerceAtLeast(0))
@@ -418,7 +432,7 @@ fun PdfReaderScreen(
 
     fun openPanel(tab: Int) {
         sidebarTab = tab
-        if (isExpandedScreen) showTabletSidebar = true else showToolsSheet = true
+        if (isExpandedScreen) tabletPanelRequested = true else showToolsSheet = true
     }
 
     fun addBookmark() {
@@ -490,7 +504,7 @@ fun PdfReaderScreen(
         fun leaveReaderLayer() {
             when {
                 inkEnabled -> inkEnabled = false
-                showTabletSidebar -> showTabletSidebar = false
+                showTabletSidebar -> tabletPanelRequested = false
                 else -> onBack()
             }
         }
@@ -610,7 +624,7 @@ fun PdfReaderScreen(
                                 )
                             }
                             IconButton(onClick = {
-                                if (isExpandedScreen) showTabletSidebar = !showTabletSidebar
+                                if (isExpandedScreen) tabletPanelRequested = !showTabletSidebar
                                 else showToolsSheet = true
                             }) {
                                 Icon(
@@ -648,8 +662,8 @@ fun PdfReaderScreen(
                             val swipeAnimX = remember { Animatable(0f) }
 
                             val ready = primary.bitmap != null && (!paired || secondary?.bitmap != null)
-                            LaunchedEffect(primary, secondary, ready) {
-                                if (!ready) return@LaunchedEffect
+                            LaunchedEffect(primary, secondary, ready, lookAhead) {
+                                if (!ready || !lookAhead) return@LaunchedEffect
                                 delay(160)
                                 activeEngine.prefetchAround(primary.index, renderW, cropPages, paired)
                             }
@@ -675,7 +689,7 @@ fun PdfReaderScreen(
                                     .readerWheelZoom(zoom = ::zoom)
                                     .rejectReaderPalm(inkEnabled)
                                     .onSizeChanged { viewportSize = it }
-                                    .pointerInput(inkEnabled, rtlMangaMode, viewMode, coverAlone, currentPage, totalPages) {
+                                    .pointerInput(inkEnabled, rtlMangaMode, viewMode, coverAlone, currentPage, totalPages, tapLayout) {
                                         if (inkEnabled) return@pointerInput
                                         detectTapGestures(
                                             onDoubleTap = {
@@ -688,10 +702,11 @@ fun PdfReaderScreen(
                                             },
                                             onTap = { tap ->
                                                 val fracX = tap.x / size.width.coerceAtLeast(1)
-                                                when {
-                                                    fracX > 0.65f -> if (rtlMangaMode) goPrev() else goNext()
-                                                    fracX < 0.35f -> if (rtlMangaMode) goNext() else goPrev()
-                                                    else -> showHud = !showHud
+                                                val fracY = tap.y / size.height.coerceAtLeast(1)
+                                                when (readerTapAction(tapLayout, fracX, fracY, rtlMangaMode)) {
+                                                    ReaderTapAction.NEXT -> goNext()
+                                                    ReaderTapAction.PREVIOUS -> goPrev()
+                                                    ReaderTapAction.CONTROLS -> showHud = !showHud
                                                 }
                                             }
                                         )
@@ -871,6 +886,7 @@ fun PdfReaderScreen(
                                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
+                                ReaderTapPicker(tapLayout, setTapLayout, chrome, setChrome)
                                 FilterChip(
                                     selected = viewMode == PdfViewMode.SINGLE_PAGE,
                                     onClick = { selectedViewMode = PdfViewMode.SINGLE_PAGE },
@@ -895,13 +911,13 @@ fun PdfReaderScreen(
                                     active = rtlMangaMode,
                                     onClick = { rtlMangaMode = !rtlMangaMode }
                                 )
-                                CompactToggleChip(
+                                if (!chrome.compact || autoCropMargins) CompactToggleChip(
                                     icon = Icons.Rounded.Crop,
                                     label = "自动切白边",
                                     active = autoCropMargins && !inkEnabled && !showSpreadInk,
                                     onClick = { autoCropMargins = !autoCropMargins }
                                 )
-                                CompactToggleChip(
+                                if (!chrome.compact || lockZoomAcrossPages) CompactToggleChip(
                                     icon = if (lockZoomAcrossPages) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
                                     label = "锁缩放",
                                     active = lockZoomAcrossPages,
@@ -985,19 +1001,28 @@ fun PdfReaderScreen(
 
         if (showAssistant && !item.isPrivate && !passwordProtected) {
             ReadingAssistantDialog(
-                "AI 伴读", AssistantAction.entries.filter { it != AssistantAction.NOTES }, { showAssistant = false }
-            ) { action, input ->
-                when (action) {
-                    AssistantAction.DEFINE, AssistantAction.TRANSLATE -> input
-                    AssistantAction.RECAP -> recapIndices(currentPage, pageTexts.size)
-                        .joinToString("\n\n") { pageTexts[it].take(1300) }
-                    AssistantAction.CHAPTER, AssistantAction.CHARACTERS -> pageTexts.getOrNull(currentPage).orEmpty()
-                    AssistantAction.BOOK -> {
-                        val indices = if (pageTexts.size <= 20) pageTexts.indices.toList()
-                        else List(20) { (pageTexts.lastIndex.toLong() * it / 19).toInt() }
-                        indices.joinToString("\n\n") { "第 ${it + 1} 页\n" + pageTexts[it].take(1150) }
+                "AI 伴读", AssistantAction.entries.filter { it != AssistantAction.NOTES }, { showAssistant = false },
+                onOpenReference = { reference ->
+                    reference.position?.toInt()?.takeIf { it in 0 until totalPages }?.let {
+                        showAssistant = false
+                        jumpToPage(it)
                     }
-                    AssistantAction.NOTES -> ""
+                }
+            ) { action, input, includeUnread ->
+                if (action == AssistantAction.DEFINE || action == AssistantAction.TRANSLATE) AssistantEvidence(input)
+                else {
+                    val indices = when {
+                        action == AssistantAction.CHAPTER -> if (includeUnread) listOf(currentPage) else emptyList()
+                        includeUnread && action == AssistantAction.BOOK && pageTexts.size > 16 ->
+                            List(16) { (pageTexts.lastIndex.toLong() * it / 15).toInt() }
+                        includeUnread && action == AssistantAction.BOOK -> pageTexts.indices.toList()
+                        includeUnread && action == AssistantAction.CHARACTERS ->
+                            recapIndices(currentPage + 1, pageTexts.size).toList()
+                        else -> recapIndices(currentPage, pageTexts.size).toList()
+                    }
+                    prepareAssistantEvidence(indices.mapNotNull { index ->
+                        pageTexts.getOrNull(index)?.let { AssistantReference("第 ${index + 1} 页", it.take(1300), index.toLong()) }
+                    })
                 }
             }
         }

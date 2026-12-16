@@ -1,5 +1,7 @@
 package com.myreader.feature.reader.scraper
 
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -110,6 +112,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
@@ -124,6 +127,8 @@ fun WebNovelScreen(
     isPrimaryTab: Boolean = false,
     isExpandedScreen: Boolean = false,
     onBookDownloaded: (LibraryItemEntity) -> Unit,
+    resumeRequestKey: String? = null,
+    onResumeRequestConsumed: () -> Unit = {},
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -187,6 +192,7 @@ fun WebNovelScreen(
 
     // Inline chapter viewer state (supports both Novel text & Online Comic images!)
     var activeChapterIdx by remember { mutableIntStateOf(-1) }
+    var cachedReaderOnly by remember { mutableStateOf(false) }
     var activeInitialPageOffset by remember { mutableIntStateOf(0) }
     var comicPage by remember { mutableIntStateOf(0) }
     var chapterMedia by remember { mutableStateOf<ScrapedChapterMedia?>(null) }
@@ -224,6 +230,7 @@ fun WebNovelScreen(
     fun leaveReader() {
         chapterJob?.cancel()
         activeChapterIdx = -1
+        cachedReaderOnly = false
         chapterMedia = null
         chapterLoading = false
         chapterError = null
@@ -282,10 +289,16 @@ fun WebNovelScreen(
         searchResults.groupingBy { it.sourceName }.eachCount()
     }
 
-    fun openChapter(index: Int, initialOffset: Int = 0, overrideQuality: String? = null) {
+    fun openChapter(
+        index: Int,
+        initialOffset: Int = 0,
+        overrideQuality: String? = null,
+        cachedOnly: Boolean = cachedReaderOnly
+    ) {
         val chap = catalog.getOrNull(index) ?: return
         val book = activeBook ?: return
         val quality = overrideQuality ?: mangaDexQuality
+        cachedReaderOnly = cachedOnly
         activeChapterIdx = index
         activeInitialPageOffset = initialOffset.coerceAtLeast(0)
         comicPage = activeInitialPageOffset
@@ -296,7 +309,8 @@ fun WebNovelScreen(
         chapterJob = scope.launch {
             try {
                 val media = chapterCache.cached(book, chap.url, quality)
-                    ?: scraper.fetchChapterMedia(chap.url, book.sourceRule, mangaDexQuality = quality).getOrThrow()
+                    ?: if (cachedOnly) error("这一章未完成缓存。返回目录后可选择联网补齐，原续读位置不会改变。")
+                    else scraper.fetchChapterMedia(chap.url, book.sourceRule, mangaDexQuality = quality).getOrThrow()
                 ensureActive()
                 if (book.isComic || media.isComic) {
                     check(media.imageUrls.isNotEmpty()) { "没有可显示的图片，请尝试其他章节或书源" }
@@ -327,6 +341,21 @@ fun WebNovelScreen(
         catalogLoading = true
         val chosenLang = overrideLang ?: mangaDexLang
         catalogJob = scope.launch {
+            val recordKey = autoResumeRecord?.key
+                ?: OnlineReadingStore.buildKey(resolvedBook.sourceId, resolvedBook.bookUrl)
+            val offline = chapterCache.savedCatalog(recordKey, chosenLang)
+            val resumeUrl = autoResumeRecord?.lastChapterUrl.orEmpty()
+            val savedIndex = offline.indexOfFirst { resumeUrl.isNotBlank() && it.url == resumeUrl }
+            if (autoResumeRecord != null && savedIndex >= 0 &&
+                chapterCache.cached(resolvedBook, resumeUrl, mangaDexQuality) != null
+            ) {
+                ensureActive()
+                catalog = offline
+                catalogLoading = false
+                catalogMessage = "已打开本机离线目录，可手动刷新书源"
+                openChapter(savedIndex, autoResumeRecord.lastOffset, cachedOnly = true)
+                return@launch
+            }
             val fetched = try {
                 scraper.fetchCatalog(resolvedBook.bookUrl, resolvedBook.sourceRule, mangaDexLang = chosenLang)
             } catch (e: Exception) {
@@ -334,12 +363,7 @@ fun WebNovelScreen(
             }
             ensureActive()
             val online = fetched.getOrNull().orEmpty()
-            val chapters = online.ifEmpty {
-                chapterCache.savedCatalog(
-                    autoResumeRecord?.key ?: OnlineReadingStore.buildKey(resolvedBook.sourceId, resolvedBook.bookUrl),
-                    chosenLang
-                )
-            }
+            val chapters = online.ifEmpty { offline }
             ensureActive()
             catalog = chapters
             catalogLoading = false
@@ -350,10 +374,25 @@ fun WebNovelScreen(
             }
             if (autoResumeRecord != null && chapters.isNotEmpty() && autoResumeRecord.lastChapterUrl.isNotBlank()) {
                 val index = chapters.indexOfFirst { it.url == autoResumeRecord.lastChapterUrl }
-                if (index >= 0) openChapter(index, autoResumeRecord.lastOffset)
-                else openChapter(autoResumeRecord.lastChapterIndex.coerceIn(0, chapters.lastIndex))
+                if (index >= 0) openChapter(index, autoResumeRecord.lastOffset, cachedOnly = online.isEmpty())
+                else catalogMessage = "原章节不在当前目录中，请选择章节；未改动已保存位置"
             }
         }
+    }
+
+    LaunchedEffect(resumeRequestKey) {
+        val key = resumeRequestKey ?: return@LaunchedEffect
+        val record = readingStore.records.value.firstOrNull { it.key == key }
+        if (record != null) {
+            val source = savedSources.firstOrNull { it.id == record.sourceId }
+                ?: withContext(Dispatchers.IO) {
+                    database.bookSourceDao().observeAll().catch { emit(emptyList()) }.first()
+                        .firstOrNull { it.id == record.sourceId }
+                }
+            activeSourceType = record.sourceType
+            openBookDetail(record.toSearchResult(source), record)
+        }
+        onResumeRequestConsumed()
     }
 
     fun toggleSubscription(book: ScrapedSearchResult) {
@@ -396,12 +435,24 @@ fun WebNovelScreen(
         }
     }
 
-    fun cacheRange(book: ScrapedSearchResult, chapters: List<ScrapedChapter>, record: OnlineReadingRecord, range: IntRange) {
+    fun isUnmeteredWiFi(): Boolean {
+        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return false
+        val caps = manager.getNetworkCapabilities(manager.activeNetwork ?: return false) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    fun cacheIndices(
+        book: ScrapedSearchResult, chapters: List<ScrapedChapter>, record: OnlineReadingRecord, indices: List<Int>,
+        prepare: Boolean = false, autoWiFi: Boolean = false
+    ) {
         val lang = mangaDexLang
         val quality = mangaDexQuality
-        val indices = range.map { it - 1 }
         taskManager.enqueue(title = "离线缓存：《${book.title}》", kind = TaskKind.IMPORT_LIBRARY) { reporter ->
-            val count = chapterCache.cacheSelected(record, book, chapters, lang, quality, scraper, indices) { done, total, title ->
+            val count = chapterCache.cacheSelected(record, book, chapters, lang, quality, scraper, indices,
+                budget = if (prepare) OfflinePreparationBudget() else null,
+                mayFetch = if (autoWiFi) ::isUnmeteredWiFi else null) { done, total, title ->
                 reporter.update(done.toFloat() / total.coerceAtLeast(1), "$done/$total · $title")
             }
             "已确认 $count 章可离线阅读"
@@ -908,7 +959,19 @@ fun WebNovelScreen(
                     Surface(Modifier.weight(1f).fillMaxHeight(), shape = RoundedCornerShape(18.dp)) {
                         key(selected.sourceId, selected.bookUrl, mangaDexLang) {
                             val revision by chapterCache.cacheRevision.collectAsState()
-                            var cached by remember(catalog, mangaDexQuality) { mutableStateOf(emptySet<Int>()) }
+                            var cached by remember(catalog, mangaDexQuality) { mutableStateOf<Set<Int>?>(null) }
+                            val autoKey = record?.takeIf { it.isFavorite }?.let { "offline_auto_wifi:${it.key}" }
+                            var autoWiFi by remember(autoKey) { mutableStateOf(autoKey != null && discoveryPrefs.getBoolean(autoKey, false)) }
+                            var autoPrepared by remember(autoKey) { mutableStateOf(false) }
+                            LaunchedEffect(autoWiFi, cached, record?.key, catalog) {
+                                val checked = cached
+                                if (!autoWiFi || autoPrepared || record == null || checked == null || !isUnmeteredWiFi()) return@LaunchedEffect
+                                val indices = planOfflinePreparation(catalog, record.lastChapterUrl, checked)?.missingInBatch.orEmpty()
+                                if (indices.isNotEmpty()) {
+                                    autoPrepared = true
+                                    cacheIndices(selected, catalog, record, indices, prepare = true, autoWiFi = true)
+                                }
+                            }
                             LaunchedEffect(revision, catalog, mangaDexQuality) {
                                 if (revision > 0) kotlinx.coroutines.delay(300L)
                                 cached = chapterCache.cachedIndices(selected, catalog, mangaDexQuality)
@@ -921,6 +984,10 @@ fun WebNovelScreen(
                                 message = catalogMessage,
                                 onRetry = { openBookDetail(selected) },
                                 savedRecord = record,
+                                readingAnchors = record?.let { readingStore.anchors(it.key) }.orEmpty(),
+                                onRestoreAnchor = { anchor ->
+                                    record?.let { openBookDetail(selected, anchor.restoreRequest(it)) }
+                                },
                                 mangaDexLang = mangaDexLang,
                                 onSelectMangaDexLang = { lang ->
                                     mangaDexLang = lang
@@ -929,9 +996,25 @@ fun WebNovelScreen(
                                 },
                                 onToggleFavorite = { toggleSubscription(selected) },
                                 pendingUpdates = record?.let { chapterUpdates[OnlineChapterCache.updateKey(it.key, mangaDexLang)]?.pending } ?: 0,
-                                cached = cached,
+                                cached = cached.orEmpty(),
+                                cacheChecked = cached != null,
                                 onCacheRange = record?.takeIf { it.isFavorite }?.let { rec ->
-                                    { range -> cacheRange(selected, catalog, rec, range) }
+                                    { range -> cacheIndices(selected, catalog, rec, range.map { it - 1 }) }
+                                },
+                                onPrepareOffline = record?.takeIf { it.isFavorite }?.let { rec ->
+                                    { indices -> cacheIndices(selected, catalog, rec, indices, prepare = true) }
+                                },
+                                autoPrepareWiFi = autoWiFi,
+                                onAutoPrepareWiFi = autoKey?.let { preference ->
+                                    { enabled ->
+                                        autoWiFi = enabled
+                                        if (!enabled) autoPrepared = false
+                                        discoveryPrefs.edit().putBoolean(preference, enabled).apply()
+                                    }
+                                },
+                                onOpenOffline = { idx ->
+                                    val offset = record?.takeIf { it.lastChapterUrl == catalog.getOrNull(idx)?.url }?.lastOffset ?: 0
+                                    openChapter(idx, offset, cachedOnly = true)
                                 },
                                 onCacheLatest = record?.takeIf { it.isFavorite }?.let { rec ->
                                     { cacheLatest(selected, catalog, rec) }

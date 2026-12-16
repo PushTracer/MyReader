@@ -31,10 +31,12 @@ internal enum class ShelfDensity(val label: String, val width: Int, val gap: Int
 internal class ShelfLocation {
     var folder by mutableStateOf<String?>(null)
     var filter by mutableStateOf<MediaType?>(null)
+    var smart by mutableStateOf(SmartShelf.ALL)
     var searchExpanded by mutableStateOf(false)
     var query by mutableStateOf("")
     val grid = LazyGridState()
-    private var lastScope: Triple<String?, MediaType?, String>? = null
+    private data class Scope(val folder: String?, val type: MediaType?, val query: String, val smart: SmartShelf)
+    private var lastScope: Scope? = null
 
     fun closeSearch() {
         query = ""
@@ -43,7 +45,7 @@ internal class ShelfLocation {
 
     // Returning from the reader or switching repositories must not reset this viewport.
     suspend fun resetIfChanged() {
-        val next = Triple(folder, filter, query)
+        val next = Scope(folder, filter, query, smart)
         if (lastScope != next) {
             if (lastScope != null) grid.scrollToItem(0)
             lastScope = next

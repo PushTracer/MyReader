@@ -265,6 +265,13 @@
 .btn.icon-btn { width: 34px; min-width: 34px; padding: 0; }
 #btn-workspace-more { background: transparent; border-color: transparent; color: var(--muted); }
 #btn-workspace-more:hover { background: var(--surface-2); }
+.shelf-demo-preview {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  flex-wrap: wrap; padding: 9px 12px; margin-block: 0 10px;
+  background: var(--surface-2); border-radius: 10px;
+}
+.shelf-demo-preview strong { margin-inline-end: 10px; }
+.shelf-demo-preview span { color: var(--muted); font-size: .85em; }
 .text-input, .select-input, .textarea-input {
   min-width: 0;
   padding: 8px 11px;

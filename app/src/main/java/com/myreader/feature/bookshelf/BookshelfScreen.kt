@@ -109,6 +109,7 @@ import com.myreader.core.lan.LanHandoffItem
 import com.myreader.core.lan.LanSyncClient
 import com.myreader.core.lan.LanSyncServer
 import com.myreader.core.lan.SavedLanRepository
+import com.myreader.core.storage.BundledDemoLibrary
 import com.myreader.core.storage.LibraryItemEntity
 import com.myreader.core.storage.LocalLibraryManager
 import com.myreader.core.storage.MediaType
@@ -116,6 +117,7 @@ import com.myreader.core.storage.MyReaderDatabase
 import com.myreader.core.tasks.BackgroundTaskManager
 import com.myreader.core.tasks.TaskKind
 import java.io.File
+import com.myreader.feature.reader.scraper.OnlineReadingRecord
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -251,6 +253,8 @@ fun BookshelfScreen(
     taskManager: BackgroundTaskManager,
     navState: BookshelfViewState? = null,
     onOpenItem: (LibraryItemEntity) -> Unit,
+    onlineResume: OnlineReadingRecord? = null,
+    onResumeOnline: (String) -> Unit = {},
     onLivePreviewRemoteItem: (baseUrl: String, remote: LanCatalogItem) -> Unit = { _, _ -> },
     onOpenLanSync: () -> Unit = {},
     onOpenExternalSources: () -> Unit = {},
@@ -309,6 +313,7 @@ fun BookshelfScreen(
     val selectedFolder = location.folder.takeIf { activeRepo == null }
     val selectedRemoteFolder = location.folder.takeIf { activeRepo != null }
     val selectedFilter = location.filter
+    val smart = if (activeRepo == null) location.smart else SmartShelf.ALL
     val searchExpanded = location.searchExpanded
     val searchQuery = location.query
     val listMode = state.listMode
@@ -341,7 +346,7 @@ fun BookshelfScreen(
     }
 
     var peerHandoff by remember { mutableStateOf<Pair<SavedLanRepository, LanHandoffItem>?>(null) }
-    val home = activeRepo == null && selectedFolder == null && selectedFilter == null && !searchExpanded
+    val home = activeRepo == null && selectedFolder == null && selectedFilter == null && !searchExpanded && smart == SmartShelf.ALL
     val recommendations = home && catalog != null && state.showRecommendations
     val recentHero = remember(allItems) {
         allItems.firstOrNull { (it.progress > 0f || it.lastPosition > 0L) && it.progress < 1f }
@@ -398,6 +403,7 @@ fun BookshelfScreen(
         when {
             selectionMode -> exitSelection()
             searchExpanded -> location.closeSearch()
+            smart != SmartShelf.ALL -> location.smart = SmartShelf.ALL
             selectedFilter != null -> location.filter = null
             location.folder != null -> location.folder = null
             activeRepo != null -> switchRepo(null)
@@ -441,17 +447,20 @@ fun BookshelfScreen(
         ftsMatchedIds = hits
     }
 
-    val filteredItems = remember(allItems, selectedFolder, selectedFilter, searchQuery, ftsMatchedIds) {
+    val filteredItems = remember(allItems, selectedFolder, selectedFilter, searchQuery, ftsMatchedIds, smart) {
         val trimmed = searchQuery.trim()
-        allItems.filter { item ->
+        val now = System.currentTimeMillis()
+        val matches = allItems.filter { item ->
             val matchFolder = selectedFolder == null || item.folderTag.trim() == selectedFolder
             val matchType = selectedFilter == null || item.resolvedType() == selectedFilter
             val matchQuery = trimmed.isBlank() ||
                 (ftsMatchedIds?.contains(item.id) == true) ||
                 item.title.contains(trimmed, ignoreCase = true) ||
                 item.folderTag.contains(trimmed, ignoreCase = true)
-            matchFolder && matchType && matchQuery
+            matchFolder && matchType && matchQuery &&
+                smart.matches(item.progress, item.createdAt, item.lastOpenedAt, item.folderTag, now)
         }
+        if (smart == SmartShelf.SERIES) smartSeries(matches) else matches
     }
 
     val filteredRemoteItems = remember(remoteCatalog, selectedRemoteFolder, selectedFilter, searchQuery) {
@@ -515,6 +524,35 @@ fun BookshelfScreen(
         location.closeSearch()
         location.folder = null
         location.filter = null
+        location.smart = SmartShelf.ALL
+    }
+
+    var demoLoading by remember { mutableStateOf(false) }
+    fun loadBundledDemo() {
+        if (demoLoading) return
+        demoLoading = true
+        scope.launch {
+            try {
+                val result = BundledDemoLibrary.install(context, libraryManager, database)
+                if (state.selectedRepoUrl == null && result.available > 0) {
+                    clearFilters()
+                    location.folder = BundledDemoLibrary.FOLDER
+                    location.grid.scrollToItem(0)
+                }
+                val detail = when {
+                    result.unavailable > 0 -> "可用 ${result.available} 项；缺失或回收站内的样例未重复写入"
+                    result.added == 0 -> "测试样例已在书库"
+                    else -> "已载入 ${result.added} 个离线样例"
+                }
+                Toast.makeText(context, detail, Toast.LENGTH_SHORT).show()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Toast.makeText(context, "未能载入测试样例：${e.message.orEmpty()}", Toast.LENGTH_LONG).show()
+            } finally {
+                demoLoading = false
+            }
+        }
     }
 
     var unavailable by remember(location) { mutableStateOf<LibraryItemEntity?>(null) }
@@ -578,7 +616,7 @@ fun BookshelfScreen(
             runCatching { shortcutFocus.requestFocus() }
         }
     }
-    LaunchedEffect(location, location.folder, selectedFilter, searchQuery) { location.resetIfChanged() }
+    LaunchedEffect(location, location.folder, selectedFilter, searchQuery, smart) { location.resetIfChanged() }
     val density = state.density
     val fontScale = LocalDensity.current.fontScale
     BoxWithConstraints(
@@ -703,6 +741,26 @@ fun BookshelfScreen(
                     TextButton(onClick = { showRepoSheet = true }) { Text("连接") }
                 }
             }
+            if (BundledDemoLibrary.isPreview && activeRepo == null && !selectionMode) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("内置离线样例", style = MaterialTheme.typography.labelLarge)
+                            Text("含 48 页高清 PDF 漫画", style = MaterialTheme.typography.bodySmall)
+                        }
+                        TextButton(onClick = ::loadBundledDemo, enabled = !demoLoading) {
+                            Text(if (demoLoading) "载入中…" else "载入测试样例")
+                        }
+                    }
+                }
+            }
             if (cached && remoteLoading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             Row(Modifier.weight(1f).fillMaxWidth()) {
                 if (sidebar) {
@@ -791,7 +849,32 @@ fun BookshelfScreen(
                             }
                         }
                     }
-                    if (!selectionMode && recommendations) {
+                    if (!selectionMode && activeRepo == null) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(SmartShelf.entries) { choice ->
+                                    MinimalFilterPill(label = choice.label, selected = choice == smart,
+                                        onClick = { location.smart = choice })
+                                }
+                            }
+                        }
+                    }
+                    if (!selectionMode && recommendations && smart == SmartShelf.ALL) {
+                        if (activeRepo == null && onlineResume != null) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                Surface(onClick = { onResumeOnline(onlineResume.key) },
+                                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer) {
+                                    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                                        Text("发现续读", style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer)
+                                        Text(listOf(onlineResume.title, onlineResume.lastChapterTitle).filter { it.isNotBlank() }.joinToString(" · "),
+                                            style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
                         val handoffPair = peerHandoff
                         val handoffKey = handoffPair?.let { "${it.first.baseUrl}_${it.second.itemId}_${it.second.lastOpenedAt}" }
                         if (handoffPair != null && handoffKey != state.dismissedHandoffKey) {
@@ -933,15 +1016,15 @@ fun BookshelfScreen(
                             item(span = { GridItemSpan(maxLineSpan) }) {
                                 EmptyShelfCard(
                                     title = when {
-                                        searchQuery.isNotBlank() || selectedFilter != null -> "没有匹配的文件"
+                                        searchQuery.isNotBlank() || selectedFilter != null || smart != SmartShelf.ALL -> "没有匹配的文件"
                                         selectedFolder != null -> "文件夹「$selectedFolder」为空"
                                         else -> "书库为空"
                                     },
-                                    subtitle = if (searchQuery.isNotBlank() || selectedFilter != null) "试试其他关键词或格式。"
+                                    subtitle = if (searchQuery.isNotBlank() || selectedFilter != null || smart != SmartShelf.ALL) "试试其他关键词、格式或阅读状态。"
                                         else "从本机导入文件，或在左上角切换书库。",
-                                    actionLabel = if (searchQuery.isNotBlank() || selectedFilter != null) "清除筛选" else "导入文件",
+                                    actionLabel = if (searchQuery.isNotBlank() || selectedFilter != null || smart != SmartShelf.ALL) "清除筛选" else "导入文件",
                                     onAction = {
-                                        if (searchQuery.isNotBlank() || selectedFilter != null) clearFilters()
+                                        if (searchQuery.isNotBlank() || selectedFilter != null || smart != SmartShelf.ALL) clearFilters()
                                         else multiImportLauncher.launch(arrayOf("*/*"))
                                     }
                                 )

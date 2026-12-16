@@ -429,7 +429,7 @@ class ComicArchiveParser:
     @staticmethod
     def _cli_extract_page(tool, exe, archive_path, member_name):
         with tempfile.TemporaryDirectory(prefix="myreader-comic-") as tmp:
-            tmp_dir = Path(tmp)
+            tmp_dir = Path(tmp).resolve(strict=True)
             if tool in ("bsdtar", "tar"):
                 cmd = [exe, "-xf", str(archive_path), "-C", str(tmp_dir), member_name]
             elif tool == "unrar":

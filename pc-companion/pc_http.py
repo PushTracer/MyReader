@@ -18,6 +18,37 @@ _DISCONNECT_ERRORS = {
 _BUSY_RESPONSE = b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
 
 
+def drain_small_rejected_body(connection, body, *, max_bytes=16 * 1024, seconds=0.05):
+    """Discard only a small framed body before closing a rejected Windows request.
+
+    Receiving raw bytes is not authorization. Do not parse them or wait for a
+    large upload. Winsock may reset a connection and drop its status response
+    when the server closes with request bytes still unread.
+    """
+    if body is None or not 0 < body.remaining <= max_bytes:
+        return
+    read = getattr(body.stream, "read1", None)
+    if read is None:
+        return
+    original = connection.gettimeout()
+    deadline = time.monotonic() + seconds
+    try:
+        while body.remaining:
+            time_left = deadline - time.monotonic()
+            if time_left <= 0:
+                break
+            connection.settimeout(time_left)
+            chunk = read(min(body.remaining, 4096))
+            if not chunk:
+                break
+            body.remaining -= len(chunk)
+    except OSError:
+        pass  # The rejected response may still be delivered before teardown.
+    finally:
+        with suppress(OSError):
+            connection.settimeout(original)
+
+
 class EventHub:
     """Keep one revision per topic, so slow clients cannot accumulate an event queue."""
 

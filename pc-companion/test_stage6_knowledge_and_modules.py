@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import importlib
 import io
 import json
@@ -151,14 +152,38 @@ class Stage6KnowledgeAndModulesTests(unittest.TestCase):
             }, headers=same_origin)
             self.assertIn("qwen2.5:7b", ans["answer"])
 
-        # Cross-library Q&A uses personal notes with [1] citation
-        qa = self._json("POST", "/api/assistant/ask", {
-            "operation": "library-qa", "question": "黎明前的星空有什么描写？", "send": True,
+        # Cross-library Q&A previews exact local material, then sends only
+        # the matching snapshot through an explicitly approved request.
+        note_query = {"question": "黎明前的星空有什么描写？", "scope": {"tag": "科幻"}}
+        before = len(received)
+        preview = self._json("POST", "/api/assistant/preview", note_query, headers=same_origin)
+        self.assertEqual(before, len(received))
+        self.assertEqual(1, len(preview["notes"]))
+        excluded = self._json("POST", "/api/assistant/preview", {
+            **note_query, "scope": {"tag": "不相关"}
         }, headers=same_origin)
+        self.assertEqual([], excluded["notes"])
+        self._json("POST", "/api/assistant/ask", {
+            "operation": "library-qa", **note_query, "scope": {}, "send": True, "evidenceDigest": excluded["digest"],
+        }, expected=400, headers=same_origin)
+        self.assertEqual(before, len(received))
+        qa = self._json("POST", "/api/assistant/ask", {
+            "operation": "library-qa", **note_query, "send": True, "evidenceDigest": preview["digest"],
+        }, headers=same_origin)
+        self.assertEqual(preview["notes"], json.loads(received[-1][1]["messages"][-1]["content"])["notes"])
         self.assertIn("[1]", qa["answer"])
         self.assertEqual(1, len(qa["sources"]))
         self.assertEqual(story_id, qa["sources"][0]["itemId"])
+        self.assertEqual("TEXT", qa["sources"][0]["mediaType"])
         self.assertEqual("/v1/chat/completions", received[0][0])
+        self._json("POST", f"/api/notes/{story_id}", {
+            "kind": "clipping", "position": 1, "label": "新笔记",
+            "excerpt": "黎明前的星空", "tags": ["科幻"],
+        })
+        self._json("POST", "/api/assistant/ask", {
+            "operation": "library-qa", **note_query, "send": True, "evidenceDigest": preview["digest"],
+        }, expected=400, headers=same_origin)
+        self.assertEqual(before + 1, len(received))
 
         # Vault isolation: vault items cannot be sent to assistant
         vault_dir = self.root / ".myreader_vault"
@@ -228,11 +253,65 @@ class Stage6KnowledgeAndModulesTests(unittest.TestCase):
             self.assertIn("---\n", combined_notes)
             self.assertIn("[[books/book-", combined_notes)
             self.assertIn("![Video screenshot](../assets/", combined_notes)
+            original_notes = {name: zf.read(name) for name in note_mds}
+
+        old_paths = {name for name in names if name.startswith(("books/", "notes/", "assets/"))}
+        self._json("POST", f"/api/notes/{items['Novel']}", {
+            "kind": "clipping", "position": 2, "label": "更新的笔记",
+            "excerpt": "后加内容", "tags": ["重点"],
+        })
+        _, _, updated_zip = self._request("GET", "/api/notes/archive.zip")
+        with ZipFile(io.BytesIO(updated_zip)) as updated:
+            self.assertTrue(old_paths.issubset(updated.namelist()))
+            for name, data in original_notes.items():
+                self.assertEqual(data, updated.read(name))
+
 
         # Delete note
         del_code, _, _ = self._request("DELETE", f"/api/notes/{items['Novel']}/{txt_note['id']}")
         self.assertEqual(200, del_code)
-        self.assertEqual(2, self._json("GET", "/api/notes/all")["totalCount"])
+        self.assertEqual(3, self._json("GET", "/api/notes/all")["totalCount"])
+
+
+    def test_note_incremental_zip_does_not_repeat_unchanged_notes_or_delete(self):
+        (self.root / "Atlas.txt").write_text("Public fixture", encoding="utf-8")
+        item_id = self.index.rescan()[0]["id"]
+        origin = {"Origin": f"http://127.0.0.1:{self.port}"}
+        first = self._json("POST", f"/api/notes/{item_id}", {
+            "kind": "clipping", "position": 0, "label": "First", "excerpt": "first excerpt", "tags": ["主题"],
+        })
+        keep = self._json("POST", f"/api/notes/{item_id}", {
+            "kind": "clipping", "position": 1, "label": "Keep", "excerpt": "unchanged excerpt", "tags": ["主题"],
+        })
+        _, _, snapshot = self._request("GET", "/api/notes/archive.zip")
+        with ZipFile(io.BytesIO(snapshot)) as zf:
+            baseline = json.loads(zf.read("manifest.json"))
+            keep_path = next(name for name in zf.namelist() if name.startswith("notes/") and keep["id"].encode() in zf.read(name))
+            removed_path = next(name for name in zf.namelist() if name.startswith("notes/") and first["id"].encode() in zf.read(name))
+            topic_path = next(name for name in zf.namelist() if name.startswith("topics/"))
+            self.assertIn(b"[[notes/", zf.read(topic_path))
+            self.assertEqual({name: hashlib.sha256(zf.read(name)).hexdigest()
+                              for name in zf.namelist() if name != "manifest.json"}, baseline["files"])
+        body = json.dumps({"previous": baseline}).encode()
+        status, _, unchanged = self._request("POST", "/api/notes/incremental.zip", body, headers=origin)
+        self.assertEqual(200, status)
+        with ZipFile(io.BytesIO(unchanged)) as zf:
+            self.assertEqual(["manifest.json"], zf.namelist())
+        self._json("POST", "/api/notes/incremental.zip", {"previous": baseline}, expected=403)
+        self._json("POST", "/api/notes/incremental.zip", {"previous": baseline, "tag": "其他"}, expected=400, headers=origin)
+        invalid = dict(baseline, files={"../external.md": "a" * 64})
+        self._json("POST", "/api/notes/incremental.zip", {"previous": invalid}, expected=400, headers=origin)
+        self._request("DELETE", f"/api/notes/{item_id}/{first['id']}")
+        status, _, result = self._request("POST", "/api/notes/incremental.zip", body, headers=origin)
+        self.assertEqual(200, status)
+        with ZipFile(io.BytesIO(result)) as zf:
+            manifest = json.loads(zf.read("manifest.json"))
+            self.assertIn(topic_path, zf.namelist())
+            self.assertNotIn(keep_path, zf.namelist())
+            self.assertNotIn(removed_path, zf.namelist())
+            self.assertEqual([removed_path], manifest["removed"])
+            self.assertIn(keep_path, manifest["files"])
+        self.assertEqual([keep["id"]], [note["id"] for note in self._json("GET", "/api/notes/all")["notes"]])
 
 
 if __name__ == "__main__":

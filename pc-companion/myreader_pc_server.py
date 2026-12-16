@@ -50,7 +50,7 @@ from urllib.error import HTTPError, URLError
 from xml.parsers.expat import ExpatError
 from zipfile import BadZipFile
 
-from pc_http import EmbeddedHTTPServer, EventHub, ThreadingHTTPServer
+from pc_http import EmbeddedHTTPServer, EventHub, ThreadingHTTPServer, drain_small_rejected_body
 from pc_discovery import PcDnssd
 from pc_lan_sync import (
     METADATA_FIELDS, bookmark_key, content_fingerprint, match_items, merge_bookmarks, normalized_metadata,
@@ -108,7 +108,7 @@ from pc_companion.lan import (
     detect_local_ipv4s,
     handshake_peer,
 )
-from pc_companion.notes import NotesMixin
+from pc_companion.notes import NOTE_MANIFEST_LIMIT, NotesMixin
 from pc_companion.readers import (
     _COMIC_ZIP_POOL,
     ComicArchiveParser,
@@ -145,8 +145,12 @@ from pc_companion.thumbnails import PcThumbnailManager
 from pc_companion.vault import ApiError, PcVault, RequestBody
 
 
-PC_VERSION = "5.0.0-pc"
-STATIC_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static"
+from pc_companion import demo_pack
+from pc_companion.profile import PREVIEW_BUILD
+
+
+PC_VERSION = "5.5.4-preview.1-pc" if PREVIEW_BUILD else "5.5.4-pc"
+STATIC_DIR = (Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static").resolve()
 
 
 def now_ms():
@@ -859,6 +863,16 @@ class PcLibraryIndex(NotesMixin):
     def commit_upload(self, temp_path: Path, dest_path: Path, size: int, **metadata) -> dict:
         with self._lock, ExitStack() as stack:
             candidate = self._upload_destination(dest_path, size)
+            if EXT_TO_MEDIA_TYPE.get(candidate.suffix.lower()) == "COMIC":
+                staged = temp_path.resolve(strict=True)
+                try:
+                    # Validate the new bytes at their unique staging path. A prior index
+                    # of a same-size destination is not proof that the replacement is valid.
+                    if not ComicArchiveParser.is_valid(staged):
+                        raise ValueError("Comic archive has no readable image entries")
+                finally:
+                    _COMIC_ZIP_POOL.invalidate(staged)
+                ComicArchiveParser._cached.cache_clear()
             backup = None
             if candidate.exists():
                 _COMIC_ZIP_POOL.invalidate(candidate)
@@ -1010,7 +1024,55 @@ class PcLibraryIndex(NotesMixin):
             self.apply_item_metadata(here["id"], {"metadataUpdatedAt": stamp, **({} if use_local else remote_fields)})
         return True
 
-    def update_progress(self, update: dict, *, peer=None) -> bool:
+    _UNDO_SCOPE = "lan_position_undo"
+
+    def _file_generation(self, item_id):
+        path = self._indexed_path(item_id)
+        if path is None:
+            return None
+        with suppress(OSError):
+            info = path.stat()
+            return [str(path), info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino]
+        return None
+
+    def _progress_anchor(self, item):
+        return {key: item[key] for key in self.PROGRESS_FIELDS}
+
+    def lan_position_undo(self):
+        with self._lock:
+            events = self._store.settings(scope=self._UNDO_SCOPE)
+            attempts = sorted(events.values(), key=lambda entry: entry.get("savedAt", 0), reverse=True)
+            result = []
+            for entry in attempts[:24]:
+                item = self._items_by_id.get(entry["itemId"])
+                if not item:
+                    continue
+                result.append({"id": entry["id"], "title": item["title"], "before": entry["before"]["progress"],
+                               "after": entry["after"]["progress"], "savedAt": entry["savedAt"],
+                               "canRestore": self._progress_anchor(item) == entry["after"] and
+                                             self._file_generation(item["id"]) == entry["generation"]})
+            return result
+
+    def restore_lan_position(self, receipt):
+        if not isinstance(receipt, str) or not re.fullmatch(r"[0-9a-f]{32}", receipt):
+            raise ValueError("Invalid position receipt")
+        with self._lock:
+            record = next((entry for entry in self._store.settings(scope=self._UNDO_SCOPE).values()
+                           if entry["id"] == receipt), None)
+            if not record:
+                raise ApiError(404, "这条还原记录已失效")
+            item_id = record["itemId"]
+            item = self._items_by_id.get(item_id)
+            if (not item or self._progress_anchor(item) != record["after"]
+                    or self._file_generation(item_id) != record["generation"]):
+                raise ApiError(409, "此后阅读位置或文件已更新，未覆盖当前记录")
+            restored = dict(record["before"], itemId=item_id, lastOpenedAt=max(now_ms(), item["lastOpenedAt"] + 1))
+            if not self.update_progress(restored):
+                raise ApiError(409, "阅读位置已变化，未覆盖当前记录")
+            self._store.execute("DELETE FROM settings WHERE scope=? AND key=?", (self._UNDO_SCOPE, item_id))
+            return {"restored": True, "itemId": item_id}
+
+    def update_progress(self, update: dict, *, peer=None, remember_peer_overwrite=False) -> bool:
         with self._lock:
             item_id = update.get("itemId", "")
             target = self._items_by_id.get(item_id)
@@ -1055,7 +1117,20 @@ class PcLibraryIndex(NotesMixin):
             if changed_meta:
                 self.apply_item_metadata(item_id, metadata | {"metadataUpdatedAt": self._metadata_clock(item_id)})
             if newer:
-                self._store.update_item(item_id, fields)
+                with self._store.transaction():
+                    if (peer or remember_peer_overwrite) and target.get("_hasProgress") and (
+                        any(fields[key] != target[key] for key in ("lastPosition", "totalUnits", "progress"))
+                    ):
+                        generation = self._file_generation(item_id)
+                        if generation:
+                            undo = {"itemId": item_id, "id": uuid.uuid4().hex, "before": self._progress_anchor(target),
+                                    "after": fields.copy(), "generation": generation, "savedAt": now_ms()}
+                            self._store.execute("DELETE FROM settings WHERE scope=? AND key=?", (self._UNDO_SCOPE, item_id))
+                            self._store.set_settings({item_id: undo}, scope=self._UNDO_SCOPE)
+                            self._store.execute("DELETE FROM settings WHERE scope=? AND rowid NOT IN "
+                                                "(SELECT rowid FROM settings WHERE scope=? ORDER BY rowid DESC LIMIT 24)",
+                                                (self._UNDO_SCOPE, self._UNDO_SCOPE))
+                    self._store.update_item(item_id, fields)
                 target.update(fields)
                 target["_hasProgress"] = True
                 self._progress_version += 1
@@ -1489,7 +1564,8 @@ class PcLibraryIndex(NotesMixin):
                         if not use_local:
                             stamp = peer_time if peer_time > local_time else local_time + 1
                             update = {key: there[key] for key in (*self.PROGRESS_FIELDS, "contentFingerprint") if key in there}
-                            pulled += self.update_progress(dict(update, itemId=here["id"], lastOpenedAt=stamp))
+                            pulled += self.update_progress(dict(update, itemId=here["id"], lastOpenedAt=stamp),
+                                                           remember_peer_overwrite=True)
                     if use_local:
                         stamp = local_time if local_time > peer_time else peer_time + 1
                         message = {key: here[key] for key in ("title", "mediaType", "fileSizeBytes",
@@ -1779,16 +1855,32 @@ class PcLibraryIndex(NotesMixin):
 
     def settings(self, update=None):
         with self._lock:
+            language_path = self.config_file.with_name("desktop-ui-language.json")
             if update is not None:
                 if "hideCovers" in update and type(update["hideCovers"]) is not bool:
                     raise ValueError("hideCovers must be true or false")
+                if "uiLanguage" in update and update["uiLanguage"] not in ("zh-CN", "en"):
+                    raise ValueError("uiLanguage must be zh-CN or en")
                 if "videoSpeed" in update and not self._valid_video_speed(update["videoSpeed"]):
                     raise ValueError("videoSpeed must be a number from 0.5 to 3.0")
-                preferences = {key: value for key, value in update.items() if key not in self.NOVEL_SOURCES_SEED_KEYS}
-                with self._store.transaction():
-                    self._store.set_settings(preferences)
+                preferences = {key: value for key, value in update.items()
+                               if key not in self.NOVEL_SOURCES_SEED_KEYS and key != "uiLanguage"}
+                if preferences:
+                    with self._store.transaction():
+                        self._store.set_settings(preferences)
+                # Interface language belongs to the application profile, not to a particular book library.
+                if "uiLanguage" in update:
+                    language_path.parent.mkdir(parents=True, exist_ok=True)
+                    atomic_json(language_path, {"language": update["uiLanguage"]})
             settings = {key: value for key, value in self._store.settings().items() if key not in self.NOVEL_SOURCES_SEED_KEYS}
             settings["hideCovers"] = settings.get("hideCovers") is True
+            try:
+                if language_path.stat().st_size <= 1024:
+                    saved = json.loads(language_path.read_text(encoding="utf-8"))
+                    if isinstance(saved, dict) and saved.get("language") in ("zh-CN", "en"):
+                        settings["uiLanguage"] = saved["language"]
+            except (OSError, ValueError):
+                pass
             if not self._valid_video_speed(settings.get("videoSpeed")):
                 settings["videoSpeed"] = 1.0
             return settings
@@ -1851,8 +1943,21 @@ class PcLibraryIndex(NotesMixin):
             if ((kind == 0 and (type(offset) not in (int, float) or not 0 <= offset <= 1))
                     or (kind == 2 and (type(offset) is not int or offset < 0))):
                 raise ValueError("Invalid lastOffset")
-            item.update(sourceType=kind, isFavorite=favorite, lastOffset=offset, updatedAt=now_ms())
-            self._store.put_record("online_reads", key, item)
+            stamp = now_ms()
+            item.update(sourceType=kind, isFavorite=favorite, lastOffset=offset, updatedAt=stamp)
+            if body.get("lastChapterUrl"):
+                item["lastReadAt"] = stamp
+            with self._store.transaction():
+                if previous.get("lastChapterUrl") and item["lastChapterUrl"] != previous["lastChapterUrl"]:
+                    fields = ("lastChapterUrl", "lastChapterIndex", "lastChapterTitle", "lastOffset")
+                    history = self._store.setting(key, [], scope="online_positions")
+                    anchor = {**{field: previous[field] for field in fields},
+                              "savedAt": max(stamp, (history[0]["savedAt"] + 1) if history else stamp)}
+                    values = [old for old in history if (
+                        old.get("lastChapterUrl"), old.get("lastOffset")
+                    ) != (anchor["lastChapterUrl"], anchor["lastOffset"])]
+                    self._store.set_settings({key: [anchor, *values][:8]}, scope="online_positions")
+                self._store.put_record("online_reads", key, item)
             language = body.get("lang")
             if favorite and key not in self._subscription_jobs and language in ("auto", "zh", "zh-hk", "en", "ja"):
                 checked = self._subscription_state(key)
@@ -1864,8 +1969,17 @@ class PcLibraryIndex(NotesMixin):
     def remove_online_read(self, key):
         if not key:
             raise ValueError("A reading-list key is required")
+        with self._lock, self._store.transaction():
+            removed = bool(self._store.execute("DELETE FROM online_reads WHERE key=?", (key,)))
+            if removed:
+                self._store.set_settings({key: []}, scope="online_positions")
+            return removed
+
+    def online_anchors(self, key):
         with self._lock:
-            return bool(self._store.execute("DELETE FROM online_reads WHERE key=?", (key,)))
+            if not key or not self._store.get_record("online_reads", key):
+                raise ApiError(404, "未找到阅读记录")
+            return self._store.setting(key, [], scope="online_positions")
 
     def novel_sources(self):
         with self._lock:
@@ -1901,17 +2015,90 @@ class PcLibraryIndex(NotesMixin):
         return {**item, "checkedAt": checked.get("checkedAt", 0),
                 "availableChapters": checked.get("available", 0),
                 "uncachedChapters": checked.get("uncached", 0),
+                "recentUpdates": len(checked.get("newChapterUrls", [])),
                 "checkError": checked.get("error", "")}
 
+    OFFLINE_BATCH_CHAPTERS = 12
+    OFFLINE_PREPARE_LIMIT = 128 * 1024 * 1024
+    OFFLINE_DISK_RESERVE = 96 * 1024 * 1024
+
+    def _ready_chapter_cache(self, state):
+        sizes = state.get("cachedSizes", {})
+        ready = {}
+        for url, item_id in state.get("cached", {}).items():
+            path = self._indexed_path(item_id)
+            if path is not None and path.is_file():
+                with suppress(OSError):
+                    size = path.stat().st_size
+                    if size > 0 and (url not in sizes or sizes[url] == size):
+                        ready[url] = item_id
+        return ready
+
     def offline_chapters(self, key):
+        return self.offline_snapshot(key)["items"]
+
+    def offline_snapshot(self, key, history_position=None):
+        with self._lock:
+            read = self._store.get_record("online_reads", key) if key else None
+            if not read:
+                raise KeyError("Unknown subscription")
+            if history_position is not None:
+                anchors = self.online_anchors(key)
+                anchor = next((item for item in anchors if str(item.get("savedAt")) == history_position), None)
+                if not anchor:
+                    raise ApiError(404, "该位置已不在历史记录中")
+                read = {**read, **anchor}
+            state = self._subscription_state(key)
+            ready = self._ready_chapter_cache(state)
+            order = state.get("chapterOrder", {})
+            catalog = sorted(order, key=order.__getitem__)
+            ids = list(dict.fromkeys(ready[url] for url in sorted(ready, key=lambda url: order.get(url, len(order)))))
+            items = [public_item(self._items_by_id[item_id]) for item_id in ids]
+            resume = read.get("lastChapterUrl")
+            start = catalog.index(resume) if resume in order else None if resume else 0
+            if not catalog or start is None:
+                return {"items": items, "plan": None}
+            gap = next((idx for idx in range(start, len(catalog)) if catalog[idx] not in ready), len(catalog))
+            stop = min(start + self.OFFLINE_BATCH_CHAPTERS, len(catalog))
+            prefix = read.get("title", "")[:100] + " - "
+            chapters = []
+            for idx in range(start, gap):
+                title = self._items_by_id[ready[catalog[idx]]]["title"].removeprefix(prefix)
+                if idx == start and resume and read.get("lastChapterTitle"):
+                    title = read["lastChapterTitle"]
+                chapters.append({"url": catalog[idx], "index": idx, "title": title})
+            return {"items": items, "plan": {"start": start, "through": gap - 1, "firstGap": gap if gap < len(catalog) else None,
+                                             "total": len(catalog), "missing": sum(url not in ready for url in catalog[start:stop]),
+                                             "maxPrepareMiB": self.OFFLINE_PREPARE_LIMIT // (1024 * 1024),
+                                             "chapters": chapters, "lastOffset": read.get("lastOffset", 0) if resume else 0}}
+
+    def offline_chapter_content(self, key, chapter_url):
         with self._lock:
             if not key or not self._store.get_record("online_reads", key):
-                raise KeyError("Unknown subscription")
+                raise ApiError(404, "未找到追更作品")
             state = self._subscription_state(key)
-            cache, order = state.get("cached", {}), state.get("chapterOrder", {})
-            ids = list(dict.fromkeys(cache[url] for url in sorted(cache, key=lambda url: order.get(url, len(order)))))
-            return [public_item(self._items_by_id[item_id]) for item_id in ids
-                    if self._indexed_path(item_id) is not None]
+            item_id = state.get("cached", {}).get(chapter_url)
+            ready = self._ready_chapter_cache({
+                "cached": {chapter_url: item_id} if item_id else {},
+                "cachedSizes": state.get("cachedSizes", {}),
+            })
+            if not ready:
+                raise ApiError(404, "本章缓存缺失或文件已变化，请返回后重新补齐")
+            path = self.item_path(item_id, "TEXT", "COMIC")
+            comic = self._items_by_id[item_id]["mediaType"] == "COMIC"
+        if comic:
+            pages = ComicArchiveParser.list_pages(path)["pages"]
+            return {"pageUrls": [f"/api/reader/comic/{urllib.parse.quote(item_id, safe='')}/page/{page['index']}"
+                                 for page in pages]}
+        with path.open("rb") as stream:
+            data = stream.read(8 * 1024 * 1024 + 1)
+        if len(data) > 8 * 1024 * 1024:
+            raise ApiError(413, "离线正文超出本次阅读限制")
+        title, separator, body = data.decode("utf-8-sig").replace("\r\n", "\n").partition("\n\n")
+        content = (body if separator else title).strip()
+        if not content:
+            raise ApiError(404, "本地正文为空")
+        return {"content": content}
 
     def start_subscriptions(self):
         if self._subscription_thread is not None:
@@ -1930,7 +2117,7 @@ class PcLibraryIndex(NotesMixin):
                                                      name="MyReader subscriptions")
         self._subscription_thread.start()
 
-    def enqueue_subscription(self, key, *, cache, lang=None):
+    def enqueue_subscription(self, key, *, cache, lang=None, prepare=False):
         if not isinstance(key, str) or len(key) > 8400:
             raise ValueError("A reading-list key is required")
         with self._lock:
@@ -1955,21 +2142,21 @@ class PcLibraryIndex(NotesMixin):
 
             try:
                 return self.tasks.enqueue("SUBSCRIPTION_CACHE" if cache else "SUBSCRIPTION_CHECK",
-                                          item["title"], "", lambda reporter: self._run_subscription(item, cache, reporter),
+                                          item["title"], "", lambda reporter: self._run_subscription(item, cache, reporter, prepare=prepare),
                                           on_done=finished, lane="subscriptions")
             except Exception:
                 finished()
                 raise
 
-    def _run_subscription(self, item, cache, reporter):
+    def _run_subscription(self, item, cache, reporter, *, prepare=False):
         key = item["key"]
         last_id = None
         with self.storage_write():
             with self._lock:
                 previous = self._subscription_state(key)
-                cached = {url: entry for url, entry in previous.get("cached", {}).items()
-                          if entry in self._items_by_id}
-            checked = {**previous, "cached": cached, "checkedAt": now_ms(), "error": ""}
+                cached = self._ready_chapter_cache(previous)
+                sizes = {url: count for url, count in previous.get("cachedSizes", {}).items() if url in cached}
+            checked = {**previous, "cached": cached, "cachedSizes": sizes, "checkedAt": now_ms(), "error": ""}
 
             def save():
                 with self._lock:
@@ -1985,16 +2172,38 @@ class PcLibraryIndex(NotesMixin):
                 missing = [chapter for chapter in chapters if chapter["url"] not in cached]
                 # Maintain catalog order even when chapters are backfilled after a removal.
                 order = {chapter["url"]: i for i, chapter in enumerate(chapters)}
-                checked.update(available=len(chapters), uncached=len(missing), chapterOrder=order)
+                prior_order = previous.get("chapterOrder", {})
+                pending_updates = set(previous.get("newChapterUrls", ())) if lang == previous.get("catalogLanguage") else set()
+                last_known = max((idx for url, idx in order.items() if url in prior_order), default=-1)
+                if last_known >= 0 and lang == previous.get("catalogLanguage"):
+                    pending_updates.update(url for url, idx in order.items() if idx > last_known and url not in prior_order)
+                new_urls = [url for url in order if url in pending_updates and url not in cached]
+                checked.update(available=len(chapters), uncached=len(missing), chapterOrder=order,
+                               newChapterUrls=new_urls, catalogLanguage=lang)
                 save()
                 if not cache:
                     return {"resultMessage": f"{len(missing)} uncached / {len(chapters)} chapters"}
+                if prepare:
+                    resume = item.get("lastChapterUrl")
+                    if resume and resume not in order:
+                        raise ValueError("原章节不在最新目录，未更改阅读位置")
+                    start = order[resume] if resume else 0
+                    missing = [chapter for chapter in chapters[start:start + self.OFFLINE_BATCH_CHAPTERS]
+                               if chapter["url"] not in cached]
                 comic = source_type(source) == 2
+                remaining = self.OFFLINE_PREPARE_LIMIT if prepare else None
                 for number, chapter in enumerate(missing, 1):
                     reporter.check_cancelled()
+                    if remaining is not None:
+                        if remaining <= 0:
+                            raise ValueError("本次补齐达到缓存上限，保留已缓存章节")
+                        if shutil.disk_usage(self.primary_dir).free < self.OFFLINE_DISK_RESERVE:
+                            raise ValueError("剩余磁盘空间不足，保留已缓存章节")
                     reporter.update((number - 1) / len(missing), chapter["title"])
                     title = f'{item["title"][:100]} - {chapter["title"][:110]}'
-                    next_state = {**checked, "cached": dict(cached), "uncached": checked["uncached"] - 1}
+                    next_state = {**checked, "cached": dict(cached), "cachedSizes": dict(checked["cachedSizes"]),
+                                  "uncached": checked["uncached"] - 1,
+                                  "newChapterUrls": [url for url in checked["newChapterUrls"] if url != chapter["url"]]}
 
                     def remember(chapter_id):
                         next_state["cached"][chapter["url"]] = chapter_id
@@ -2009,6 +2218,14 @@ class PcLibraryIndex(NotesMixin):
                             output.write_text(chapter["title"] + "\n\n" + content + "\n", encoding="utf-8")
                             pages = 0
                         reporter.check_cancelled()
+                        size = output.stat().st_size
+                        if remaining is not None:
+                            if size > remaining:
+                                raise ValueError("本次补齐达到缓存上限，保留已缓存章节")
+                            if shutil.disk_usage(self.primary_dir).free < self.OFFLINE_DISK_RESERVE:
+                                raise ValueError("剩余磁盘空间不足，保留已缓存章节")
+                            remaining -= size
+                        next_state["cachedSizes"][chapter["url"]] = size
                         published = self.publish_generated(output, title, "COMIC" if comic else "TEXT",
                                                            {"totalUnits": pages}, folder="Subscriptions",
                                                            on_register=remember)
@@ -2238,7 +2455,7 @@ class PcLibraryIndex(NotesMixin):
 
 
 def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
-    static_root = Path(static_dir).absolute() if static_dir is not None else STATIC_DIR
+    static_root = Path(static_dir).resolve() if static_dir is not None else STATIC_DIR
 
     class MyReaderPcHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2260,6 +2477,8 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
             super().end_headers()
 
         def _send_json(self, code: int, obj):
+            if code >= 400 and sys.platform == "win32":
+                drain_small_rejected_body(self.connection, getattr(self, "_request_body", None))
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -2424,7 +2643,10 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
             path = urllib.parse.unquote(parsed.path)
 
             if path == "/api/info":
-                self._send_json(200, dict(index.lan_device_info(), port=port or self.server.server_port, version=PC_VERSION))
+                info = dict(index.lan_device_info(), port=port or self.server.server_port, version=PC_VERSION)
+                if PREVIEW_BUILD and self._is_loopback_browser():
+                    info["previewDemoAvailable"] = demo_pack.isolated_root(index.primary_dir)
+                self._send_json(200, info)
                 return
 
             if path in ("/api/catalog", "/api/handoff/latest") or path.startswith(
@@ -2645,8 +2867,12 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                     result = {"sources": index.novel_sources()}
                 case ("novel", "reading-list"):
                     result = {"items": index.online_reads()}
+                case ("novel", "reading-history"):
+                    result = {"anchors": index.online_anchors(query.get("key"))}
                 case ("novel", "offline"):
-                    result = {"items": index.offline_chapters(query.get("key"))}
+                    result = index.offline_snapshot(query.get("key"), query.get("history"))
+                case ("novel", "offline-content"):
+                    result = index.offline_chapter_content(query.get("key"), query.get("chapter"))
                 case ("novel", "image-proxy"):
                     source = index._source_runtime(index.novel_source(query["sourceId"])) if query.get("sourceId") else {}
                     data, mime = fetch_online_image(query.get("url"), query.get("referer", ""),
@@ -2659,7 +2885,7 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                 case ("lan", "peers"):
                     result = {"peers": index.lan.list_peers()}
                 case ("lan", "conflicts"):
-                    result = {"items": index._store.lan_conflicts()}
+                    result = {"items": index._store.lan_conflicts(), "restore": index.lan_position_undo()}
                 case ("lan", "sync-settings"):
                     result = index.lan_sync_settings()
                 case ("lan", "transfers"):
@@ -3026,12 +3252,42 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                 self._authorize_lan()
             elif path != "/api/handshake":
                 self._loopback_browser()
-            if parts in (("assistant", "ask"), ("assistant", "settings")):
+            if parts == ("preview", "demo"):
+                if not PREVIEW_BUILD:
+                    raise ApiError(404, "Not found")
+                origin = self.headers.get("Origin", "").lower()
+                expected = f'http://{self.headers.get("Host", "").lower()}'
+                if (origin != expected or self.headers.get_content_type() != "application/json"
+                        or self.headers.get("X-MyReader-Bridge") or self._lan_token()):
+                    raise ApiError(403, "请在本机预览版书库载入测试样例")
+                if self._json_body(32):
+                    raise ValueError("样例载入不接受外部参数")
+                with index.storage_write():
+                    result = demo_pack.install(index)
+                self._send_json(200, result)
+                return
+            if parts == ("notes", "incremental.zip"):
+                if (self.headers.get("Origin", "").lower() != f'http://{self.headers.get("Host", "").lower()}'
+                        or self.headers.get_content_type() != "application/json"):
+                    raise ApiError(403, "请从本机笔记中心导出增量")
+                body = self._json_body(NOTE_MANIFEST_LIMIT + 8192)
+                if not isinstance(body.get("previous"), dict):
+                    raise ValueError("请选择上一份 manifest.json")
+                archive, size = index.notes_archive(book=body.get("book", ""), tag=body.get("tag", ""),
+                                                    text=body.get("text", ""), previous=body["previous"])
+                with archive:
+                    self._send_content_headers(200, "application/zip", size, cache="no-store",
+                                               disposition='attachment; filename="MyReader_Notes_Incremental.zip"')
+                    shutil.copyfileobj(archive, self.wfile, 128 * 1024)
+                return
+            if parts in (("assistant", "ask"), ("assistant", "settings"), ("assistant", "preview")):
                 self._assistant_browser()
                 if self.headers.get_content_type() != "application/json":
                     raise ApiError(415, "Use application/json")
                 if parts[1] == "settings":
                     result = index.assistant.settings(self._json_body(16 * 1024))
+                elif parts[1] == "preview":
+                    result = index.assistant.preview_library(self._json_body(16 * 1024), index)
                 else:
                     result = index.assistant.ask(self._json_body(96 * 1024), index)
                 self._send_json(200, result)
@@ -3083,6 +3339,10 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
 
         def _post_desktop(self, parts):
             match parts:
+                case ("lan", "restore-position"):
+                    if not self._is_loopback_browser():
+                        raise ApiError(403, "请在本机还原阅读位置")
+                    result = index.restore_lan_position(self._json_body().get("id"))
                 case ("library", "rescan"):
                     items = index.rescan()
                     result = {"ok": True, "items": items, "count": len(items)}
@@ -3281,9 +3541,9 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                                                                [index._source_runtime(source) for source in sources])}
                 case ["reading-list"]:
                     return index.save_online_read(body)
-                case ["subscriptions", action] if action in ("check", "cache"):
-                    return {"taskId": index.enqueue_subscription(body.get("key"), cache=action == "cache",
-                                                                 lang=body.get("lang"))}
+                case ["subscriptions", action] if action in ("check", "cache", "prepare"):
+                    return {"taskId": index.enqueue_subscription(body.get("key"), cache=action != "check",
+                                                                 lang=body.get("lang"), prepare=action == "prepare")}
                 case ["health-check"]:
                     ids, keyword = body.get("sourceIds"), body.get("keyword", "剑来")
                     if (not isinstance(ids, list) or not 1 <= len(ids) <= 24

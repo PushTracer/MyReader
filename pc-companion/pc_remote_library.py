@@ -8,7 +8,9 @@ import re
 import sys
 import uuid
 import xml.etree.ElementTree as ET
+from http.client import HTTPException
 from pathlib import PurePosixPath
+from urllib.error import URLError
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -127,7 +129,11 @@ class RemoteLibraries:
         request = Request(url, data=data, headers=headers, method=method)
         request.myreader_root = record["url"]
         request.myreader_webdav = record["type"] == "webdav"
-        return self.opener.open(request, timeout=15)
+        try:
+            return self.opener.open(request, timeout=15)
+        except (ConnectionError, TimeoutError, HTTPException) as exc:
+            # An upstream disconnect is not a broken connection to our own browser.
+            raise URLError("The remote library did not complete the request") from exc
 
     def media(self, url, content_type):
         mime = content_type.split(";", 1)[0].strip().lower() if isinstance(content_type, str) else ""
@@ -142,10 +148,13 @@ class RemoteLibraries:
             options = {"method": "PROPFIND", "headers": {"Depth": "1", "Content-Type": "application/xml"}, "data": DAV_BODY}
         else:
             options = {"headers": {"Accept": "application/opds+json, application/atom+xml, application/xml"}}
-        with self.open(record, location, **options) as response:
-            data = response.read(CATALOG_LIMIT + 1)
-            location = response.geturl()
-            mime = response.headers.get_content_type()
+        try:
+            with self.open(record, location, **options) as response:
+                data = response.read(CATALOG_LIMIT + 1)
+                location = response.geturl()
+                mime = response.headers.get_content_type()
+        except (ConnectionError, TimeoutError, HTTPException) as exc:
+            raise URLError("The remote library did not complete its response") from exc
         if len(data) > CATALOG_LIMIT:
             raise ValueError("Remote catalog is too large")
         is_json = record["type"] == "opds" and ("json" in mime or data.lstrip().startswith(b"{"))

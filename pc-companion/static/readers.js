@@ -1,3 +1,5 @@
+import { mountVideoControls } from './modules/video_controls.mjs';
+import { mountSubtitles } from './modules/video_subtitles.mjs';
 import { bindSelectionButton, openReaderAssistant, selectedText } from './modules/assistant.mjs';
 import { assToVtt } from './modules/media_helpers.mjs';
 import { captureVideoFrame, openNoteEditor, videoTimestamp } from './modules/notes.mjs';
@@ -246,10 +248,10 @@ export const readers = (() => {
     overlay.innerHTML = `
       <div class="reader-header" id="txt-hdr">
         <div style="display:flex;align-items:center;gap:10px;min-width:0;">
-          <button class="btn sm" id="txt-back">← 返回</button>
+          <button class="btn sm" data-reader-return id="txt-back">← 返回</button>
           <button class="btn sm" id="txt-toc-toggle">${ctx.icon('list', 15)} 目录</button>
           <div style="min-width:0;">
-            <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escHtml(item.title)}</div>
+            <div data-reader-title style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escHtml(item.title)}</div>
             <div class="muted" id="txt-sub">正在解析章节…</div>
           </div>
         </div>
@@ -297,8 +299,8 @@ export const readers = (() => {
 
     function applyPalette() {
       const p = NOVEL_PALETTES[prefs.palette] || NOVEL_PALETTES[0];
-      viewport.style.background = p.bg || 'var(--bg)';
-      viewport.style.color = p.fg || 'var(--text)';
+      viewport.style.background = p.bg || 'var(--reading-bg,var(--bg))';
+      viewport.style.color = p.fg || 'var(--reading-text,var(--text))';
     }
 
     function applyPurify(text) {
@@ -598,7 +600,8 @@ export const readers = (() => {
 
     ctx.closeReader = close;
     bindSelectionButton(overlay.querySelector('#txt-assistant'), () => {
-      openReaderAssistant(ctx, item, selectedText(stage), currentChapter);
+      openReaderAssistant(ctx, item, selectedText(stage), currentChapter, true,
+        position => loadChapter(position).catch(chapterError));
     });
     bindSelectionButton(overlay.querySelector('#txt-clip'), () => {
       const excerpt = selectedText(stage).slice(0, 8000);
@@ -824,9 +827,9 @@ export const readers = (() => {
     overlay.innerHTML = `
       <header class="reader-header pdf-header">
         <div class="pdf-heading">
-          <button class="btn sm" id="pdf-back">${ctx.icon('chevron-left', 15)} 返回</button>
+          <button class="btn sm" data-reader-return id="pdf-back">${ctx.icon('chevron-left', 15)} 返回</button>
           <div class="pdf-title">
-            <strong>${escHtml(item.title)}</strong>
+            <strong data-reader-title>${escHtml(item.title)}</strong>
             <div class="muted" id="pdf-sub" role="status">正在载入 PDF…</div>
           </div>
         </div>
@@ -1146,7 +1149,8 @@ export const readers = (() => {
       openNoteEditor(ctx, item, { kind: 'annotation', position: page - 1, label: `? ${page} ?`, excerpt });
     });
     bindSelectionButton($('pdf-assistant'), () => {
-      if (!initializing) openReaderAssistant(ctx, item, selectedText(stage), selectionPage() - 1, false);
+      if (!initializing) openReaderAssistant(ctx, item, selectedText(stage), selectionPage() - 1,
+        false, position => goToPage(position + 1));
     });
     $('pdf-back').onclick = close;
     $('pdf-prev').onclick = () => stepPage(-1);
@@ -1303,9 +1307,9 @@ export const readers = (() => {
     overlay.innerHTML = `
       <div class="reader-header">
         <div style="display:flex;align-items:center;gap:10px;">
-          <button class="btn sm" id="img-back">← 返回</button>
+          <button class="btn sm" data-reader-return id="img-back">← 返回</button>
           <div>
-            <div id="img-title" style="font-weight:700;"></div>
+            <div data-reader-title id="img-title" style="font-weight:700;"></div>
             <div id="img-sub" class="muted"></div>
           </div>
         </div>
@@ -1453,9 +1457,9 @@ export const readers = (() => {
     overlay.innerHTML = `
       <div class="reader-header">
         <div style="display:flex;align-items:center;gap:10px;">
-          <button class="btn sm" id="ppt-back">← 返回</button>
+          <button class="btn sm" data-reader-return id="ppt-back">← 返回</button>
           <div>
-            <div style="font-weight:700;">${escHtml(item.title)}</div>
+            <div data-reader-title style="font-weight:700;">${escHtml(item.title)}</div>
             <div class="muted" id="ppt-sub">正在解析幻灯片…</div>
           </div>
         </div>
@@ -1630,9 +1634,9 @@ export const readers = (() => {
     overlay.innerHTML = `
       <div class="reader-header">
         <div style="display:flex;align-items:center;gap:10px;">
-          <button class="btn sm" id="doc-back">← 返回</button>
+          <button class="btn sm" data-reader-return id="doc-back">← 返回</button>
           <div>
-            <div style="font-weight:700;">${escHtml(item.title)}</div>
+            <div data-reader-title style="font-weight:700;">${escHtml(item.title)}</div>
             <div class="muted">${ctx.vaultPreviewSessionId ? '隐私空间加密文档临时预览（关闭立即销毁）' : isReadOnlyRemote ? '远程 Word (.docx) 实时流式预览 · 零本地存储占用' : '原生 OOXML 保真阅读与编辑'}</div>
           </div>
         </div>
@@ -1758,6 +1762,7 @@ export const readers = (() => {
 
   function openVideoPlayer(item, ctx, overrideUrl = null) {
     const overlay = ctx.overlay;
+    overlay.classList.add('video-reader');
     overlay.classList.remove('hidden');
     const url = overrideUrl || (ctx.remotePeer
       ? `/api/lan/proxy/file?${proxyParams(ctx.remotePeer, item.id)}`
@@ -1782,22 +1787,23 @@ export const readers = (() => {
         URL.revokeObjectURL(activeSubBlobUrl);
         activeSubBlobUrl = null;
       }
+      subtitles.setTrack(null);
       video.querySelectorAll('track').forEach(t => t.remove());
       if (!srcUrl) return;
       const tr = document.createElement('track');
       tr.kind = 'subtitles';
       tr.label = label || '字幕';
-      tr.default = true;
       tr.src = srcUrl;
       video.appendChild(tr);
+      subtitles.setTrack(tr);
     }
 
     overlay.innerHTML = `
       <div class="reader-header">
         <div style="display:flex;align-items:center;gap:10px;">
-          <button class="btn sm" id="vid-back">${ctx.icon('chevron-left', 15)} 返回</button>
+          <button class="btn sm" data-reader-return id="vid-back">${ctx.icon('chevron-left', 15)} 返回</button>
           <div>
-            <div style="font-weight:700;">${escHtml(item.title)}</div>
+            <div data-reader-title style="font-weight:700;">${escHtml(item.title)}</div>
             <div class="muted" id="vid-sub">按住画面可临时以 2x 倍速播放</div>
           </div>
         </div>
@@ -1814,7 +1820,7 @@ export const readers = (() => {
       </div>
       <div class="video-shell" id="vid-shell">
         <div class="speed-2x-pill hidden" id="vid-2x-pill">${ctx.icon('play', 15)} 2.0x 临时倍速中</div>
-        <video id="vid-el" controls autoplay playsinline preload="metadata"></video>
+        <video id="vid-el" autoplay playsinline preload="metadata"></video>
         <div class="video-retry hidden">
           <span role="status">无法继续播放视频</span>
           <button class="btn sm" id="vid-retry">${ctx.icon('refresh', 15)} 重试</button>
@@ -1844,6 +1850,42 @@ export const readers = (() => {
     const localStreamBase = (!overrideUrl && !ctx.remotePeer && !ctx.vaultPreviewSessionId)
       ? `/api/reader/video/${encodeURIComponent(item.id)}/stream`
       : '';
+
+    function timelineState() {
+      const direct = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : NaN;
+      const sourceDuration = Number(transcodeProbe?.duration) || Number(item.totalUnits || 0) / 1000;
+      const duration = usingTranscode ? (sourceDuration > 0 ? sourceDuration : NaN) : direct;
+      const position = transcodeStart + (Number(video.currentTime) || 0);
+      return { position, duration, canSeek: video.readyState >= 1 && (!usingTranscode || Boolean(localStreamBase)) };
+    }
+    function seekAbsolute(seconds) {
+      const state = timelineState();
+      if (!state.canSeek || !Number.isFinite(state.duration) || !Number.isFinite(seconds)) return;
+      const target = Math.max(0, Math.min(state.duration, seconds));
+      if (!usingTranscode) { video.currentTime = target; return; }
+      video.autoplay = !video.paused;
+      transcodeStart = Number(target.toFixed(1));
+      video.src = localStreamBase + '?start=' + encodeURIComponent(transcodeStart);
+      video.load();
+    }
+    const shell = overlay.querySelector('#vid-shell');
+    const isDemo = item.title === '河面航标（18 秒视频）' && item.folderTag === '测试样例';
+    const subtitles = mountSubtitles(shell, video, ctx, {
+      timeOffset: () => transcodeStart,
+      file: () => subInput.click(),
+      off: () => { embSubSel.value = ''; setTrackSource('', ''); },
+      sample: isDemo ? () => setTrackSource('/static/demo-river-subtitles.vtt','样例字幕') : null,
+    });
+    const controls = mountVideoControls(shell, video, ctx, {
+      read: timelineState, seek: seekAbsolute, subtitles: trigger => subtitles.toggle(trigger),
+    });
+    function persistPosition() {
+      const { position, duration } = timelineState();
+      if ((!overrideUrl || ctx.remotePeer) && Number.isFinite(duration) && duration > 0) {
+        ctx.saveProgress(item.id, Math.floor(position * 1000), Math.floor(duration * 1000),
+          Math.min(1, position / duration));
+      }
+    }
 
     video.addEventListener('loadedmetadata', () => {
       video.playbackRate = normalRate;
@@ -1895,11 +1937,13 @@ export const readers = (() => {
     video.defaultPlaybackRate = normalRate;
     video.playbackRate = normalRate;
     video.src = url;
+    if(isDemo && !overrideUrl && !ctx.remotePeer) setTrackSource('/static/demo-river-subtitles.vtt','样例字幕');
 
     if (!overrideUrl && !ctx.remotePeer && !ctx.vaultPreviewSessionId) {
       ctx.api(`/api/reader/video/${encodeURIComponent(item.id)}/probe`).then(probe => {
         if (closing) return;
         transcodeProbe = probe;
+        controls.refresh();
         if (probe.needsTranscode && probe.ffmpegAvailable && !usingTranscode) {
           usingTranscode = true;
           const startAt = resumeSeconds > 2 ? resumeSeconds : 0;
@@ -1931,18 +1975,20 @@ export const readers = (() => {
       setTrackSource(subUrl, embSubSel.selectedOptions?.[0]?.textContent || '内嵌字幕');
     };
 
-    const saveTimer = setInterval(() => {
-      if ((!overrideUrl || ctx.remotePeer) && video.duration > 0) {
-        const posMs = Math.floor(video.currentTime * 1000);
-        const totMs = Math.floor(video.duration * 1000);
-        ctx.saveProgress(item.id, posMs, totMs, video.currentTime / video.duration);
-      }
-    }, 5000);
+    const saveTimer = setInterval(persistPosition, 5000);
 
-    // Hold pointer for temporary 2x playback
+    let swallowedClick = false;
+    video.addEventListener('click', () => {
+      if (swallowedClick) { swallowedClick = false; return; }
+      controls.togglePlayback();
+      controls.reveal();
+    });
+    // Only the video surface changes the temporary rate; controls are sibling elements.
     video.addEventListener('pointerdown', (e) => {
-      if (e.offsetY > video.clientHeight - 56) return; // don't interfere with native controls bar
+      if (e.button !== 0 || !e.isPrimary || video.paused) return;
+      swallowedClick = false;
       holdTimer = setTimeout(() => {
+        swallowedClick = true;
         holding2x = true;
         video.playbackRate = 2.0;
         pill2x.classList.remove('hidden');
@@ -1981,6 +2027,7 @@ export const readers = (() => {
     subInput.onchange = async () => {
       const f = subInput.files?.[0];
       if (!f) return;
+      if(f.size > 2 * 1024 ** 2) { ctx.toast('字幕文件不能超过 2 MB'); return; }
       let text = await f.text();
       const lower = f.name.toLowerCase();
       if (lower.endsWith('.srt')) {
@@ -1995,12 +2042,22 @@ export const readers = (() => {
     };
 
     function onKey(e) {
-      if (e.target.closest?.('#modal-overlay') || (e.key !== 'Escape' && e.target.closest?.('select,input,button'))) return;
-      if (e.key === 'ArrowRight') { e.preventDefault(); video.currentTime = Math.min(video.duration || 0, video.currentTime + 5); }
-      else if (e.key === 'ArrowLeft') { e.preventDefault(); video.currentTime = Math.max(0, video.currentTime - 5); }
-      else if (e.key === ' ') { e.preventDefault(); if (video.paused) video.play(); else video.pause(); }
-      else if (e.key === 'f' || e.key === 'F') { if (document.fullscreenElement) document.exitFullscreen(); else video.requestFullscreen?.(); }
-      else if (e.key === 'Escape') close();
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.isComposing ||
+          e.target.closest?.('#modal-overlay, textarea, [contenteditable=true]')) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (!e.repeat && !subtitles.close() && !controls.escapeHandled()) close();
+        return;
+      }
+      if(e.target.closest?.('.subtitle-tuner')) return;
+      if (e.target.closest?.('select,input') || (e.key === ' ' && e.target.closest?.('button'))) return;
+      const key = e.key.toLowerCase();
+      if (key === 'arrowright') { e.preventDefault(); controls.skip(5); }
+      else if (key === 'arrowleft') { e.preventDefault(); controls.skip(-5); }
+      else if ((key === ' ' || key === 'k') && !e.repeat) { e.preventDefault(); controls.togglePlayback(); controls.reveal(); }
+      else if (key === 'm' && !e.repeat) { e.preventDefault(); controls.toggleMute(); controls.reveal(); }
+      else if (key === 'f' && !e.repeat) { e.preventDefault(); controls.toggleFullscreen(); }
+      else if (key === 'h' && !e.repeat) { e.preventDefault(); controls.toggleHud(); }
     }
     window.addEventListener('keydown', onKey);
 
@@ -2011,9 +2068,9 @@ export const readers = (() => {
       window.removeEventListener('pointerup', endHold);
       window.removeEventListener('pointercancel', endHold);
       window.removeEventListener('keydown', onKey);
-      if ((!overrideUrl || ctx.remotePeer) && video.duration > 0) {
-        ctx.saveProgress(item.id, Math.floor(video.currentTime * 1000), Math.floor(video.duration * 1000), video.currentTime / video.duration);
-      }
+      persistPosition();
+      controls.cleanup();
+      subtitles.destroy();
       if (activeSubBlobUrl) {
         URL.revokeObjectURL(activeSubBlobUrl);
         activeSubBlobUrl = null;
@@ -2022,6 +2079,7 @@ export const readers = (() => {
       video.pause();
       video.removeAttribute('src');
       video.load();
+      overlay.classList.remove('video-reader');
       overlay.classList.add('hidden');
       overlay.innerHTML = '';
       ctx.onClose();
@@ -2056,9 +2114,9 @@ export const readers = (() => {
     overlay.innerHTML = `
       <div class="reader-header">
         <div style="display:flex;align-items:center;gap:10px;min-width:0;">
-          <button class="btn sm" id="cm-back">← 返回</button>
+          <button class="btn sm" data-reader-return id="cm-back">← 返回</button>
           <div style="min-width:0;">
-            <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escHtml(item.title)}</div>
+            <div data-reader-title style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escHtml(item.title)}</div>
             <div class="muted" id="cm-sub">正在索引漫画…</div>
           </div>
         </div>
@@ -2365,9 +2423,9 @@ export const readers = (() => {
     overlay.innerHTML = `
       <div class="reader-header">
         <div style="display:flex;align-items:center;gap:10px;min-width:0;">
-          <button class="btn sm" id="aud-back">${ctx.icon('chevron-left', 15)} 返回</button>
+          <button class="btn sm" data-reader-return id="aud-back">${ctx.icon('chevron-left', 15)} 返回</button>
           <div style="min-width:0;">
-            <div style="font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(item.title)}</div>
+            <div data-reader-title style="font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(item.title)}</div>
             <div class="muted" id="aud-sub">有声书播放 · 进度自动保存</div>
           </div>
         </div>

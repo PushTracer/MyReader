@@ -86,8 +86,8 @@ class HttpTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server.server_address[1]
 
-    def request(self, method, path, body=None, headers=None):
-        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+    def request(self, method, path, body=None, headers=None, *, timeout=5):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
             connection.request(method, path, body, headers or {})
             response = connection.getresponse()
@@ -118,7 +118,7 @@ class EmbeddedServerTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
 
     def start_server(self, **kwargs):
         handle = start_embedded_server(self.root / "library", **kwargs)
@@ -285,6 +285,76 @@ class EmbeddedServerTests(unittest.TestCase):
         self.assertFalse(unused.exists())
         attached.stop()
         self.assertEqual(200, self.get(owner.port, "/api/info")[0])
+
+    def test_small_rejected_body_drain_respects_frame_cap_and_original_timeout(self):
+        from pc_http import drain_small_rejected_body
+
+        class SocketTimeoutProbe:
+            timeout = 3
+
+            def gettimeout(self):
+                return self.timeout
+
+            def settimeout(self, seconds):
+                self.timeout = seconds
+
+        data = io.BytesIO(b"helloPIPELINED")
+        body = myreader_pc_server.RequestBody(data, 5)
+        probe = SocketTimeoutProbe()
+        drain_small_rejected_body(probe, body, max_bytes=4)
+        self.assertEqual(0, data.tell())
+        drain_small_rejected_body(probe, body, max_bytes=5)
+        self.assertEqual(3, probe.timeout)
+        self.assertEqual(0, body.remaining)
+        self.assertEqual(b"PIPELINED", data.read())
+
+    def test_local_only_server_never_attaches_to_existing_server_or_starts_lan(self):
+        from pc_companion import server
+
+        stable = self.start_server(port=0, enable_beacon=False)
+        hosts = []
+        listener = server.EmbeddedHTTPServer
+
+        def capture(address, handler):
+            hosts.append(address[0])
+            return listener(address, handler)
+
+        with (patch.object(server, "EmbeddedHTTPServer", side_effect=capture),
+              patch.object(PcLibraryIndex, "start_lan_sync") as start_sync,
+              patch.object(PcLibraryIndex, "start_peer_handshakes") as start_handshakes,
+              patch.object(PcLibraryIndex, "start_dns_sd") as advertise):
+            sandbox = self.root / "preview"
+            preview = start_embedded_server([sandbox], port=stable.port, local_only=True,
+                                            config_file=self.root / "preview.json")
+            self.addCleanup(preview.stop)
+            self.assertNotEqual(stable.port, preview.port)
+            self.assertIsNotNone(preview.index)
+            self.assertTrue(hosts and set(hosts) == {"127.0.0.1"})
+            self.assertEqual(sandbox, preview.index.primary_dir)
+            self.assertEqual(200, self.get(preview.port, "/api/info")[0])
+            start_sync.assert_not_called()
+            start_handshakes.assert_not_called()
+            advertise.assert_not_called()
+
+    def test_preview_defaults_do_not_read_stable_config_or_migrate_stable_webview(self):
+        from pc_companion import server
+
+        local = self.root / "LocalAppData"
+        stable_config = self.root / "stable.json"
+        stable_config.write_text(json.dumps({"primaryDir": str(self.root)}), encoding="utf-8")
+        legacy = self.root / ".myreader_webview"
+        legacy.mkdir()
+        (legacy / "fixture").write_text("stable", encoding="utf-8")
+        with (patch.dict(os.environ, LOCALAPPDATA=str(local), MYREADER_CONFIG_FILE=str(stable_config)),
+              patch.object(server, "PREVIEW_BUILD", True),
+              patch.object(myreader_desktop, "PREVIEW_BUILD", True),
+              patch.object(myreader_desktop.sys, "platform", "win32")):
+            expected = local / "MyReaderPreview"
+            self.assertEqual(expected / "config.json", server.storage_config_path())
+            self.assertEqual([expected / "Library"], server.configured_storage_dirs())
+            self.assertEqual(expected / "WebView2", myreader_desktop.resolve_webview_data_dir(self.root))
+            self.assertFalse(expected.exists())
+            self.assertEqual(str(self.root), json.loads(stable_config.read_text("utf-8"))["primaryDir"])
 
     def test_desktop_smoke_test(self):
         with redirect_stdout(io.StringIO()) as output:
@@ -1448,7 +1518,10 @@ class DesktopApiTests(HttpTests):
                     self.assertEqual((1, 1), (record["availableChapters"], record["uncachedChapters"]))
                     task("cache")
                     chapters.append({"title": "Chapter 2", "url": book_url + "/two"})
+                    task("check")
+                    self.assertEqual(1, next(item for item in self.index.online_reads() if item["key"] == read["key"])["recentUpdates"])
                     task("cache")
+                    self.assertEqual(0, next(item for item in self.index.online_reads() if item["key"] == read["key"])["recentUpdates"])
                     task("cache")
                 self.assertEqual([chapter["url"] for chapter in chapters], cached)
                 route = "/api/novel/offline?" + myreader_pc_server.urllib.parse.urlencode({"key": read["key"]})
@@ -1458,6 +1531,102 @@ class DesktopApiTests(HttpTests):
                 item = self.catalog()[media + " - Chapter 1"]
                 self.assertEqual(media, item["mediaType"])
 
+
+    def test_offline_preparation_reads_only_local_and_repairs_a_bounded_gap(self):
+        book_url = "https://example.com/subscription/range"
+        all_chapters = [{"title": f"Chapter {i + 1}", "url": f"{book_url}/{i}"} for i in range(25)]
+        chapters = [all_chapters[i] for i in (11, 12, 14)]
+        read = self.post("/api/novel/reading-list", {
+            "sourceId": "builtin_novel_wikisource_zh", "bookUrl": book_url,
+            "title": "Offline", "isFavorite": True, "lastChapterUrl": all_chapters[11]["url"],
+            "lastChapterTitle": all_chapters[11]["title"], "lastChapterIndex": 11, "lastOffset": 0.6,
+            "totalChapters": 25,
+        })
+        query = myreader_pc_server.urllib.parse.urlencode({"key": read["key"]})
+        snapshot = "/api/novel/offline?" + query
+        content = "/api/novel/offline-content?" + query + "&" + myreader_pc_server.urllib.parse.urlencode(
+            {"chapter": all_chapters[11]["url"]})
+        fetched = []
+
+        def fetch(url, _source):
+            fetched.append(url)
+            return {"content": "Chapter text"}
+
+        def run(action):
+            task = self.post("/api/novel/subscriptions/" + action, {"key": read["key"]})["taskId"]
+            result = wait_for(lambda: self.task_finished(task))
+            self.assertEqual("COMPLETED", result["status"], result)
+
+        with (patch.object(PcWebNovelScraper, "fetch_book_details", side_effect=lambda *_: {"chapters": chapters}),
+              patch.object(PcWebNovelScraper, "chapter_payload", side_effect=fetch)):
+            run("cache")
+            chapters = all_chapters
+            run("check")
+            plan = self.json_request("GET", snapshot)["plan"]
+            self.assertEqual((11, 12, 13, 9, 0.6), tuple(plan[k] for k in ("start", "through", "firstGap", "missing", "lastOffset")))
+            self.assertEqual("Chapter text", self.json_request("GET", content)["content"])
+            self.assertEqual(3, len(fetched))
+            with patch.object(PcLibraryIndex, "OFFLINE_PREPARE_LIMIT", 1):
+                budget_task = self.post("/api/novel/subscriptions/prepare", {"key": read["key"]})["taskId"]
+                limited = wait_for(lambda: self.task_finished(budget_task))
+                self.assertEqual("FAILED", limited["status"], limited)
+                self.assertEqual(13, self.json_request("GET", snapshot)["plan"]["firstGap"])
+                self.assertEqual("Chapter text", self.json_request("GET", content)["content"])
+            fetched.pop()  # The oversized stage was retrieved but never published.
+            run("prepare")
+            run("prepare")
+            self.assertEqual([all_chapters[i]["url"] for i in (11, 12, 14, 13, *range(15, 23))], fetched)
+            self.assertEqual(22, self.json_request("GET", snapshot)["plan"]["through"])
+
+        cached = self.index._subscription_state(read["key"])["cached"][all_chapters[11]["url"]]
+        self.index.item_path(cached, "TEXT").write_text("incomplete", encoding="utf-8")
+        self.json_request("GET", content, expected=404)
+        plan = self.json_request("GET", snapshot)["plan"]
+        self.assertEqual((10, 11, 1), (plan["through"], plan["firstGap"], plan["missing"]))
+        self.assertEqual(0.6, next(item for item in self.index.online_reads() if item["key"] == read["key"])["lastOffset"])
+
+    def test_online_history_keeps_previous_offset_and_never_sends_it_as_active_progress(self):
+        base = "https://example.org/history"
+        body = {"sourceId": "builtin_novel_wikisource_zh", "bookUrl": base, "title": "Example"}
+        route = "/api/novel/reading-list"
+        self.post(route, {**body, "lastChapterUrl": base + "/one", "lastChapterTitle": "One", "lastOffset": 0.1})
+        self.post(route, {**body, "lastChapterUrl": base + "/one", "lastChapterTitle": "One", "lastOffset": 0.6})
+        read = self.post(route, {**body, "lastChapterUrl": base + "/two", "lastChapterTitle": "Two", "lastOffset": 0.4})
+        query = myreader_pc_server.urllib.parse.urlencode({"key": read["key"]})
+        history = "/api/novel/reading-history?" + query
+        first, = self.json_request("GET", history)["anchors"]
+        self.assertEqual(("One", 0.6), (first["lastChapterTitle"], first["lastOffset"]))
+        self.assertEqual(0.4, self.json_request("GET", route)["items"][0]["lastOffset"])
+        self.assertNotIn("history", read)
+        self.assertEqual(200, self.request("DELETE", route + "?" + query)[0])
+        self.json_request("GET", history, expected=404)
+
+    def test_sync_position_undo_does_not_overwrite_more_recent_reading(self):
+        path = self.root / "LAN position fixture.txt"
+        path.write_text("Synthetic text", encoding="utf-8")
+        item, = self.index.rescan()
+        now = myreader_pc_server.now_ms() + 100
+
+        def position(value, stamp, peer=None):
+            self.assertTrue(self.index.update_progress({
+                "itemId": item["id"], "lastPosition": value, "totalUnits": 100,
+                "progress": value / 100, "lastOpenedAt": now + stamp,
+            }, peer=peer))
+
+        position(25, 1)
+        position(60, 2, peer="fixture-device")
+        first, = self.json_request("GET", "/api/lan/conflicts")["restore"]
+        self.assertEqual((0.25, 0.6, True), (first["before"], first["after"], first["canRestore"]))
+        position(75, 3)
+        self.post("/api/lan/restore-position", {"id": first["id"]}, expected=409)
+        self.assertEqual(75, self.index._items_by_id[item["id"]]["lastPosition"])
+        position(88, 4, peer="fixture-device")
+        latest, = self.json_request("GET", "/api/lan/conflicts")["restore"]
+        self.assertNotEqual(first["id"], latest["id"])
+        self.assertTrue(self.post("/api/lan/restore-position", {"id": latest["id"]})["restored"])
+        self.assertEqual(75, self.index._items_by_id[item["id"]]["lastPosition"])
+        self.assertEqual([], self.json_request("GET", "/api/lan/conflicts")["restore"])
+        self.assertEqual("Synthetic text", path.read_text("utf-8"))
 
     def test_hide_covers_setting_defaults_and_persists_across_restart(self):
         route = "/api/settings"
@@ -1881,7 +2050,7 @@ class DesktopApiTests(HttpTests):
 
     def test_wikisource_classics_search_catalog_text_and_save(self):
         source = {"sourceId": "builtin_novel_wikisource_zh"}
-        self.assertEqual("5.0.0-pc", self.json_request("GET", "/api/info")["version"])
+        self.assertEqual("5.5.1-pc", self.json_request("GET", "/api/info")["version"])
         with patch.object(pc_engines, "_public_fetch") as fetch:
             for simplified, traditional, page in (
                 ("水浒传", "水滸傳", "水滸傳_(120回本)"), ("红楼梦", "紅樓夢", "紅樓夢"),
@@ -2599,7 +2768,9 @@ class FlagshipApiTests(HttpTests):
         items = self.library()
         cache = self.root / ".myreader_thumbs"
         routes = {name: f"/api/thumb/{item['id']}" for name, item in items.items()}
-        with patch.object(pc_engines, "Image", None):
+        with (patch.object(pc_engines, "Image", None),
+              patch.object(pc_engines.PcThumbnailManager, "_windows_shell_thumbnail", return_value=None),
+              patch.object(pc_engines.PcThumbnailManager, "_windows_pdf_thumbnail", return_value=None)):
             for name in ("Image", "Comic", "EPUB3", "EPUB2", "EPUBFallback", "PDF"):
                 with self.subTest(name=name):
                     code, headers, data = self.request("GET", routes[name])
@@ -2697,7 +2868,8 @@ class FlagshipApiTests(HttpTests):
             self.assertEqual(JPEG, manager._cover(docx, "WORD"))
             shell.assert_called_once_with(docx, thumbnail_only=True)
 
-    @unittest.skipUnless(sys.platform == "win32", "Windows PDF renderer required")
+    @unittest.skipUnless(sys.platform == "win32" and os.environ.get("MYREADER_TEST_NATIVE_PDF", "1") != "0",
+                         "requires local Windows.Data.Pdf renderer")
     def test_vector_pdf_thumbnail_uses_windows_renderer_without_a_shell_provider(self):
         drawing = b"1 0 0 rg 20 20 280 220 re f\n"
         objects = [
@@ -2720,7 +2892,7 @@ class FlagshipApiTests(HttpTests):
         self.index.rescan()
         item = self.library()["Vector drawing"]
         with patch.object(pc_engines.PcThumbnailManager, "_windows_shell_thumbnail", return_value=None):
-            code, headers, thumbnail = self.request("GET", f"/api/thumb/{item['id']}")
+            code, headers, thumbnail = self.request("GET", f"/api/thumb/{item['id']}", timeout=20)
         self.assertEqual((200, "image/jpeg"), (code, headers["Content-Type"]))
         self.assertTrue(thumbnail.startswith(b"\xff\xd8\xff"))
         if pc_engines.Image is not None:
@@ -2729,6 +2901,18 @@ class FlagshipApiTests(HttpTests):
                 self.assertLessEqual(image.width, 360)
                 self.assertGreater(r, 200)
                 self.assertLess(max(g, b), 50)
+
+    def test_pdf_thumbnail_endpoint_uses_renderer_fallback_when_shell_has_no_thumbnail(self):
+        path = self.root / "Vector API fixture.pdf"
+        path.write_bytes(b"%PDF-1.4\n% deterministic route fixture\n%%EOF\n")
+        self.index.rescan()
+        item = self.library()["Vector API fixture"]
+        with (patch.object(pc_engines, "Image", None),
+              patch.object(pc_engines.PcThumbnailManager, "_windows_shell_thumbnail", return_value=None),
+              patch.object(pc_engines.PcThumbnailManager, "_windows_pdf_thumbnail", return_value=JPEG) as renderer):
+            code, headers, data = self.request("GET", f"/api/thumb/{item['id']}")
+        self.assertEqual((200, "image/jpeg", JPEG), (code, headers["Content-Type"], data))
+        renderer.assert_called_once_with(path)
 
     def test_ffmpeg_falls_back_to_start_of_short_clip(self):
         from subprocess import CompletedProcess
@@ -3791,11 +3975,11 @@ class SprintAApiTests(HttpTests):
             self.assertEqual((f"{novel['sourceId']}|{novel['bookUrl']}", "", 0, 100),
                              (favorite["key"], favorite["lastChapterUrl"], favorite["lastOffset"], favorite["updatedAt"]))
             progress = self.post(route, identity | reading)
-            self.assertEqual(favorite | reading | {"updatedAt": 200}, progress)
+            self.assertEqual(favorite | reading | {"updatedAt": 200, "lastReadAt": 200}, progress)
             comic = self.post(route, manga)
             self.assertEqual([progress, comic], self.json_request("GET", route)["items"])
             pinned_comic = self.post(route, {"sourceId": manga["sourceId"], "bookUrl": manga["bookUrl"], "isFavorite": True})
-            self.assertEqual(37, pinned_comic["lastOffset"])
+            self.assertEqual((37, 300), (pinned_comic["lastOffset"], pinned_comic["lastReadAt"]))
             self.assertEqual([pinned_comic, progress], self.json_request("GET", route)["items"])
             resumed = self.post(route, identity | {"lastChapterIndex": 4, "totalChapters": 23})
             self.assertEqual((reading["lastChapterUrl"], 0.375, 4),
@@ -5103,8 +5287,12 @@ class Stage3InterconnectAndEcosystemTests(RemoteRepositoryTests):
             "Host": "192.168.1.9",
             "Authorization": f"Bearer {token}",
         }
-        self.json_request("POST", "/api/lan/library-state", json.dumps(payload), headers={"Content-Type": "application/json"}, expected=403)
-        self.json_request("POST", "/api/lan/library-state", json.dumps(payload), headers={"Content-Type": "application/json", "Host": "192.168.1.9"}, expected=401)
+        # Authentication is checked before reading the body. Use an empty probe
+        # so TCP teardown with unread bytes cannot discard the rejection on Windows.
+        self.json_request("POST", "/api/lan/library-state", headers={"Content-Type": "application/json"}, expected=403)
+        self.json_request("POST", "/api/lan/library-state", headers={"Content-Type": "application/json", "Host": "192.168.1.9"}, expected=401)
+        self.assertFalse(any(item.get("sourceId") == "remote-src-ok"
+                             for item in self.index.online_reads()))
         exchanged = self.json_request("POST", "/api/lan/library-state", json.dumps(payload), headers=headers)
         self.assertEqual(self.index.device_id, exchanged["deviceId"])
 
@@ -5257,13 +5445,23 @@ class Stage3InterconnectAndEcosystemTests(RemoteRepositoryTests):
                 request.reply_json({
                     "deviceId": "vault-phone-1",
                     "deviceName": "Vault Phone",
+                    "authRequired": True,
                     "port": request.server.server_port,
                     "itemCount": 1,
                     "isPcHost": False,
                 })
             elif path == "/api/handshake":
+                # A mock peer must consume the complete request before closing;
+                # otherwise Windows can reset the connection with unread bytes.
+                payload = json.loads(request.rfile.read(int(request.headers["Content-Length"])))
+                if not payload.get("peerToken"):
+                    request.reply(400)
+                    return
                 request.reply_json({"ok": True, "deviceId": "vault-phone-1", "authToken": "vault-peer-token"})
             elif path == "/api/vault/catalog":
+                if request.headers.get("Authorization") != "Bearer vault-peer-token":
+                    request.reply(401)
+                    return
                 request.reply_json([{"id": "v1", "title": "Secret.pdf", "mediaType": "PDF"}])
             elif path == "/api/vault/file/v1":
                 if not mode["mrv1"]:
@@ -5280,7 +5478,9 @@ class Stage3InterconnectAndEcosystemTests(RemoteRepositoryTests):
                 request.reply(404)
 
         phone_port = self.start_phone(serve_vault_phone)
-        self.post("/api/lan/peers/add", {"host": "127.0.0.1", "port": phone_port})
+        peer = self.post("/api/lan/peers/add", {"host": "127.0.0.1", "port": phone_port})
+        self.assertEqual("vault-phone-1", peer["deviceId"])
+        self.assertEqual("vault-phone-1", self.index.lan.paired_device(("127.0.0.1", phone_port)))
 
         base_q = urlencode({"host": "127.0.0.1", "port": phone_port, "itemId": "v1"})
         self.json_request("GET", f"/api/lan/vault/catalog?{base_q}", expected=403)
@@ -5302,11 +5502,22 @@ class Stage3InterconnectAndEcosystemTests(RemoteRepositoryTests):
     def test_webdav_and_opds_remote_libraries_browse_cache_and_xxe_rejection(self):
         epub_bytes = b"PK\x03\x04fake-epub-content"
 
+        connection_state = {"drop": False}
+
         class MockRemoteHandler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
 
             def do_PROPFIND(self):
+                # Windows can reset a mock socket if it closes with unread POST data.
+                size = int(self.headers.get("Content-Length", "0"))
+                request_body = self.rfile.read(size)
+                if not request_body or b"<propfind" not in request_body or self.headers.get("Depth") != "1":
+                    self.send_error(400)
+                    return
+                if connection_state["drop"]:
+                    self.close_connection = True
+                    return
                 if self.path.startswith("/dav"):
                     xml_body = """<?xml version="1.0" encoding="utf-8"?>
 <d:multistatus xmlns:d="DAV:">
@@ -5382,6 +5593,10 @@ class Stage3InterconnectAndEcosystemTests(RemoteRepositoryTests):
         self.assertNotIn("password", listed["sources"][0])
         self.assertNotIn("protectedPassword", listed["sources"][0])
 
+        connection_state["drop"] = True
+        failure = self.post("/api/remote-libraries/browse", {"id": dav["id"]}, expected=502)
+        self.assertEqual("The remote host or request timed out or was unavailable", failure["error"])
+        connection_state["drop"] = False
         dav_browse = self.post("/api/remote-libraries/browse", {"id": dav["id"]})
         titles = [(entry["kind"], entry["title"]) for entry in dav_browse["items"]]
         self.assertEqual([("folder", "Books"), ("book", "Novel")], titles)

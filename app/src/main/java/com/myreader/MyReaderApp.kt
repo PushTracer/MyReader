@@ -101,6 +101,7 @@ import com.myreader.feature.pdf.PdfCompressorScreen
 import com.myreader.feature.pdf.PdfReaderScreen
 import com.myreader.feature.ppt.PptxViewerScreen
 import com.myreader.feature.reader.TextReaderScreen
+import com.myreader.feature.reader.scraper.OnlineReadingStore
 import com.myreader.feature.reader.scraper.WebNovelScreen
 import com.myreader.feature.storage.StorageSenseScreen
 import com.myreader.feature.tablet.LocalTabletNoteAccess
@@ -173,6 +174,13 @@ fun MyReaderApp(
 
     val navigation: MyReaderNavigation = viewModel()
     val activeTab by navigation.activeTab.collectAsState()
+    val onlineReadingStore = remember(context) { OnlineReadingStore.shared(context) }
+    val onlineReads by onlineReadingStore.records.collectAsState()
+    val onlineResume = remember(onlineReads) {
+        onlineReads.filter { it.lastChapterUrl.isNotBlank() }
+            .maxByOrNull { if (it.lastReadAt > 0) it.lastReadAt else it.updatedAt }
+    }
+    var requestedOnlineResume by remember { mutableStateOf<String?>(null) }
     var activeSubRoute by bindState(navigation.activeSubRoute, navigation::open)
     var gitHubEncryptedTabActive by remember { mutableStateOf(false) }
     val vaultUnlockState by container.privacyVaultManager.unlockState.collectAsState()
@@ -402,7 +410,7 @@ fun MyReaderApp(
         when (val current = activeSubRoute) {
             is SubRoute.OpenItem -> {
                 val durationSec = ((System.currentTimeMillis() - current.openedAtMs) / 1000L).coerceAtLeast(0L)
-                if (!current.item.isPrivate && durationSec >= 5L) {
+                if (!current.item.isPrivate && !current.noteReferenceOnly && durationSec >= 5L) {
                     container.readingStatsManager.recordSession(
                         itemId = current.item.id,
                         title = current.item.title,
@@ -525,7 +533,30 @@ fun MyReaderApp(
                 onBack = { closeSubRoute() }
             )
 
-            SubRoute.Notebook -> NotebookScreen(container.database) { closeSubRoute() }
+            SubRoute.Notebook -> NotebookScreen(
+                database = container.database,
+                onOpenSource = { row ->
+                    scope.launch {
+                        val current = withContext(Dispatchers.IO) {
+                            container.database.libraryDao().getById(row.book.id)?.takeIf {
+                                !it.isPrivate && it.resolvedType() == row.book.resolvedType() && File(it.filePath).isFile
+                            }
+                        }
+                        if (activeSubRoute != SubRoute.Notebook) return@launch
+                        if (current == null || row.mark.position < 0) {
+                            Toast.makeText(context, "原文已移除或无法定位", Toast.LENGTH_SHORT).show()
+                        } else {
+                            activeSubRoute = SubRoute.OpenItem(
+                                current.copy(lastPosition = row.mark.position),
+                                File(current.filePath),
+                                noteReferenceOnly = true
+                            )
+                            Toast.makeText(context, "查看原文，不改动阅读进度", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+                onBack = { closeSubRoute() }
+            )
 
             SubRoute.ReadingInsights -> SkinBackgroundScaffold(skin = activeSkin) {
                 ReadingInsightsScreen(
@@ -591,6 +622,11 @@ fun MyReaderApp(
                                     taskManager = container.backgroundTaskManager,
                                     navState = bookshelfNavState,
                                     onOpenItem = { openLibraryItem(it) },
+                                    onlineResume = onlineResume,
+                                    onResumeOnline = { key ->
+                                        requestedOnlineResume = key
+                                        selectPrimaryTab(PrimaryTab.NOVEL)
+                                    },
                                     onLivePreviewRemoteItem = { baseUrl, remote ->
                                         openLanLivePreview(baseUrl, remote, returnToLanSync = false)
                                     },
@@ -607,6 +643,8 @@ fun MyReaderApp(
                                 isPrimaryTab = true,
                                 isExpandedScreen = isExpanded,
                                 onBookDownloaded = { downloaded -> openLibraryItem(downloaded) },
+                                resumeRequestKey = requestedOnlineResume,
+                                onResumeRequestConsumed = { requestedOnlineResume = null },
                                 onBack = { selectPrimaryTab(PrimaryTab.BOOKSHELF) }
                             )
 

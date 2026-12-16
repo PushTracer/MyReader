@@ -77,37 +77,49 @@ internal fun parseDownloadRange(raw: String?, requestedOffset: Long, expectedTot
 
 internal suspend fun MyReaderDatabase.mergeLanItem(
     itemId: String,
-    update: LanProgressUpdate
-): Boolean = withTransaction {
-    val library = libraryDao()
-    val item = library.getById(itemId)?.takeUnless { it.isPrivate } ?: return@withTransaction false
-    if (!update.progress.isFinite() || update.progress !in 0f..1f || update.lastPosition < 0 ||
-        update.totalUnits < 0 || update.lastOpenedAt < 0
-    ) return@withTransaction false
+    update: LanProgressUpdate,
+    onProgressReplaced: (suspend (LibraryItemEntity, LibraryItemEntity) -> Unit)? = null
+): Boolean {
+    var replacement: Pair<LibraryItemEntity, LibraryItemEntity>? = null
+    val ok = withTransaction {
+        val library = libraryDao()
+        val item = library.getById(itemId)?.takeUnless { it.isPrivate } ?: return@withTransaction false
+        if (!update.progress.isFinite() || update.progress !in 0f..1f || update.lastPosition < 0 ||
+            update.totalUnits < 0 || update.lastOpenedAt < 0
+        ) return@withTransaction false
 
-    val order = compareLanProgress(
-        update.progress, update.lastOpenedAt, item.progress, item.lastOpenedAt, update.preferFurthest
-    )
-    if (order > 0) {
-        library.updateProgress(item.id, update.lastPosition, update.totalUnits, update.progress, update.lastOpenedAt)
-    }
-    val folder = update.folderTag?.trim()?.takeIf { it.isNotEmpty() && it.length <= 200 }
-    if (folder != null && (update.lastOpenedAt > item.lastOpenedAt ||
-            (update.lastOpenedAt == item.lastOpenedAt && folder > item.folderTag))
-    ) {
-        library.updateFolder(item.id, folder)
-    }
-    if (update.bookmarks.isNotEmpty()) {
-        val bookmarks = bookmarkDao()
-        val existing = bookmarks.getForItemSnapshot(itemId)
-            .mapTo(hashSetOf()) { LanBookmarkDto(it.label, it.position, it.excerpt, it.note, it.createdAt) }
-        for (bookmark in update.bookmarks) {
-            if (!existing.add(bookmark)) continue
-            bookmarks.insert(BookmarkEntity(itemId = itemId, label = bookmark.label, position = bookmark.position,
-                excerpt = bookmark.excerpt, note = bookmark.note, createdAt = bookmark.createdAt))
+        val order = compareLanProgress(
+            update.progress, update.lastOpenedAt, item.progress, item.lastOpenedAt, update.preferFurthest
+        )
+        if (order > 0) {
+            library.updateProgress(item.id, update.lastPosition, update.totalUnits, update.progress, update.lastOpenedAt)
+            if (onProgressReplaced != null) {
+                replacement = item to item.copy(lastPosition = update.lastPosition, totalUnits = update.totalUnits,
+                    progress = update.progress, lastOpenedAt = update.lastOpenedAt)
+            }
         }
+        val folder = update.folderTag?.trim()?.takeIf { it.isNotEmpty() && it.length <= 200 }
+        if (folder != null && (update.lastOpenedAt > item.lastOpenedAt ||
+                (update.lastOpenedAt == item.lastOpenedAt && folder > item.folderTag))
+        ) {
+            library.updateFolder(item.id, folder)
+        }
+        if (update.bookmarks.isNotEmpty()) {
+            val bookmarks = bookmarkDao()
+            val existing = bookmarks.getForItemSnapshot(itemId)
+                .mapTo(hashSetOf()) { LanBookmarkDto(it.label, it.position, it.excerpt, it.note, it.createdAt) }
+            for (bookmark in update.bookmarks) {
+                if (!existing.add(bookmark)) continue
+                bookmarks.insert(BookmarkEntity(itemId = itemId, label = bookmark.label, position = bookmark.position,
+                    excerpt = bookmark.excerpt, note = bookmark.note, createdAt = bookmark.createdAt))
+            }
+        }
+        true
     }
-    true
+    if (ok && onProgressReplaced != null) {
+        replacement?.let { (before, after) -> onProgressReplaced(before, after) }
+    }
+    return ok
 }
 
 internal fun recoveryKey(deviceId: String, item: LanCatalogItem): String? {

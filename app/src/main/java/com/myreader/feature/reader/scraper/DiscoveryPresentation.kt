@@ -246,10 +246,15 @@ internal fun OnlineTrackingStrip(
     onResume: (OnlineReadingRecord) -> Unit,
     onRemove: (OnlineReadingRecord) -> Unit
 ) {
+    var onlyUpdated by remember(lang) { mutableStateOf(false) }
+    val updated = remember(records, updates, lang) {
+        records.filter { it.isFavorite && (updates[OnlineChapterCache.updateKey(it.key, lang)]?.pending ?: 0) > 0 }
+    }
+    val visibleRecords = if (onlyUpdated) updated else records
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = "追更书架 / 最近在看 (${records.size})",
+                text = "追更书架 / 最近在看 (${visibleRecords.size})",
                 modifier = Modifier.weight(1f),
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
@@ -261,8 +266,13 @@ internal fun OnlineTrackingStrip(
                 }
             }
         }
+        if (records.any { it.isFavorite }) {
+            FilterChip(selected = onlyUpdated, onClick = { onlyUpdated = !onlyUpdated },
+                label = { Text("只看有更新 · ${updated.size}") })
+            if (onlyUpdated && updated.isEmpty()) Text("上次检查未发现新章", style = MaterialTheme.typography.bodySmall)
+        }
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(records, key = { it.key }) { rec ->
+            items(visibleRecords, key = { it.key }) { rec ->
                 Surface(
                     onClick = { onResume(rec) },
                     shape = RoundedCornerShape(14.dp),
@@ -314,13 +324,20 @@ internal fun DiscoveryDetailPane(
     message: String?,
     onRetry: () -> Unit,
     savedRecord: OnlineReadingRecord? = null,
+    readingAnchors: List<OnlineReadingAnchor> = emptyList(),
+    onRestoreAnchor: (OnlineReadingAnchor) -> Unit = {},
     mangaDexLang: String = "auto",
     onSelectMangaDexLang: (String) -> Unit = {},
     onToggleFavorite: () -> Unit = {},
     pendingUpdates: Int = 0,
     onCacheLatest: (() -> Unit)? = null,
     cached: Set<Int> = emptySet(),
+    cacheChecked: Boolean = false,
     onCacheRange: ((IntRange) -> Unit)? = null,
+    onPrepareOffline: ((List<Int>) -> Unit)? = null,
+    autoPrepareWiFi: Boolean = false,
+    onAutoPrepareWiFi: ((Boolean) -> Unit)? = null,
+    onOpenOffline: ((Int) -> Unit)? = null,
     onBack: () -> Unit,
     onOpenChapter: (Int) -> Unit,
     onDownload: (IntRange) -> Unit
@@ -330,14 +347,32 @@ internal fun DiscoveryDetailPane(
     val resumeIdx = remember(savedRecord, catalog) {
         if (savedRecord == null || savedRecord.lastChapterUrl.isBlank() || catalog.isEmpty()) -1
         else catalog.indexOfFirst { it.url == savedRecord.lastChapterUrl }
-            .takeIf { it >= 0 }
-            ?: savedRecord.lastChapterIndex.coerceIn(0, catalog.lastIndex)
+    }
+    val anchorChanged = !savedRecord?.lastChapterUrl.isNullOrBlank() && resumeIdx < 0
+    val offlinePlan = remember(catalog, savedRecord?.lastChapterUrl, cached, cacheChecked) {
+        if (cacheChecked) planOfflinePreparation(catalog, savedRecord?.lastChapterUrl, cached) else null
     }
 
     var query by remember(book.sourceId, book.bookUrl) { mutableStateOf("") }
     var newestFirst by remember(book.sourceId, book.bookUrl) { mutableStateOf(false) }
     var offlineOnly by remember { mutableStateOf(false) }
     var selectCache by remember { mutableStateOf(false) }
+    var showAnchors by remember { mutableStateOf(false) }
+    if (showAnchors) {
+        AlertDialog(onDismissRequest = { showAnchors = false }, title = { Text("阅读位置历史") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    readingAnchors.forEach { anchor ->
+                        TextButton(onClick = { showAnchors = false; onRestoreAnchor(anchor) }) {
+                            val chapter = anchor.chapterTitle.ifBlank { "第 "+(anchor.chapterIndex + 1)+" 章" }
+                            val reason = if (anchor.reason == "sync") "同步前" else "跳章前"
+                            Text("$reason · $chapter", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showAnchors = false }) { Text("关闭") } })
+    }
     val visibleIndices = remember(catalog, query, newestFirst, offlineOnly, cached) {
         val all = chapterIndices(catalog, query, newestFirst)
         if (offlineOnly) all.filter { it in cached } else all
@@ -415,13 +450,14 @@ internal fun DiscoveryDetailPane(
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
-                        enabled = catalog.isNotEmpty(),
+                        enabled = catalog.isNotEmpty() && !anchorChanged,
                         onClick = { onOpenChapter(if (resumeIdx >= 0) resumeIdx else 0) },
                         modifier = Modifier.weight(1f)
                     ) {
                         val cta = if (resumeIdx >= 0) {
                             "继续第 ${resumeIdx + 1} ${if (book.isComic) "话" else "章"}"
-                        } else if (book.isComic) "开始看漫" else "开始阅读"
+                        } else if (anchorChanged) "请在目录中选章"
+                        else if (book.isComic) "开始看漫" else "开始阅读"
                         Text(cta, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
 
@@ -436,6 +472,46 @@ internal fun DiscoveryDetailPane(
                     }
                 }
 
+                if (readingAnchors.isNotEmpty()) {
+                    TextButton(onClick = { showAnchors = true }) { Text("阅读位置历史") }
+                }
+                if (onAutoPrepareWiFi != null) {
+                    FilterChip(selected = autoPrepareWiFi, onClick = { onAutoPrepareWiFi(!autoPrepareWiFi) },
+                        label = { Text("仅 Wi-Fi 自动补齐") })
+                    if (autoPrepareWiFi) {
+                        Text("打开这本作品时才检查，并且只在非计量 Wi-Fi 下载。",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                if (offlinePlan != null && (onCacheRange != null || cached.isNotEmpty())) {
+                    val unit = if (book.isComic) "话" else "章"
+                    val through = offlinePlan.lastContinuousIndex
+                    val gap = offlinePlan.firstGapIndex
+                    Text(
+                        when {
+                            through == null -> "第 ${offlinePlan.startIndex + 1} $unit 尚不能离线读"
+                            gap == null -> "从当前位置可离线读到目录末尾"
+                            else -> "可离线读至第 ${through + 1} $unit · 第 ${gap + 1} $unit 未缓存"
+                        },
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (onPrepareOffline != null && offlinePlan.missingInBatch.isNotEmpty()) {
+                        Text("本次补齐最多 $OFFLINE_PREPARE_LIMIT_MB MiB，不删除已有缓存。",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        if (through != null && onOpenOffline != null) {
+                            TextButton(onClick = { onOpenOffline(offlinePlan.startIndex) }, enabled = !loading) {
+                                Text("离线续读")
+                            }
+                        }
+                        if (onPrepareOffline != null && offlinePlan.missingInBatch.isNotEmpty()) {
+                            TextButton(onClick = { onPrepareOffline(offlinePlan.missingInBatch) }, enabled = !loading) {
+                                Text("只补缺失 ${offlinePlan.missingInBatch.size} $unit")
+                            }
+                        }
+                    }
+                }
                 if (catalog.isNotEmpty() && (onCacheRange != null || cached.isNotEmpty() || offlineOnly)) {
                     Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
                         FilterChip(selected = offlineOnly, onClick = { offlineOnly = !offlineOnly },
@@ -525,7 +601,7 @@ internal fun OfflineRangeDialog(
     book: ScrapedSearchResult, chapters: List<ScrapedChapter>, current: Int,
     cacheOnly: Boolean = false, onDismiss: () -> Unit, onConfirm: (IntRange) -> Unit
 ) {
-    val limit = if (cacheOnly) 12 else book.offlineLimit
+    val limit = if (cacheOnly) OFFLINE_BATCH_CHAPTERS else book.offlineLimit
     val unit = if (book.isComic) "话" else "章"
     fun endOfBatch(first: Int) = minOf(chapters.size, first + limit - 1)
     var startText by remember { mutableStateOf(current.toString()) }

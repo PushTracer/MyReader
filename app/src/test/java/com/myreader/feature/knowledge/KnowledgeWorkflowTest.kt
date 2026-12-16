@@ -106,6 +106,9 @@ class KnowledgeWorkflowTest {
         assertEquals(1, filterClippings(rows, query = "黑暗森林", bookId = "b1", tag = "世界观").size)
         assertTrue(filterClippings(rows, query = "不存在", bookId = null, tag = null).isEmpty())
 
+        val scoped = filterClippings(rows, "", "b1", null)
+        assertEquals("b1", noteReferences(scoped, "黑暗森林").single().note?.book?.id)
+        assertTrue(noteReferences(filterClippings(rows, "", "b2", null), "secret").isEmpty())
         val evidence = noteEvidence(rows, "黑暗森林 世界观")
         assertTrue(evidence.contains("[1] 三体"))
         assertTrue(evidence.contains("宇宙就是一座黑暗森林。"))
@@ -149,6 +152,58 @@ class KnowledgeWorkflowTest {
         assertTrue(noteEntry.value.contains("> 第一行摘录"))
         assertTrue(noteEntry.value.contains("个人思考 #重点"))
         assertFalse(entries.keys.any { it.startsWith("assets/") })
+    }
+
+    @Test
+    fun structuredAssistantEvidenceIncludesCitableLocationsButNotInventedNumbers() {
+        val evidence = prepareAssistantEvidence(listOf(
+            AssistantReference("First", "history", 0),
+            AssistantReference("Empty", "", 1),
+            AssistantReference("Second", "2".repeat(MAX_ASSISTANT_CONTEXT), 2),
+            AssistantReference("Excluded", "future", 3)
+        ))
+        assertEquals(listOf(0L, 2L), evidence.references.map { it.position })
+        assertTrue(evidence.text.length <= MAX_ASSISTANT_CONTEXT)
+        assertTrue(evidence.text.contains("[2] Second"))
+        assertFalse(evidence.text.contains("future"))
+        assertEquals(listOf(2, 1), citedAssistantReferences("[2] [999] [1] [2] [0] [01]", evidence.references.size))
+    }
+
+    @Test
+    fun notebookIncrementalZipUsesStableTopicLinksAndListsRemovedNotesWithoutCopyingUnchanged() {
+        val sampleBook = book("book-1", "测试笔记本")
+        val rows = (1L..2L).map { id ->
+            Clipping(sampleBook, BookmarkEntity(id = id, itemId = sampleBook.id, label = "Note $id",
+                position = id, note = "#topic"))
+        }
+        fun archive(rows: List<Clipping>, baseline: NotebookArchiveManifest? = null): Map<String, ByteArray> {
+            val out = ByteArrayOutputStream()
+            writeNotebookZip(out, rows, previous = baseline) { null }
+            return buildMap {
+                ZipInputStream(ByteArrayInputStream(out.toByteArray())).use { zip ->
+                    while (true) {
+                        val entry = zip.nextEntry ?: break
+                        put(entry.name, zip.readBytes())
+                        zip.closeEntry()
+                    }
+                }
+            }
+        }
+        val initial = archive(rows)
+        val previous = readNotebookManifest(ByteArrayInputStream(initial.getValue(NotebookManifestName)))
+        assertTrue(previous.compatibleWith(notebookScope(null, null, "")))
+        assertFalse(previous.compatibleWith(notebookScope(null, "other", "")))
+        assertFalse(previous.copy(files = mapOf("../external.md" to "a".repeat(64))).compatibleWith(previous.scope))
+        assertEquals(setOf(NotebookManifestName), archive(rows, previous).keys)
+        val topics = initial.filterKeys { it.startsWith("topics/") }
+        assertEquals(2, topics.size)
+        assertEquals(setOf("# 小说", "# topic"), topics.values.map { it.toString(Charsets.UTF_8).lineSequence().first() }.toSet())
+        assertTrue(topics.values.all { it.toString(Charsets.UTF_8).contains("[[notes/") })
+        val delta = archive(rows.takeLast(1), previous)
+        assertTrue(delta.keys.containsAll(topics.keys))
+        assertFalse(delta.keys.any { it.startsWith("notes/") })
+        val manifest = readNotebookManifest(ByteArrayInputStream(delta.getValue(NotebookManifestName)))
+        assertEquals(listOf(previous.files.keys.single { it.startsWith("notes/") && it.endsWith("-1.md") }), manifest.removed)
     }
 
     @Test

@@ -1,0 +1,196 @@
+name: MyReader branch preview
+
+on:
+  push:
+    branches:
+      - reader-continuity-5x
+
+permissions:
+  contents: read
+
+concurrency:
+  group: myreader-preview-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+      publish: ${{ steps.source.outputs.publish }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: source
+        name: Check candidate version without creating a tag
+        shell: bash
+        env:
+          PREVIOUS_SHA: ${{ github.event.before }}
+        run: |
+          [[ "$GITHUB_REF" == "refs/heads/reader-continuity-5x" ]]
+          version="$(sed -nE 's/^[[:space:]]*versionName = if \(previewBuild\) "([^"]+)".*/\1/p' app/build.gradle.kts | tr -d '\r')"
+          [[ "$version" =~ ^5\.[0-9]+\.[0-9]+-preview\.[0-9]+$ ]]
+          [[ -f "docs/releases/v$version.md" ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          publish=false
+          if [[ "$PREVIOUS_SHA" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$PREVIOUS_SHA^{commit}" &&
+             git diff --name-only "$PREVIOUS_SHA" HEAD -- "docs/releases/v$version.md" | grep -Fx "docs/releases/v$version.md" &&
+             ! git show-ref --verify --quiet "refs/tags/v$version"; then
+            publish=true
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+  android:
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      app_signer_sha256: ${{ steps.apk.outputs.app_signer_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@748248ddd2a24f49513d8f472f81c3a07d4d50e1 # v4.4.4
+        with:
+          gradle-version: '8.9'
+          cache-read-only: false
+          gradle-home-cache-includes: caches/modules-2
+      - name: Check preinstalled Android SDK
+        shell: bash
+        run: |
+          test -s "$ANDROID_HOME/platforms/android-35/android.jar"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/aapt"
+      - name: Unit tests and R8 preview build
+        shell: bash
+        run: gradle --no-daemon --stacktrace -PmyreaderPreview=true testDebugUnitTest lintDebug assembleRelease
+      - id: apk
+        name: Validate APK identity and signing
+        shell: bash
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          sdk="$ANDROID_HOME/build-tools/35.0.0"
+          apk=app/build/outputs/apk/release/app-release.apk
+          "$sdk/apksigner" verify --print-certs "$apk" | tee apk-signing.txt
+          app_signer_sha256="$(python qa/preview_release_notes.py cert apk-signing.txt)"
+          printf 'app_signer_sha256=%s\n' "$app_signer_sha256" >> "$GITHUB_OUTPUT"
+          "$sdk/aapt" dump badging "$apk" > apk-badging.txt
+          grep -F "package: name='com.myreader.preview'" apk-badging.txt
+          grep -F "versionName='$VERSION'" apk-badging.txt
+          mkdir -p release
+          cp "$apk" "release/MyReader-$VERSION-Android.apk"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android
+          path: release/*.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    needs: source
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: '1'
+      # The workstation exercises real WinRT PDF rendering; use a deterministic
+      # fixture to check the same fallback contract on hosted Windows.
+      MYREADER_TEST_NATIVE_PDF: '0'
+      VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+      - name: Install Windows build dependencies
+        run: |
+          python -m pip install -r pc-companion/requirements.txt
+          python -m pip install Pillow==13.0.0 PyInstaller==6.22.3 pywebview==6.2.1 playwright==1.65.3
+      - name: Python, JavaScript, Edge and embedded EXE checks
+        run: |
+          python -m unittest discover -s pc-companion -p "test_*.py" -q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check pc-companion/static/app.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check pc-companion/static/readers.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python pc-companion/verify_desktop_ui.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python pc-companion/build_windows_exe.py --preview
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python qa/smoke_preview_exe.py pc-companion/dist/MyReaderDesktopPreview.exe "${env:VERSION}-pc"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path release | Out-Null
+          Copy-Item pc-companion/dist/MyReaderDesktopPreview.exe "release/MyReader-${env:VERSION}-Windows.exe"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows
+          path: release/*.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: [source, android, windows]
+    if: needs.source.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: release
+          merge-multiple: true
+      - name: Verify exact assets and publish non-latest preview
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.source.outputs.version }}
+          APP_SIGNER_SHA256: ${{ needs.android.outputs.app_signer_sha256 }}
+        run: |
+          (
+            cd release
+            test -s "MyReader-$VERSION-Android.apk"
+            test -s "MyReader-$VERSION-Windows.exe"
+            sha256sum "MyReader-$VERSION-Android.apk" "MyReader-$VERSION-Windows.exe" > SHA256SUMS.txt
+            sha256sum --check SHA256SUMS.txt
+          )
+          tag="v$VERSION"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag"; then
+            echo "::error::Tag $tag already exists; will not move or replace it"
+            exit 1
+          else
+            [[ "$?" == 2 ]]
+          fi
+          python qa/preview_release_notes.py notes "docs/releases/$tag.md" "$APP_SIGNER_SHA256" preview-release-notes.md
+          gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --latest=false \
+            --title "MyReader $VERSION" --notes-file preview-release-notes.md \
+            "release/MyReader-$VERSION-Android.apk" "release/MyReader-$VERSION-Windows.exe" "release/SHA256SUMS.txt"
+          gh release view "$tag" --json isDraft,isPrerelease,targetCommitish,assets > release-draft.json
+          python - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          draft = json.loads(Path("release-draft.json").read_text())
+          assert draft["isDraft"] and draft["isPrerelease"] and draft["targetCommitish"] == os.environ["GITHUB_SHA"]
+          expected = dict((name, "sha256:" + sha) for sha, name in
+                          (line.split() for line in Path("release/SHA256SUMS.txt").read_text().splitlines()))
+          actual = {asset["name"]: asset for asset in draft["assets"]}
+          name = "SHA256SUMS.txt"
+          expected[name] = "sha256:" + hashlib.sha256(Path("release", name).read_bytes()).hexdigest()
+          assert set(actual) == set(expected)
+          for name, sha in expected.items():
+              assert actual[name]["digest"] == sha and actual[name]["size"] == Path("release", name).stat().st_size
+          PY
+          gh release edit "$tag" --draft=false --prerelease --latest=false
+          gh release view "$tag" --json isDraft,isPrerelease,tagName,url,assets

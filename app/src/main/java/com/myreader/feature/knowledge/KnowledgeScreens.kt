@@ -17,6 +17,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
@@ -51,7 +52,10 @@ internal fun ReadingAssistantDialog(
     title: String,
     actions: List<AssistantAction>,
     onDismiss: () -> Unit,
-    evidence: suspend (AssistantAction, String) -> String
+    onOpenReference: ((AssistantReference) -> Unit)? = null,
+    scopeDescription: String? = null,
+    verifyPrepared: suspend (AssistantEvidence) -> Boolean = { true },
+    evidence: suspend (AssistantAction, String, Boolean) -> AssistantEvidence
 ) {
     val context = LocalContext.current
     val assistant = remember(context) { ReadingAssistant(context) }
@@ -64,6 +68,15 @@ internal fun ReadingAssistantDialog(
     var answer by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var includeUnread by remember { mutableStateOf(false) }
+    var previewShown by remember { mutableStateOf(false) }
+    var prepared by remember { mutableStateOf<AssistantEvidence?>(null) }
+    fun resetEvidence() {
+        prepared = null
+        previewShown = false
+        answer = ""
+        error = ""
+    }
     LaunchedEffect(configuring) {
         if (!configuring) {
             try {
@@ -94,8 +107,8 @@ internal fun ReadingAssistantDialog(
                             actions.forEach { choice ->
                                 DropdownMenuItem(text = { Text(choice.label) }, onClick = {
                                     action = choice
-                                    answer = ""
-                                    error = ""
+                                    includeUnread = false
+                                    resetEvidence()
                                     options = false
                                 })
                             }
@@ -106,35 +119,81 @@ internal fun ReadingAssistantDialog(
                 if (useInput) {
                     OutlinedTextField(
                         value = input,
-                        onValueChange = { input = it.take(4000) },
+                        onValueChange = {
+                            input = it.take(if (action == AssistantAction.NOTES) 1000 else 4000)
+                            resetEvidence()
+                        },
                         enabled = !busy,
                         label = { Text(if (action == AssistantAction.NOTES) "关于笔记的问题" else "粘贴或输入划选的原文") },
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
-                if (action == AssistantAction.RECAP) Text("只发送当前位置之前的内容。")
-                if (action in setOf(AssistantAction.BOOK, AssistantAction.CHARACTERS)) {
-                    Text("可能包含未读情节。")
+                val scoped = action in setOf(AssistantAction.CHAPTER, AssistantAction.BOOK, AssistantAction.CHARACTERS)
+                if (action == AssistantAction.RECAP || scoped) Text("默认只查当前位置之前或已翻过的内容，不发送后续。")
+                if (scoped) Row {
+                    Checkbox(checked = includeUnread, enabled = !busy, onCheckedChange = {
+                        includeUnread = it
+                        resetEvidence()
+                    })
+                    Text("允许查看完整范围（可能剧透）", style = MaterialTheme.typography.bodySmall)
                 }
+                if (scopeDescription != null) Text(scopeDescription, style = MaterialTheme.typography.bodySmall)
                 val destination = settings?.endpoint.orEmpty()
+                val model = settings?.model.orEmpty()
                 Text(
                     if (destination.isBlank()) "使用前请配置 API 地址和模型。"
-                    else "发送时会将本次资料交给 ${assistantUrl(destination).host}。",
+                    else "发送目标：${assistantUrl(destination).host} / $model",
                     style = MaterialTheme.typography.bodySmall
                 )
                 if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
-                if (answer.isNotBlank()) SelectionContainer { Text(answer) }
+                val reviewed = prepared
+                if (reviewed != null) {
+                    TextButton(enabled = !busy, onClick = { previewShown = !previewShown }) {
+                        Text(if (previewShown) "收起发送资料预览" else "查看本次发送资料")
+                    }
+                    if (previewShown) SelectionContainer { Text(reviewed.text) }
+                }
+                if (answer.isNotBlank()) {
+                    SelectionContainer { Text(answer) }
+                    val citations = citedAssistantReferences(answer, reviewed?.references?.size ?: 0)
+                    if (reviewed != null && reviewed.references.isNotEmpty()) {
+                        Text(if (citations.isEmpty()) "回答没有有效引用；以下为提供的资料" else "模型引用的资料（不代表已证实）")
+                        for (number in citations.ifEmpty { reviewed.references.indices.map { it + 1 } }) {
+                            val reference = reviewed.references[number - 1]
+                            if (onOpenReference != null) TextButton(onClick = { onOpenReference(reference) }) {
+                                Text("[$number] ${reference.label}")
+                            } else Text("[$number] ${reference.label}")
+                        }
+                    }
+                }
                 Button(
-                    enabled = !busy && destination.isNotBlank() && (!useInput || input.isNotBlank()),
+                    enabled = !busy && (reviewed == null || destination.isNotBlank()) && (!useInput || input.isNotBlank()),
                     onClick = {
                         busy = true
                         answer = ""
                         error = ""
+                        val question = if (action == AssistantAction.NOTES) input.trim() else ""
                         scope.launch {
                             try {
-                                val source = evidence(action, input.trim())
-                                if (source.isBlank()) error = "没有符合条件的阅读内容或笔记"
-                                else answer = assistant.answer(action, input.trim(), source)
+                                if (reviewed == null) {
+                                    val source = evidence(action, input.trim(), includeUnread && scoped)
+                                    if (source.text.isBlank()) error = "此范围没有可用资料"
+                                    else {
+                                        prepared = source
+                                        previewShown = true
+                                    }
+                                } else {
+                                    if (!verifyPrepared(reviewed)) {
+                                        prepared = null
+                                        previewShown = false
+                                        error = "有笔记不再可用，请重新预览资料"
+                                    } else {
+                                        answer = assistant.answer(action, question, reviewed.text,
+                                            cite = reviewed.references.isNotEmpty(), expectedEndpoint = destination,
+                                            expectedModel = model)
+                                        previewShown = false
+                                    }
+                                }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (problem: Exception) {
@@ -144,10 +203,10 @@ internal fun ReadingAssistantDialog(
                             }
                         }
                     }
-                ) { Text(if (busy) "正在生成…" else "发送") }
+                ) { Text(if (busy) "处理中…" else if (reviewed == null) "预览发送资料（仅本机）" else "发送预览中的资料") }
             }
         },
-        dismissButton = { TextButton(enabled = !busy, onClick = { configuring = true }) { Text("配置 API") } },
+        dismissButton = { TextButton(enabled = !busy, onClick = { resetEvidence(); configuring = true }) { Text("配置 API") } },
         confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } }
     )
 }
@@ -209,7 +268,11 @@ private fun AssistantSettingsDialog(
 }
 
 @Composable
-internal fun NotebookScreen(database: MyReaderDatabase, onBack: () -> Unit) {
+internal fun NotebookScreen(
+    database: MyReaderDatabase,
+    onOpenSource: (Clipping) -> Unit,
+    onBack: () -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val books by remember(database) { database.libraryDao().observePublicItems().catch { emit(emptyList()) } }
@@ -224,19 +287,24 @@ internal fun NotebookScreen(database: MyReaderDatabase, onBack: () -> Unit) {
     var editing by remember { mutableStateOf<Clipping?>(null) }
     var asking by remember { mutableStateOf(false) }
     var exportRows by remember { mutableStateOf(emptyList<Clipping>()) }
+    var selectedScope by remember { mutableStateOf(notebookScope(null, null, "")) }
+    var previousExport by remember { mutableStateOf<NotebookArchiveManifest?>(null) }
     val shown = remember(all, query, bookId, tag) { filterClippings(all, query, bookId, tag) }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri: Uri? ->
         val rows = exportRows
+        val baseline = previousExport
+        val archiveScope = selectedScope
         exportRows = emptyList()
-        if (uri != null && rows.isNotEmpty()) {
+        previousExport = null
+        if (uri != null && (rows.isNotEmpty() || baseline != null)) {
             scope.launch {
                 status = try {
                     withContext(Dispatchers.IO) {
                         val output = context.contentResolver.openOutputStream(uri)
                             ?: throw IOException("Unable to open document")
-                        writeNotebookZip(output, rows) { clippingFrame(context, it) }
+                        writeNotebookZip(output, rows, archiveScope, baseline) { clippingFrame(context, it) }
                     }
-                    "已导出 ${rows.size} 条笔记"
+                    if (baseline == null) "已导出 ${rows.size} 条笔记" else "已导出增量；删除清单仅供参考"
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
@@ -244,6 +312,27 @@ internal fun NotebookScreen(database: MyReaderDatabase, onBack: () -> Unit) {
                 }
             }
         }
+    }
+    val readBaseline = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) {
+            val archiveScope = selectedScope
+            scope.launch {
+                try {
+                    val baseline = withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.use(::readNotebookManifest)
+                    }
+                    require(baseline != null && baseline.compatibleWith(archiveScope))
+                    previousExport = baseline
+                    export.launch("MyReader-Notes-Incremental.zip")
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    previousExport = null
+                    exportRows = emptyList()
+                    status = "请选择同一筛选范围的 Android manifest.json"
+                }
+            }
+        } else exportRows = emptyList()
     }
     Scaffold { inner ->
         Column(
@@ -253,7 +342,9 @@ internal fun NotebookScreen(database: MyReaderDatabase, onBack: () -> Unit) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = onBack) { Text("返回") }
                 Text("笔记中心", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-                TextButton(onClick = { asking = true }) { Text("跨书问答") }
+                TextButton(onClick = { asking = true }) {
+                    Text(if (bookId != null || tag != null || query.isNotBlank()) "问筛选笔记" else "跨书问答")
+                }
             }
             OutlinedTextField(
                 query, { query = it }, label = { Text("搜索书名、原文、批注或标签") },
@@ -269,10 +360,20 @@ internal fun NotebookScreen(database: MyReaderDatabase, onBack: () -> Unit) {
                 }
                 NotebookFilter(bookOptions, bookId, "全部书籍", Modifier.weight(1f)) { bookId = it }
                 NotebookFilter(tagOptions, tag, "全部标签", Modifier.weight(1f)) { tag = it }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(enabled = shown.isNotEmpty(), onClick = {
                     exportRows = shown
+                    selectedScope = notebookScope(bookId, tag, query)
+                    previousExport = null
                     export.launch("MyReader-Notes.zip")
                 }) { Text("导出 Markdown") }
+                TextButton(onClick = {
+                    exportRows = shown
+                    selectedScope = notebookScope(bookId, tag, query)
+                    previousExport = null
+                    readBaseline.launch(arrayOf("application/json", "text/plain"))
+                }) { Text("增量导出") }
             }
             if (status.isNotBlank()) Text(status)
             if (shown.isEmpty()) Text("没有符合条件的笔记")
@@ -284,7 +385,21 @@ internal fun NotebookScreen(database: MyReaderDatabase, onBack: () -> Unit) {
                             Text("${row.book.title} · ${row.location}", style = MaterialTheme.typography.labelMedium)
                             if (row.excerpt.isNotBlank()) Text(row.excerpt, maxLines = 4)
                             if (row.mark.note.isNotBlank()) Text(row.mark.note, maxLines = 4)
-                            if (row.tags.isNotEmpty()) Text(row.tags.joinToString("  ") { "#$it" })
+                            if (row.tags.isNotEmpty()) {
+                                var choosingTopic by remember(row.mark.id) { mutableStateOf(false) }
+                                TextButton(onClick = { choosingTopic = true }) {
+                                    Text(row.tags.joinToString("  ") { "#$it" }, maxLines = 1)
+                                }
+                                DropdownMenu(expanded = choosingTopic, onDismissRequest = { choosingTopic = false }) {
+                                    row.tags.forEach { topic ->
+                                        DropdownMenuItem(text = { Text("#$topic") }, onClick = {
+                                            tag = topic
+                                            choosingTopic = false
+                                        })
+                                    }
+                                }
+                            }
+                            TextButton(onClick = { onOpenSource(row) }) { Text("回到原文") }
                             val frame = remember(row) { clippingFrame(context, row) }
                             if (frame != null) {
                                 AsyncImage(frame, "视频截图", modifier = Modifier.fillMaxWidth().heightIn(max = 170.dp))
@@ -321,8 +436,25 @@ internal fun NotebookScreen(database: MyReaderDatabase, onBack: () -> Unit) {
         )
     }
     if (asking) {
-        ReadingAssistantDialog("个人笔记问答", listOf(AssistantAction.NOTES), { asking = false }) { _, question ->
-            withContext(Dispatchers.Default) { noteEvidence(all, question) }
+        val filtered = bookId != null || tag != null || query.isNotBlank()
+        ReadingAssistantDialog(
+            "个人笔记问答", listOf(AssistantAction.NOTES), { asking = false },
+            onOpenReference = { reference ->
+                reference.note?.let {
+                    asking = false
+                    onOpenSource(it)
+                }
+            },
+            scopeDescription = if (filtered) "仅使用当前筛选的公开笔记。" else "使用本机公开笔记；不会发送截图或私密内容。",
+            verifyPrepared = { reviewed ->
+                withContext(Dispatchers.IO) {
+                    reviewed.references.mapNotNull { it.note?.book?.id }.distinct().all { book ->
+                        database.libraryDao().getById(book)?.isPrivate == false
+                    }
+                }
+            }
+        ) { _, question, _ ->
+            withContext(Dispatchers.Default) { prepareAssistantEvidence(noteReferences(shown, question)) }
         }
     }
 }
