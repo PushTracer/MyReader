@@ -37,8 +37,6 @@ export function mountVideoControls(shell, video, ctx, timeline) {
   const head = document.createElement('div');
   head.className = 'player-fullscreen-title';
   head.textContent = timeline.title;
-  head.setAttribute('data-reader-title','');
-  head.removeAttribute('data-reader-title');
   head.setAttribute('data-user-content','');
   shell.appendChild(head);
   const get = id => root.querySelector('#' + id);

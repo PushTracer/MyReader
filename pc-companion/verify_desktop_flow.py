@@ -29,10 +29,10 @@ def check(base, index):
         find = page.locator
         page.get_by_role("button", name="载入测试样例", exact=True).click()
         expect(find("#folder-filter")).to_have_value("测试样例")
-        expect(find('[data-item-action="open"]')).to_have_count(5)
+        expect(find('#tab-bookshelf [data-item-id]')).to_have_count(5)
 
         def open_book(name):
-            page.get_by_role("button", name="打开：" + name, exact=False).click()
+            page.get_by_role("button", name="打开：" + name, exact=False).first.click()
 
         def library():
             find('#document-tabs [data-reader-action="library"]').click()
@@ -117,7 +117,7 @@ def check(base, index):
         page.wait_for_function("async () => (await (await fetch('/api/settings')).json()).uiLanguage === 'en'")
         page.reload(wait_until="domcontentloaded")
         expect(find("html")).to_have_attribute("lang","en")
-        link = page.get_by_role("button", name="Open: 沿着河流去散步（小说）", exact=True)
+        link = page.get_by_role("button", name="Open: 沿着河流去散步（小说）", exact=True).first
         link.click()
         expect(find('#document-tabs [aria-current="page"]')).to_have_text("沿着河流去散步（小说）")
         expect(find("#txt-toc-toggle")).to_contain_text("Contents")

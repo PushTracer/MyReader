@@ -2034,7 +2034,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       ${!peer && !batch.active && state.info?.previewDemoAvailable ? `
         <div class="shelf-demo-preview">
           <div><strong>内置离线样例</strong><span>含 48 页高清 PDF 漫画</span></div>
-          <button type="button" class="btn sm" data-shelf-action="load-demo" ${demoLoading ? 'disabled' : ''}>${demoLoading ? '载入中…' : '载入测试样例'}}</button>
+          <button type="button" class="btn sm" data-shelf-action="load-demo" ${demoLoading ? 'disabled' : ''}>${demoLoading ? '载入中…' : '载入测试样例'}</button>
         </div>` : ''}
       <div class="shelf-filter">
         <div class="format-filters" role="group" aria-label="文件格式">
