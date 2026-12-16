@@ -149,7 +149,7 @@ from pc_companion import demo_pack
 from pc_companion.profile import PREVIEW_BUILD
 
 
-PC_VERSION = "5.5.2-preview.1-pc" if PREVIEW_BUILD else "5.5.1-pc"
+PC_VERSION = "5.5.3-preview.1-pc" if PREVIEW_BUILD else "5.5.1-pc"
 STATIC_DIR = (Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static").resolve()
 
 
@@ -1855,16 +1855,32 @@ class PcLibraryIndex(NotesMixin):
 
     def settings(self, update=None):
         with self._lock:
+            language_path = self.config_file.with_name("desktop-ui-language.json")
             if update is not None:
                 if "hideCovers" in update and type(update["hideCovers"]) is not bool:
                     raise ValueError("hideCovers must be true or false")
+                if "uiLanguage" in update and update["uiLanguage"] not in ("zh-CN", "en"):
+                    raise ValueError("uiLanguage must be zh-CN or en")
                 if "videoSpeed" in update and not self._valid_video_speed(update["videoSpeed"]):
                     raise ValueError("videoSpeed must be a number from 0.5 to 3.0")
-                preferences = {key: value for key, value in update.items() if key not in self.NOVEL_SOURCES_SEED_KEYS}
-                with self._store.transaction():
-                    self._store.set_settings(preferences)
+                preferences = {key: value for key, value in update.items()
+                               if key not in self.NOVEL_SOURCES_SEED_KEYS and key != "uiLanguage"}
+                if preferences:
+                    with self._store.transaction():
+                        self._store.set_settings(preferences)
+                # Interface language belongs to the application profile, not to a particular book library.
+                if "uiLanguage" in update:
+                    language_path.parent.mkdir(parents=True, exist_ok=True)
+                    atomic_json(language_path, {"language": update["uiLanguage"]})
             settings = {key: value for key, value in self._store.settings().items() if key not in self.NOVEL_SOURCES_SEED_KEYS}
             settings["hideCovers"] = settings.get("hideCovers") is True
+            try:
+                if language_path.stat().st_size <= 1024:
+                    saved = json.loads(language_path.read_text(encoding="utf-8"))
+                    if isinstance(saved, dict) and saved.get("language") in ("zh-CN", "en"):
+                        settings["uiLanguage"] = saved["language"]
+            except (OSError, ValueError):
+                pass
             if not self._valid_video_speed(settings.get("videoSpeed")):
                 settings["videoSpeed"] = 1.0
             return settings

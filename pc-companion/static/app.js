@@ -1,4 +1,5 @@
 import { readers } from './readers.js';
+import { initUiLanguage, setUiLanguage, currentUiLanguage, uiText } from './modules/ui_language.mjs';
 import { openAssistantSettings } from './modules/assistant.mjs';
 import { ICONS, icon } from './modules/icons.mjs';
 import { openNotesCenter } from './modules/notes.mjs';
@@ -63,6 +64,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       fontScale: 1.0,
       hideCovers: false,
       videoSpeed: 1.0,
+      uiLanguage: 'zh-CN',
       reader: {}
     },
     tasks: [],
@@ -195,8 +197,32 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       activeFxMode = mode;
       restartFxCanvas(mode);
     }
+    setUiLanguage(s.uiLanguage);
+    syncNativePresentation();
     if (fontChanged) shelfWindow?.measure();
   }
+
+  let nativePresentationKey = '';
+  function syncNativePresentation() {
+    const bridge = window.pywebview?.api;
+    if (!bridge?.set_presentation) return;
+    const theme = getComputedStyle(document.documentElement);
+    const args = [
+      currentUiLanguage(),
+      theme.colorScheme.includes('dark'),
+      theme.getPropertyValue('--bg').trim(),
+      theme.getPropertyValue('--text').trim()
+    ];
+    const key = JSON.stringify(args);
+    if (key === nativePresentationKey) return;
+    nativePresentationKey = key;
+    Promise.resolve(bridge.set_presentation(...args)).catch(() => { nativePresentationKey = ''; });
+  }
+  window.addEventListener('pywebviewready', syncNativePresentation);
+  matchMedia('(forced-colors: active)').addEventListener('change', () => {
+    nativePresentationKey = '';
+    syncNativePresentation();
+  });
 
   function restartFxCanvas(mode) {
     stopFxCanvas();
@@ -393,16 +419,25 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     const strip = $('#document-tabs');
     strip.classList.toggle('hidden', !documentTabs.size);
     strip.classList.toggle('document-tabs-active', activeDocument !== null);
+    const focused = document.activeElement?.closest?.('#document-tabs button');
+    const focusData = focused ? { ...focused.dataset } : null;
     strip.innerHTML = `
-      <button type="button" class="btn sm" data-reader-action="library">${icon('chevron-left', 15)} 书库</button>
-      ${[...documentTabs.values()].map((tab, i) => `<span class="document-tab">
-        <button type="button" class="btn sm" data-reader-index="${i}" aria-pressed="${tab === activeDocument}"
-          title="${esc(tab.item.title)}">${esc(tab.item.title)}</button>
-        <button type="button" class="btn sm icon-btn" data-reader-close="${i}" aria-label="关闭 ${esc(tab.item.title)}">
-          ${icon('x', 13)}</button>
-      </span>`).join('')}
-      <button type="button" class="btn sm icon-btn" data-reader-action="open" aria-label="打开文件" title="打开文件${desktopShortcuts.open ? ' (' + esc(desktopShortcuts.open) + ')' : ''}">
+      <button type="button" class="document-library" data-reader-action="library" aria-label="返回书库">${icon('chevron-left', 15)}<span>书库</span></button>
+      <div class="document-tab-list">${[...documentTabs.values()].map((tab, i) => `<span class="document-tab ${tab === activeDocument ? 'selected' : ''}">
+        <button type="button" class="document-tab-label" data-reader-index="${i}" aria-current="${tab === activeDocument ? 'page' : 'false'}"
+          dir="auto" title="${esc(tab.item.title)}">${esc(tab.item.title)}</button>
+        <button type="button" class="document-tab-close" data-reader-close="${i}" aria-label="${esc(uiText('关闭'))} ${esc(tab.item.title)}">
+          ${icon('x', 14)}</button>
+      </span>`).join('')}</div>
+      <button type="button" class="document-open" data-reader-action="open" aria-label="打开文件" title="${esc(uiText('打开文件'))}${desktopShortcuts.open ? ' (' + esc(desktopShortcuts.open) + ')' : ''}">
         ${icon('plus', 16)}</button>`;
+    if (focusData) {
+      const control = [...strip.querySelectorAll('button')].find(el => Object.entries(focusData)
+        .every(([key, value]) => el.dataset[key] === value));
+      (control || strip.querySelector('[data-reader-action="library"]'))?.focus({ preventScroll: true });
+    }
+    const current = strip.querySelector('[aria-current="page"]');
+    current?.closest('.document-tab')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 
   function switchDocument(tab) {
@@ -517,7 +552,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     const overlay = tab ? document.createElement('div') : shell;
     if (tab) {
       overlay.className = 'overlay document-reader';
-      shell.replaceChildren(overlay);
+      shell.replaceChildren($('#document-tabs'), overlay);
       shell.classList.remove('hidden');
       shell.classList.add('has-document-tabs');
       tab.keep = false;
@@ -535,6 +570,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     const ctx = readerContext(item, progressSaved => {
       if (tab) {
         overlay.remove();
+        $('#document-tabs-home').after($('#document-tabs'));
         shell.classList.add('hidden');
         shell.classList.remove('has-document-tabs');
         tab.saved = progressSaved;
@@ -602,7 +638,8 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     }
     if (tab) tab.close = () => ctx.closeReader();
     background.forEach(el => { el.inert = true; });
-    ctx.overlay.querySelector('button')?.focus({ preventScroll: true });
+    const first = tab ? $('#document-tabs [aria-current="page"]') : ctx.overlay.querySelector('button');
+    first?.focus({ preventScroll: true });
   }
 
   let remoteRequest = 0;
@@ -1440,12 +1477,39 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
 
   function openDesktopSettings() {
     openModal('设置', `<div class="modal-action-stack">
+      <label class="language-setting" for="ui-language"><span>界面语言</span>
+        <select id="ui-language" class="select-input" aria-label="界面语言">
+          <option value="zh-CN" ${currentUiLanguage() === 'zh-CN' ? 'selected' : ''}>简体中文</option>
+          <option value="en" ${currentUiLanguage() === 'en' ? 'selected' : ''}>English</option>
+        </select>
+      </label>
       <button class="btn" data-desktop-setting="workspace">${icon('list')} 快捷键与阅读工作区</button>
       <button class="btn" data-desktop-setting="skin">${icon('palette')} 皮肤与阅读设置</button>
       <button class="btn" data-desktop-setting="assistant">${icon('book')} 阅读助手</button>
       <button class="btn" data-desktop-setting="sync">${icon('sliders')} 局域网同步</button>
       <button class="btn" data-desktop-setting="storage">${icon('folder')} 仓库位置</button>
     </div>`, card => {
+      card.querySelector('#ui-language').onchange = async event => {
+        const select = event.currentTarget;
+        const previous = state.settings.uiLanguage;
+        select.disabled = true;
+        const next = select.value;
+        state.settings.uiLanguage = next;
+        applySettingsToDom();
+        renderDocumentTabs();
+        try {
+          await api('/api/settings', { method: 'POST', body: JSON.stringify({ uiLanguage: next }) });
+          toast('已保存设置');
+        } catch {
+          state.settings.uiLanguage = previous;
+          select.value = currentUiLanguage() === 'en' && previous !== 'en' ? 'zh-CN' : previous;
+          applySettingsToDom();
+          renderDocumentTabs();
+          toast('未能保存界面语言');
+        } finally {
+          select.disabled = false;
+        }
+      };
       const actions = { skin: openSkinStudioModal, workspace: openReaderWorkspaceSettings,
         assistant: () => openAssistantSettings({ api, openModal, toast }), sync: openLanSyncSettings, storage: openStorageLocation };
       card.querySelectorAll('[data-desktop-setting]').forEach(button => {
@@ -5742,6 +5806,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   }
 
   async function init() {
+    initUiLanguage();
     document.querySelectorAll('[data-icon]').forEach(el => el.insertAdjacentHTML('afterbegin', icon(el.dataset.icon)));
     document.querySelectorAll('.nav-btn').forEach(btn => {
       btn.onclick = () => switchTab(btn.dataset.tab);
@@ -5779,6 +5844,8 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       else syncPeer(peer);
     };
     $('#btn-workspace-more').onclick = openWorkspaceMenu;
+    $('#btn-desktop-settings').onclick = openDesktopSettings;
+    window.myreaderOpenDesktopSettings = openDesktopSettings;
     $('#workspace-back').onclick = navigateBack;
     fileInput.onchange = () => { uploadFiles(fileInput.files); fileInput.value = ''; };
 
@@ -5852,7 +5919,11 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
         },
         refresh: () => refreshWorkspace().catch(err => toast(err.message)),
         settings: openDesktopSettings,
-        fullscreen: () => window.pywebview.api.toggle_fullscreen()
+        fullscreen: () => {
+          const control = $('#video-fullscreen');
+          if (control) control.click();
+          else window.pywebview.api.toggle_fullscreen();
+        }
       };
       const action = shortcuts[shortcutAction(e, desktopShortcuts)];
       if (typeof action === 'function') {
@@ -5882,6 +5953,14 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           }
         }
         return;
+      }
+      if (!$('#reader-overlay').classList.contains('hidden') && e.key === 'Tab') {
+        const targets = [...$('#reader-overlay').querySelectorAll('button, input, select, textarea, a[href], [tabindex="0"]')]
+          .filter(el => !el.disabled && el.getClientRects().length);
+        const first = targets[0], last = targets.at(-1);
+        if ((e.shiftKey && document.activeElement === first) || (!e.shiftKey && document.activeElement === last)) {
+          e.preventDefault(); (e.shiftKey ? last : first)?.focus();
+        }
       }
       if ($('#online-reader').open || !$('#reader-overlay').classList.contains('hidden')) return;
       if (e.key === 'Escape' && !e.isComposing && !e.defaultPrevented) {

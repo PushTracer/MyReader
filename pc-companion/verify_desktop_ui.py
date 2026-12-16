@@ -564,3 +564,5 @@ def main(check=check_ui):
 
 if __name__ == "__main__":
     main()
+    from verify_desktop_flow import main as verify_desktop_flow
+    verify_desktop_flow()

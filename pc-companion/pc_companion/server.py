@@ -190,13 +190,14 @@ def start_udp_beacon(index: PcLibraryIndex, port: int, stop_event: threading.Eve
 
 
 class EmbeddedServerHandle:
-    def __init__(self, port, index=None, cleanup=None, *, enable_beacon=False):
+    def __init__(self, port, index=None, cleanup=None, *, enable_beacon=False, allow_lan=False):
         self.port = port
         self.url = f"http://127.0.0.1:{port}"
         self.index = index  # An attached server owns its own index and lifecycle.
         self._cleanup = cleanup
         self._lock = threading.Lock()
         self._enable_beacon = enable_beacon
+        self.allow_lan = bool(allow_lan)
 
     def set_sharing_paused(self, paused):
         with self._lock:
@@ -284,7 +285,8 @@ def start_embedded_server(storage_dirs=None, port=DEFAULT_HTTP_PORT, device_name
             index.start_peer_handshakes(bound_port)
             index.start_lan_sync()
         index.start_subscriptions()
-        return EmbeddedServerHandle(bound_port, index, cleanup.pop_all(), enable_beacon=enable_beacon)
+        return EmbeddedServerHandle(bound_port, index, cleanup.pop_all(), enable_beacon=enable_beacon,
+                                    allow_lan=not local_only)
 
 
 def reveal_file(path):
