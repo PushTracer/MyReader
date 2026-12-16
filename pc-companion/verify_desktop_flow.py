@@ -118,7 +118,7 @@ def check(base, index):
         page.mouse.move(600, 380)
         full_bounds = video.bounding_box()
         expect(stage).to_have_class(re.compile("player-idle"), timeout=6000)
-        assert find(".player-controls").evaluate("e => getComputedStyle(e).opacity === '0'")
+        expect(find(".player-controls")).to_have_css("opacity", "0", timeout=4000)
         expect(find(".player-caption")).to_contain_text("Only the wind and water remain.")
         page.screenshot(path=shots / "03-视频全屏.png")
         page.keyboard.press("h")
@@ -131,6 +131,7 @@ def check(base, index):
         page.mouse.move(600, 380)
         expect(stage).to_have_class(re.compile("player-idle"), timeout=6000)
         expect(find(".player-caption")).to_be_hidden()
+        expect(find(".player-controls")).to_have_css("opacity", "0", timeout=4000)
         page.screenshot(path=shots / "09-纯画面.png")
         # Keyboard exit fullscreen doesn't leave the player's workspace.
         page.keyboard.press("Escape")
