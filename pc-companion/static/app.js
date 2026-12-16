@@ -1881,6 +1881,36 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       .forEach(button => { button.disabled = batch.busy || !batch.ids.size; });
   }
 
+  let demoLoading = false;
+
+  async function loadBundledDemo() {
+    if (demoLoading || state.activeRepoKey !== 'local') return;
+    demoLoading = true;
+    renderBookshelf();
+    try {
+      const result = await api('/api/preview/demo', { method: 'POST', body: '{}' });
+      if (state.tab === 'bookshelf' && state.activeRepoKey === 'local') {
+        state.searchQuery = $('#global-search').value = '';
+        state.category = 'ALL';
+        state.smartShelf = 'all';
+        state.folderFilter = result.folder;
+        $('#tab-bookshelf').scrollTop = 0;
+      }
+      await refreshCatalog();
+      toast(result.preserved
+        ? '未覆盖已修改或同名的样例，可在测试样例文件夹查看'
+        : result.added ? '已载入 ' + result.added + ' 个离线样例' : '测试样例已在书库');
+    } catch (error) {
+      toast('未能载入测试样例：' + error.message);
+    } finally {
+      demoLoading = false;
+      if (state.tab === 'bookshelf') {
+        renderBookshelf();
+        document.querySelector('[data-shelf-action="load-demo"]')?.focus({ preventScroll: true });
+      }
+    }
+  }
+
   function renderBookshelf() {
     const host = $('#tab-bookshelf');
     if (host.inert) {
@@ -1937,6 +1967,11 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           </div>`;
 
     host.innerHTML = `
+      ${!peer && !batch.active && state.info?.previewDemoAvailable ? `
+        <div class="shelf-demo-preview">
+          <div><strong>内置离线样例</strong><span>含 48 页高清 PDF 漫画</span></div>
+          <button type="button" class="btn sm" data-shelf-action="load-demo" ${demoLoading ? 'disabled' : ''}>${demoLoading ? '载入中…' : '载入测试样例'}}</button>
+        </div>` : ''}
       <div class="shelf-filter">
         <div class="format-filters" role="group" aria-label="文件格式">
           ${CATEGORIES.map(([key, label]) => `<button type="button" class="format-filter" data-cat="${key}" aria-pressed="${state.category === key}">${label}</button>`).join('')}
@@ -2048,6 +2083,7 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
           if (handoff?.item && handoff.peer) openItem(handoff.item, null, null, handoff.peer);
           break;
         }
+        case 'load-demo': void loadBundledDemo(); break;
         case 'import': $('#file-upload-input').click(); break;
         case 'retry': loadActiveRemoteCatalog(peer); break;
         case 'reset':

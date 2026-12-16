@@ -15,8 +15,9 @@ def main():
         capture_output=True, encoding="utf-8", errors="replace", timeout=90, check=False,
     )
     print(result.stdout + result.stderr, end="")
-    if result.returncode != 0 or "DESKTOP_EXE_SMOKE_OK" not in result.stdout.splitlines():
-        raise SystemExit("Frozen MyReader smoke test failed")
+    expected = {"DESKTOP_EXE_SMOKE_OK", "DESKTOP_EMBEDDED_DEMO_OK"}
+    if result.returncode != 0 or not expected.issubset(result.stdout.splitlines()):
+        raise SystemExit("Frozen MyReader or embedded demo smoke test failed")
 
 
 if __name__ == "__main__":

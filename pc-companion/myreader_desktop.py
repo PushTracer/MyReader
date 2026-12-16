@@ -13,7 +13,7 @@ import sys
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, suppress
+from contextlib import ExitStack, closing, suppress
 from http.client import HTTPConnection
 from pathlib import Path
 
@@ -87,7 +87,16 @@ def run_smoke_test(storage_dirs=None):
     rule = '@XPath://p/text()@js: result.toUpperCase()'
     if _legado_rule(page, rule, time.monotonic() + 2) != ["READY"]:
         raise RuntimeError("The bundled Legado rule engine did not initialize")
-    with tempfile.TemporaryDirectory(prefix="myreader-smoke-") as temp_dir:
+    with tempfile.TemporaryDirectory(prefix="myreader-smoke-") as temp_dir, ExitStack() as restore:
+        verify_demo = PREVIEW_BUILD and not storage_dirs
+        if verify_demo:
+            old_appdata = os.environ.get("LOCALAPPDATA")
+            if old_appdata is None:
+                restore.callback(os.environ.pop, "LOCALAPPDATA", None)
+            else:
+                restore.callback(os.environ.__setitem__, "LOCALAPPDATA", old_appdata)
+            os.environ["LOCALAPPDATA"] = temp_dir
+            storage_dirs = [preview_profile_dir() / "Library"]
         server_handle = start_embedded_server(storage_dirs or [temp_dir], port=0, enable_beacon=False,
                                               config_file=Path(temp_dir) / "config.json", local_only=True)
         try:
@@ -112,6 +121,23 @@ def run_smoke_test(storage_dirs=None):
                         asset = "index.html" if path == "/" else "vault_sw.js" if path == "/vault-sw.js" else path.removeprefix("/static/")
                         if (path == "/" or path == "/vault-sw.js" or path.startswith("/static/")) and body != (STATIC_DIR / asset).read_bytes():
                             raise RuntimeError(f"Served content differs from the bundled {asset}")
+            if verify_demo:
+                # Drive the actual embedded server and assets, never a user's real profile.
+                origin = f"http://127.0.0.1:{server_handle.port}"
+                for added, existing in ((5, 0), (0, 5)):
+                    with closing(HTTPConnection("127.0.0.1", server_handle.port, timeout=12)) as connection:
+                        connection.request("POST", "/api/preview/demo", "{}",
+                                           {"Origin": origin, "Content-Type": "application/json"})
+                        with connection.getresponse() as response:
+                            result = json.loads(response.read())
+                            if response.status != 200 or result != {
+                                "added": added, "existing": existing, "preserved": 0, "folder": "测试样例"
+                            }:
+                                raise RuntimeError("Embedded preview sample install or duplicate protection failed")
+                entries = server_handle.index.catalog_dtos()
+                if {item["mediaType"] for item in entries} != {"VIDEO", "WORD", "TEXT", "COMIC", "PDF"}:
+                    raise RuntimeError("The embedded preview sample catalog is incomplete")
+                _write_cli("DESKTOP_EMBEDDED_DEMO_OK")
         finally:
             server_handle.stop()
     _write_cli(SMOKE_OK)

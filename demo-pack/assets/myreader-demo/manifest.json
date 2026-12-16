@@ -1,0 +1,45 @@
+{
+  "revision": 1,
+  "items": [
+    {
+      "id": "river-video",
+      "name": "01-river-motion.mp4",
+      "title": "河面航标（18 秒视频）",
+      "kind": "VIDEO",
+      "bytes": 250170,
+      "sha256": "f3c840a749b16eeefec14e382fef37d7aaaca10008ecd308e126ef1c744c5b35"
+    },
+    {
+      "id": "river-document",
+      "name": "02-river-log.docx",
+      "title": "河岸观察记录（Word 文档）",
+      "kind": "WORD",
+      "bytes": 37339,
+      "sha256": "c1405100de6a29b4a62af663851146387e04f67013b014efe896395392daf03e"
+    },
+    {
+      "id": "river-novel",
+      "name": "03-river-walk.txt",
+      "title": "沿着河流去散步（小说）",
+      "kind": "NOVEL",
+      "bytes": 27365,
+      "sha256": "a0605676d946f0b9fa0d725b10bbf806faede6f785956610f380aa6abcfbaee9"
+    },
+    {
+      "id": "river-comic",
+      "name": "04-river-comic.cbz",
+      "title": "漂流小札（6 页漫画）",
+      "kind": "COMIC",
+      "bytes": 576748,
+      "sha256": "15410dece4e91a2b5ae1a434d773986aa737207e52a71723ed76222f2f15f8eb"
+    },
+    {
+      "id": "river-image-pdf",
+      "name": "05-river-comic-48.pdf",
+      "title": "沿河图记（48 页高清 PDF 漫画）",
+      "kind": "PDF",
+      "bytes": 8307679,
+      "sha256": "ff01756bfc09b153996cf85db36f5d96ea568c519c4fc276f56ca58e0356a306"
+    }
+  ]
+}

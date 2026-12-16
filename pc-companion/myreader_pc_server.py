@@ -145,10 +145,11 @@ from pc_companion.thumbnails import PcThumbnailManager
 from pc_companion.vault import ApiError, PcVault, RequestBody
 
 
+from pc_companion import demo_pack
 from pc_companion.profile import PREVIEW_BUILD
 
 
-PC_VERSION = "5.5.1-preview.1-pc" if PREVIEW_BUILD else "5.5.1-pc"
+PC_VERSION = "5.5.2-preview.1-pc" if PREVIEW_BUILD else "5.5.1-pc"
 STATIC_DIR = (Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static").resolve()
 
 
@@ -2626,7 +2627,10 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
             path = urllib.parse.unquote(parsed.path)
 
             if path == "/api/info":
-                self._send_json(200, dict(index.lan_device_info(), port=port or self.server.server_port, version=PC_VERSION))
+                info = dict(index.lan_device_info(), port=port or self.server.server_port, version=PC_VERSION)
+                if PREVIEW_BUILD and self._is_loopback_browser():
+                    info["previewDemoAvailable"] = demo_pack.isolated_root(index.primary_dir)
+                self._send_json(200, info)
                 return
 
             if path in ("/api/catalog", "/api/handoff/latest") or path.startswith(
@@ -3232,6 +3236,20 @@ def make_handler(index: PcLibraryIndex, port: int, *, static_dir=None):
                 self._authorize_lan()
             elif path != "/api/handshake":
                 self._loopback_browser()
+            if parts == ("preview", "demo"):
+                if not PREVIEW_BUILD:
+                    raise ApiError(404, "Not found")
+                origin = self.headers.get("Origin", "").lower()
+                expected = f'http://{self.headers.get("Host", "").lower()}'
+                if (origin != expected or self.headers.get_content_type() != "application/json"
+                        or self.headers.get("X-MyReader-Bridge") or self._lan_token()):
+                    raise ApiError(403, "请在本机预览版书库载入测试样例")
+                if self._json_body(32):
+                    raise ValueError("样例载入不接受外部参数")
+                with index.storage_write():
+                    result = demo_pack.install(index)
+                self._send_json(200, result)
+                return
             if parts == ("notes", "incremental.zip"):
                 if (self.headers.get("Origin", "").lower() != f'http://{self.headers.get("Host", "").lower()}'
                         or self.headers.get_content_type() != "application/json"):

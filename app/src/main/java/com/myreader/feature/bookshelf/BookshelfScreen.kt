@@ -109,6 +109,7 @@ import com.myreader.core.lan.LanHandoffItem
 import com.myreader.core.lan.LanSyncClient
 import com.myreader.core.lan.LanSyncServer
 import com.myreader.core.lan.SavedLanRepository
+import com.myreader.core.storage.BundledDemoLibrary
 import com.myreader.core.storage.LibraryItemEntity
 import com.myreader.core.storage.LocalLibraryManager
 import com.myreader.core.storage.MediaType
@@ -526,6 +527,34 @@ fun BookshelfScreen(
         location.smart = SmartShelf.ALL
     }
 
+    var demoLoading by remember { mutableStateOf(false) }
+    fun loadBundledDemo() {
+        if (demoLoading) return
+        demoLoading = true
+        scope.launch {
+            try {
+                val result = BundledDemoLibrary.install(context, libraryManager, database)
+                if (state.selectedRepoUrl == null && result.available > 0) {
+                    clearFilters()
+                    location.folder = BundledDemoLibrary.FOLDER
+                    location.grid.scrollToItem(0)
+                }
+                val detail = when {
+                    result.unavailable > 0 -> "可用 ${result.available} 项；缺失或回收站内的样例未重复写入"
+                    result.added == 0 -> "测试样例已在书库"
+                    else -> "已载入 ${result.added} 个离线样例"
+                }
+                Toast.makeText(context, detail, Toast.LENGTH_SHORT).show()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Toast.makeText(context, "未能载入测试样例：${e.message.orEmpty()}", Toast.LENGTH_LONG).show()
+            } finally {
+                demoLoading = false
+            }
+        }
+    }
+
     var unavailable by remember(location) { mutableStateOf<LibraryItemEntity?>(null) }
     var relinkTarget by remember { mutableStateOf<LibraryItemEntity?>(null) }
     val locateFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -710,6 +739,26 @@ fun BookshelfScreen(
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                     TextButton(enabled = !remoteLoading, onClick = { refresh++ }) { Text("重试") }
                     TextButton(onClick = { showRepoSheet = true }) { Text("连接") }
+                }
+            }
+            if (BundledDemoLibrary.isPreview && activeRepo == null && !selectionMode) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("内置离线样例", style = MaterialTheme.typography.labelLarge)
+                            Text("含 48 页高清 PDF 漫画", style = MaterialTheme.typography.bodySmall)
+                        }
+                        TextButton(onClick = ::loadBundledDemo, enabled = !demoLoading) {
+                            Text(if (demoLoading) "载入中…" else "载入测试样例")
+                        }
+                    }
                 }
             }
             if (cached && remoteLoading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())

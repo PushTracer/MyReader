@@ -89,7 +89,10 @@ def build_executable(icon, *, preview=False):
         if preview:
             hook = work / "preview_channel.py"
             hook.write_text("import sys\nsys._myreader_preview = True\n", encoding="utf-8")
-            options.extend(("--runtime-hook", str(hook)))
+            from pc_companion.demo_pack import SOURCE, verify_pack
+
+            verify_pack()
+            options.extend(("--runtime-hook", str(hook), "--add-data", f"{SOURCE}{os.pathsep}myreader-demo"))
         subprocess.run([
             sys.executable, "-m", "PyInstaller",
             "--onefile", "--windowed", "--noupx", "--noconfirm", "--name", name, *options,

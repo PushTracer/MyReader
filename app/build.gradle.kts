@@ -1,4 +1,6 @@
+import groovy.json.JsonSlurper
 import java.io.FileInputStream
+import java.security.MessageDigest
 import java.util.Properties
 
 plugins {
@@ -10,10 +12,40 @@ plugins {
 }
 
 val previewBuild = providers.gradleProperty("myreaderPreview").orNull == "true"
+val demoAssets = rootProject.file("demo-pack/assets")
+
+if (previewBuild) {
+    val verifyDemoPack by tasks.registering {
+        inputs.dir(demoAssets)
+        doLast {
+            val pack = demoAssets.resolve("myreader-demo")
+            val manifest = JsonSlurper().parse(pack.resolve("manifest.json")) as Map<*, *>
+            val rows = manifest["items"] as List<*>
+            check(manifest["revision"] == 1 && rows.size == 5)
+            val expected = setOf("mp4", "docx", "txt", "cbz", "pdf")
+            val formats = rows.map { raw ->
+                val entry = raw as Map<*, *>
+                val name = entry["name"] as String
+                check(Regex("[a-z0-9-]+[.][a-z0-9]+").matches(name))
+                val file = pack.resolve(name)
+                check(file.length() == (entry["bytes"] as Number).toLong())
+                val actual = MessageDigest.getInstance("SHA-256").digest(file.readBytes())
+                    .joinToString("") { "%02x".format(it) }
+                check(actual == entry["sha256"]) { "Built-in demo sample checksum mismatch: $name" }
+                file.extension
+            }.toSet()
+            check(formats == expected)
+        }
+    }
+    tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(verifyDemoPack) }
+}
 
 android {
     namespace = "com.myreader"
     compileSdk = 35
+    if (previewBuild) {
+        sourceSets.getByName("main").assets.srcDir(demoAssets)
+    }
     if (providers.gradleProperty("liveDiscovery").orNull == "true") {
         sourceSets.getByName("test").java.srcDir("src/liveDiscovery/java")
     }
@@ -24,8 +56,8 @@ android {
         manifestPlaceholders["myreaderAppLabel"] = if (previewBuild) "MyReader 预览" else "@string/app_name"
         minSdk = 26
         targetSdk = 35
-        versionCode = 202612170
-        versionName = if (previewBuild) "5.5.1-preview.1" else "5.5.1"
+        versionCode = if (previewBuild) 202612171 else 202612170
+        versionName = if (previewBuild) "5.5.2-preview.1" else "5.5.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
