@@ -6,9 +6,9 @@
 
 ---
 
-## 5.0.0 双端更新
+## 5.5.4 双端正式版
 
-[版本说明与测试记录](docs/5.0.0-release.md) · [隐私空间检查与恢复](docs/Android-4.1.1-vault.md) · [构建与设备验收](qa/README.md)
+[版本说明与测试记录](docs/releases/v5.5.4.md) · [隐私空间检查与恢复](docs/Android-4.1.1-vault.md) · [构建与设备验收](qa/README.md)
 
 - [4.2 书库回收站与去重](docs/4.2.0-storage.md) · [4.3 平板布局与高刷](docs/4.3.0-display.md) · [4.4 局域网重连](docs/4.4.0-lan.md)
 - [4.5 章内检索和双页预读](docs/4.5.0-reading.md) · [4.6 小说漫画离线缓存](docs/4.6.0-offline.md) · [4.7 私密文件口令备份](docs/4.7.0-vault.md)
