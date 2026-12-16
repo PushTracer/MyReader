@@ -207,7 +207,7 @@ def check_ui(base, index):
             click("#skin-export")
         import json
         preset = json.loads(exported.value.path().read_text(encoding="utf-8"))
-        assert set(preset) == {"format", "skinId", "accentOverride", "fontScale", "fxMode"}
+        assert set(preset) == {"format", "skinId", "accentOverride", "fontScale", "fxMode", "readingSurface", "uiShape"}
         assert preset["fxMode"] == "particles"
         click("#skin-default")
         assert find("html").get_attribute("data-skin") == "paper_light"
@@ -217,7 +217,8 @@ def check_ui(base, index):
         assert find("html").get_attribute("data-skin") == "paper_light"
         page.once("dialog", lambda dialog: dialog.accept())
         find("#skin-file").set_input_files({"name":"good.json","mimeType":"application/json",
-            "buffer":json.dumps(preset).encode()})
+            "buffer":json.dumps({**{k:v for k,v in preset.items() if k not in ("uiShape","readingSurface")},
+                                  "format":"myreader-desktop-skin-v1"}).encode()})
         find('html[data-skin="obsidian_dark"]').wait_for()
         page.emulate_media(reduced_motion="reduce")
         capture("skin-studio")

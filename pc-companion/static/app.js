@@ -3,7 +3,7 @@ import { initUiLanguage, setUiLanguage, currentUiLanguage, uiText } from './modu
 import { openAssistantSettings } from './modules/assistant.mjs';
 import { ICONS, icon } from './modules/icons.mjs';
 import { openNotesCenter } from './modules/notes.mjs';
-import { SKINS } from './modules/skins.mjs';
+import { SKINS, READING_SURFACES, UI_SHAPES, hasOption } from './modules/skins.mjs';
 import { SMART_SHELVES, applySmartShelf } from './modules/smart_shelf.mjs';
 import { DESKTOP_SHORTCUTS, normalizeShortcuts, shortcutAction, workspaceSnapshot, restorePublicWorkspace } from './modules/reader_workspace.mjs';
 import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
@@ -61,6 +61,9 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
       skinId: 'paper_light',
       fxMode: 'none', // none | particles | aurora
       accentOverride: '',
+      readingSurface: 'follow',
+      uiShape: 'soft',
+      skinProfiles: [],
       fontScale: 1.0,
       hideCovers: false,
       videoSpeed: 1.0,
@@ -174,14 +177,25 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
     const fontChanged = fontScale !== root.style.getPropertyValue('--font-scale');
     root.setAttribute('data-skin', SKINS.some(sk => sk.id === s.skinId) ? s.skinId : 'paper_light');
     root.style.setProperty('--font-scale', fontScale);
+    root.dataset.readingSurface = hasOption(s.readingSurface, READING_SURFACES) ? s.readingSurface : 'follow';
+    root.dataset.uiShape = hasOption(s.uiShape, UI_SHAPES) ? s.uiShape : 'soft';
     if (/^#[0-9a-f]{6}$/i.test(s.accentOverride)) {
-      const [r, g, b] = s.accentOverride.slice(1).match(/../g).map(hex => {
-        const c = parseInt(hex, 16) / 255;
-        return c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4;
-      });
-      const luminance = .2126 * r + .7152 * g + .0722 * b;
-      root.style.setProperty('--accent', s.accentOverride);
-      root.style.setProperty('--accent-contrast', luminance > .179 ? '#000' : '#fff');
+      const luminance = hex => /^#[0-9a-f]{6}$/i.test(hex) ? hex.slice(1).match(/../g)
+        .map(h => parseInt(h, 16)/255)
+        .reduce((v,c,i) => v+(c <= .04045 ? c/12.92 : ((c+.055)/1.055)**2.4)*[.2126,.7152,.0722][i],0) : 1;
+      const background = luminance(getComputedStyle(root).getPropertyValue('--bg').trim());
+      const contrast = a => (Math.max(a,background)+.05)/(Math.min(a,background)+.05);
+      let effective=s.accentOverride;
+      if(contrast(luminance(effective))<4.5) {
+        const toward=background>.18?0:255;
+        const src=effective.slice(1).match(/../g).map(h=>parseInt(h,16));
+        for(let f=.1; f<1.05; f+=.1) {
+          effective='#'+src.map(c=>Math.round(c+(toward-c)*Math.min(1,f)).toString(16).padStart(2,'0')).join('');
+          if(contrast(luminance(effective))>=4.5) break;
+        }
+      }
+      root.style.setProperty('--accent', effective);
+      root.style.setProperty('--accent-contrast', luminance(effective) > .179 ? '#000' : '#fff');
     } else {
       root.style.removeProperty('--accent');
       root.style.removeProperty('--accent-contrast');
@@ -5092,107 +5106,171 @@ import { esc, formatBytes, normalizeMediaType } from './modules/utils.mjs';
   /* =======================================================================
      SKIN STUDIO & BACKGROUND TASK CENTER MODALS
      ======================================================================= */
+  const SKIN_FORMAT = 'myreader-desktop-skin-v2';
+  const SKIN_DEFAULT = { skinId: 'paper_light', fxMode: 'none', fontScale: 1, accentOverride: '',
+    readingSurface: 'follow', uiShape: 'soft' };
   function desktopSkin(value) {
-    if (value?.format !== 'myreader-desktop-skin-v1' ||
-        !SKINS.some(sk => sk.id === value.skinId) ||
+    const legacy = value?.format === 'myreader-desktop-skin-v1';
+    if ((!legacy && value?.format !== SKIN_FORMAT) || !SKINS.some(sk => sk.id === value.skinId) ||
         !['none', 'particles', 'aurora'].includes(value.fxMode) ||
         typeof value.accentOverride !== 'string' ||
         (value.accentOverride !== '' && !/^#[0-9a-f]{6}$/i.test(value.accentOverride)) ||
-        !Number.isFinite(value.fontScale) || value.fontScale < .85 || value.fontScale > 1.25) {
+        !Number.isFinite(value.fontScale) || value.fontScale < .85 || value.fontScale > 1.25 ||
+        (!legacy && (!hasOption(value.readingSurface, READING_SURFACES) || !hasOption(value.uiShape, UI_SHAPES)))) {
       throw new Error('无效的桌面皮肤');
     }
-    return { skinId: value.skinId, fxMode: value.fxMode,
-      accentOverride: value.accentOverride, fontScale: value.fontScale };
+    return { skinId: value.skinId, fxMode: value.fxMode, accentOverride: value.accentOverride,
+      fontScale: value.fontScale, readingSurface: legacy ? 'follow' : value.readingSurface,
+      uiShape: legacy ? 'soft' : value.uiShape };
+  }
+  function appearanceProfiles(prefs) {
+    const profiles = Array.isArray(prefs) ? prefs.slice(0,8) : [];
+    return profiles.flatMap(row => {
+      if(typeof row?.name !== 'string' || !row.name.trim() || row.name.length > 28) return [];
+      try {return [{name:row.name, preset:desktopSkin({format:SKIN_FORMAT,...row.preset})}];}
+      catch {return [];}
+    });
   }
 
   function openSkinStudioModal() {
     const s = state.settings;
-    const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
-    openModal('皮肤与动效工坊', `
-      <div class="skin-grid">
-        ${SKINS.map(sk => `
-          <button class="skin-choice" data-skin="${sk.id}" data-skin-pick="${sk.id}" aria-pressed="${s.skinId === sk.id}">
-            <span class="skin-sample"><span></span>${s.skinId === sk.id ? icon('check', 14) : ''}</span>
-            <strong>${sk.name}</strong>
-            <span class="muted">${sk.desc}</span>
-          </button>
-        `).join('')}
-      </div>
-      <div class="chip-row">
-        <span class="muted">动态氛围背景：</span>
-        <button class="chip ${s.fxMode === 'none' ? 'active' : ''}" data-fx="none">静谧无动效</button>
-        <button class="chip ${s.fxMode === 'particles' ? 'active' : ''}" data-fx="particles">流光微粒</button>
-        <button class="chip ${s.fxMode === 'aurora' ? 'active' : ''}" data-fx="aurora">极光柔晕</button>
-      </div>
-      <label style="display:flex;align-items:center;gap:12px;">
-        <span>自定义强调色：</span>
-        <input id="skin-accent" type="color" value="${esc(accent)}" />
-        <button class="btn sm" id="skin-accent-reset">恢复主题默认</button>
-      </label>
-      <label>全局界面缩放：<strong id="skin-fs-lbl">${Math.round((s.fontScale || 1) * 100)}%</strong>
-        <input id="skin-fs" type="range" min="0.85" max="1.25" step="0.05" value="${s.fontScale || 1}" style="width:100%;" />
-      </label>
-      <div class="filter-actions">
-        <button class="btn sm" id="skin-export">导出桌面皮肤</button>
-        <button class="btn sm" id="skin-import">导入桌面皮肤</button>
-        <button class="btn sm" id="skin-default">恢复默认外观</button>
-        <input id="skin-file" type="file" accept=".json" hidden />
-      </div>
-      <div class="muted" role="status" id="skin-status">桌面皮肤只保存主题、强调色、动效和缩放。阅读时暂停背景动效。</div>
+    let profiles = appearanceProfiles(s.skinProfiles);
+    const copy = uiText;
+    const optionList = (values, selected) => Object.entries(values).map(([key,label]) =>
+      `<option value="${key}" ${key === selected ? 'selected' : ''}>${copy(label)}</option>`).join('');
+    function snapshot() {
+      const now=state.settings;
+      return desktopSkin({format:SKIN_FORMAT, ...Object.fromEntries(Object.entries(SKIN_DEFAULT)
+        .map(([k,v])=>[k,now[k] ?? v]))});
+    }
+    const accent = s.accentOverride || getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
+    openModal(copy('皮肤与动效工坊'), `
+      <section class="skin-section" aria-label="${copy('应用外观')}">
+        <div class="skin-section-title"><strong>${copy('应用外观')}</strong> <span class="muted">${copy('书库、导航与标题栏')}</span></div>
+        <div class="skin-grid">
+          ${SKINS.map(sk => `
+            <button class="skin-choice" data-skin="${sk.id}" data-skin-pick="${sk.id}" aria-pressed="${s.skinId === sk.id}">
+              <span class="skin-sample"><span></span>${s.skinId === sk.id ? icon('check', 14) : ''}</span>
+              <strong>${copy(sk.name)}</strong>
+              <span class="muted">${copy(sk.desc)}</span>
+            </button>
+          `).join('')}
+        </div>
+        <div class="skin-controls">
+          <label>${copy('强调色')} <input id="skin-accent" type="color" value="${esc(accent)}" /></label>
+          <button class="btn sm" id="skin-accent-reset">${copy('使用预设色')}</button>
+          <label>${copy('界面缩放')} <strong id="skin-fs-lbl">${Math.round((s.fontScale || 1) * 100)}%</strong>
+            <input id="skin-fs" type="range" min="0.85" max="1.25" step="0.05" value="${s.fontScale || 1}" />
+          </label>
+          <label>${copy('界面圆角')} <select id="skin-shape" class="select-input">${optionList(UI_SHAPES,s.uiShape)}</select></label>
+        </div>
+        <div class="chip-row">
+          <span class="muted">${copy('动态背景')}</span>
+          ${Object.entries({none:'静谧无动效',particles:'流光微粒',aurora:'极光柔晕'}).map(([id,label]) =>
+            `<button class="chip ${s.fxMode===id?'active':''}" data-fx="${id}">${copy(label)}</button>`).join('')}
+        </div>
+      </section>
+      <section class="skin-section" aria-label="${copy('独立阅读背景')}">
+        <div class="skin-section-title"><strong>${copy('独立阅读背景')}</strong></div>
+        <label class="skin-reading-controls">${copy('阅读纸色')}
+          <select id="skin-reading" class="select-input">${optionList(READING_SURFACES,s.readingSurface)}</select>
+        </label>
+        <div class="skin-reading-preview" data-user-content><strong>Aa　沿河图记</strong><span>石阶上的风，从傍晚吹到河面。 Read at your pace.</span></div>
+        <span class="muted">${copy('阅读背景不更改图片 PDF、漫画和视频的原色。')}</span>
+      </section>
+      <section class="skin-section" aria-label="${copy('我的搭配')}">
+        <div class="skin-section-title"><strong>${copy('我的搭配')}</strong> <span class="muted">${copy('保存当前外观和阅读纸色')}</span></div>
+        <div class="skin-custom">
+          <input id="skin-custom-name" class="text-input" maxlength="28" placeholder="${copy('例如：深夜阅读')}" aria-label="${copy('搭配名称')}">
+          <button class="btn sm" id="skin-save-custom">${copy('保存搭配')}</button>
+        </div>
+        <div id="skin-custom-list" class="skin-custom-list"></div>
+        <div class="filter-actions">
+          <button class="btn sm" id="skin-export">${copy('导出桌面皮肤')}</button>
+          <button class="btn sm" id="skin-import">${copy('导入桌面皮肤')}</button>
+          <button class="btn sm" id="skin-default">${copy('恢复默认外观')}</button>
+          <input id="skin-file" type="file" accept=".json" hidden />
+        </div>
+        <div class="muted" role="status" id="skin-status">${copy('改动即时预览。视频和阅读时暂停背景动效。')}</div>
+      </section>
     `, (m) => {
-      const fileInput = m.querySelector('#skin-file');
-      const status = m.querySelector('#skin-status');
+      m.classList.add('skin-workbench');
+      const fileInput = m.querySelector('#skin-file'), status=m.querySelector('#skin-status');
+      const btnGrid=m.querySelector('.skin-grid');
+      function setOptions() {
+        const s=state.settings;
+        for(const b of btnGrid.querySelectorAll('[data-skin-pick]')) {
+          const selected=b.dataset.skinPick===s.skinId;
+          b.setAttribute('aria-pressed',String(selected));
+          b.querySelector('.skin-sample .icon')?.remove();
+          if(selected) b.querySelector('.skin-sample').insertAdjacentHTML('beforeend',icon('check',14));
+        }
+        for(const b of m.querySelectorAll('[data-fx]')) b.classList.toggle('active',b.dataset.fx===s.fxMode);
+        m.querySelector('#skin-accent').value=s.accentOverride||getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
+        m.querySelector('#skin-fs').value=s.fontScale;
+        m.querySelector('#skin-fs-lbl').textContent=Math.round(s.fontScale*100)+'%';
+        m.querySelector('#skin-shape').value=s.uiShape;
+        m.querySelector('#skin-reading').value=s.readingSurface;
+      }
+      function modify(values) { const request=updateSettings(values); setOptions(); return request; }
+      function renderProfiles() {
+        m.querySelector('#skin-custom-list').innerHTML=profiles.map((p,i)=>`<span class="skin-custom-row">
+          <button class="chip" type="button" data-skin-apply="${i}"><span data-user-content>${esc(p.name)}</span></button>
+          <button class="btn sm" type="button" data-skin-remove="${i}" aria-label="${copy('移除此搭配')}">${icon('x',14)}</button>
+        </span>`).join('');
+      }
+      renderProfiles();
+      m.querySelector('#skin-custom-list').onclick=e=>{
+        const apply=e.target.closest('[data-skin-apply]'), remove=e.target.closest('[data-skin-remove]');
+        if(apply) modify(profiles[Number(apply.dataset.skinApply)].preset);
+        if(remove) { profiles=profiles.filter((_,i)=>i!==Number(remove.dataset.skinRemove)); updateSettings({skinProfiles:profiles}); renderProfiles(); }
+      };
+      const field=m.querySelector('#skin-custom-name');
+      m.querySelector('#skin-save-custom').onclick=()=>{
+        const name=field.value.trim();
+        if(!name) {status.textContent=copy('请填写搭配名称。');field.focus();return;}
+        if(profiles.some(p=>p.name===name)) {status.textContent=copy('已有同名搭配。');return;}
+        if(profiles.length>=8) {status.textContent=copy('最多保存八套搭配。');return;}
+        profiles=[...profiles,{name,preset:snapshot()}];
+        field.value='';
+        updateSettings({skinProfiles:profiles});
+        renderProfiles();
+        status.textContent=copy('已保存搭配。');
+      };
       m.querySelector('#skin-export').onclick = () => {
-        const format = 'myreader-desktop-skin-v1';
         try {
-          const current = state.settings;
-          const preset = desktopSkin({ format, skinId: current.skinId, fxMode: current.fxMode || 'none',
-            accentOverride: current.accentOverride || '', fontScale: current.fontScale || 1 });
+          const preset = snapshot();
           const link = document.createElement('a');
-          link.href = URL.createObjectURL(new Blob([JSON.stringify({ format, ...preset }, null, 2)], { type: 'application/json' }));
+          link.href = URL.createObjectURL(new Blob([JSON.stringify({ format:SKIN_FORMAT, ...preset }, null, 2)], { type: 'application/json' }));
           link.download = 'MyReader-' + preset.skinId + '.json';
           link.click();
           setTimeout(() => URL.revokeObjectURL(link.href), 30000);
-        } catch { status.textContent = '外观参数异常，请恢复默认外观后再试。'; }
+        } catch { status.textContent = copy('外观参数异常，请恢复默认外观后再试。'); }
       };
       m.querySelector('#skin-import').onclick = () => fileInput.click();
       fileInput.onchange = async () => {
-        const file = fileInput.files?.[0];
-        fileInput.value = '';
-        if (!file) return;
+        const file=fileInput.files?.[0];
+        fileInput.value='';
+        if(!file)return;
         try {
-          if (file.size > 16384) throw new Error('size');
-          const preset = desktopSkin(JSON.parse(await file.text()));
-          const name = SKINS.find(sk => sk.id === preset.skinId).name;
-          if (m.isConnected && confirm(`应用桌面皮肤「${name}」及其动效和缩放设置？`)) {
-            updateSettings(preset);
-            openSkinStudioModal();
-          }
-        } catch { status.textContent = '无法识别此桌面皮肤，请使用 MyReader 导出的 JSON 文件。'; }
+          if(file.size>16384)throw new Error('size');
+          const preset=desktopSkin(JSON.parse(await file.text()));
+          const name=copy(SKINS.find(sk=>sk.id===preset.skinId).name);
+          if(m.isConnected && confirm(copy('应用桌面皮肤？')+' '+name)) modify(preset);
+        } catch {status.textContent=copy('无法识别此桌面皮肤，请使用 MyReader 导出的 JSON 文件。');}
       };
-      m.querySelector('#skin-default').onclick = () => {
-        updateSettings({ skinId: 'paper_light', fxMode: 'none', fontScale: 1, accentOverride: '' });
-        openSkinStudioModal();
+      m.querySelector('#skin-default').onclick=()=>modify(SKIN_DEFAULT);
+      btnGrid.onclick=e=>{const b=e.target.closest('[data-skin-pick]');if(b) modify({skinId:b.dataset.skinPick});};
+      m.querySelectorAll('[data-fx]').forEach(b=>{b.onclick=()=>modify({fxMode:b.dataset.fx});});
+      m.querySelector('#skin-accent').oninput=e=>updateSettings({accentOverride:e.target.value});
+      m.querySelector('#skin-accent-reset').onclick=()=>modify({accentOverride:''});
+      m.querySelector('#skin-fs').oninput=e=>{
+        const v=Number(e.target.value);
+        m.querySelector('#skin-fs-lbl').textContent=Math.round(v*100)+'%';
+        updateSettings({fontScale:v});
       };
-      m.querySelectorAll('[data-skin-pick]').forEach(b => {
-        b.onclick = () => {
-          updateSettings({ skinId: b.dataset.skinPick });
-          openSkinStudioModal();
-        };
-      });
-      m.querySelectorAll('[data-fx]').forEach(b => {
-        b.onclick = () => { updateSettings({ fxMode: b.dataset.fx }); openSkinStudioModal(); };
-      });
-      m.querySelector('#skin-accent').oninput = (e) => updateSettings({ accentOverride: e.target.value });
-      m.querySelector('#skin-accent-reset').onclick = () => {
-        updateSettings({ accentOverride: '' });
-        m.querySelector('#skin-accent').value = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
-      };
-      m.querySelector('#skin-fs').oninput = (e) => {
-        const v = Number(e.target.value);
-        m.querySelector('#skin-fs-lbl').textContent = `${Math.round(v * 100)}%`;
-        updateSettings({ fontScale: v });
-      };
+      m.querySelector('#skin-reading').onchange=e=>modify({readingSurface:e.target.value});
+      m.querySelector('#skin-shape').onchange=e=>modify({uiShape:e.target.value});
     });
   }
 

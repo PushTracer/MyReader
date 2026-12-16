@@ -149,7 +149,7 @@ from pc_companion import demo_pack
 from pc_companion.profile import PREVIEW_BUILD
 
 
-PC_VERSION = "5.5.3-preview.1-pc" if PREVIEW_BUILD else "5.5.1-pc"
+PC_VERSION = "5.5.4-preview.1-pc" if PREVIEW_BUILD else "5.5.1-pc"
 STATIC_DIR = (Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "static").resolve()
 
 

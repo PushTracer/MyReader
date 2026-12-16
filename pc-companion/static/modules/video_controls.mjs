@@ -25,6 +25,7 @@ export function mountVideoControls(shell, video, ctx, timeline) {
       <div class="player-spacer"></div>
       ${button('video-mute','静音','volume')}
       <input type="range" id="video-volume" class="player-volume" min="0" max="1" step="0.05" value="1" aria-label="音量">
+      ${button('video-subtitle-menu','字幕设置','file')}
       ${button('video-fullscreen','全屏','maximize')}
     </div>`;
   shell.appendChild(root);
@@ -34,11 +35,6 @@ export function mountVideoControls(shell, video, ctx, timeline) {
   status.innerHTML = '<i class="spinner-dot" aria-hidden="true"></i><span>等待视频…</span>';
   shell.appendChild(status);
   const message = status.lastElementChild;
-  const head = document.createElement('div');
-  head.className = 'player-fullscreen-title';
-  head.textContent = timeline.title;
-  head.setAttribute('data-user-content','');
-  shell.appendChild(head);
   const get = id => root.querySelector('#' + id);
   const seekbar = get('video-timeline'), play = get('video-play-pause'), mute = get('video-mute');
   const back = get('video-back5'), forward = get('video-forward5');
@@ -82,20 +78,28 @@ export function mountVideoControls(shell, video, ctx, timeline) {
     stateLabel(mute, video.muted || video.volume === 0 ? '取消静音' : '静音', video.muted || video.volume === 0 ? 'volume-off' : 'volume');
     volume.value = String(video.muted ? 0 : video.volume);
     const full = document.fullscreenElement === shell;
+    stateLabel(get('video-subtitle-menu'), '字幕设置', 'file');
     stateLabel(fullscreen, full ? '退出全屏' : '全屏', full ? 'minimize' : 'maximize');
     fullscreen.setAttribute('aria-pressed',String(full));
     const localized = uiText(caption);
     if (message.textContent !== localized) message.textContent = localized;
   }
 
+  function hide() {
+    clearTimeout(idleTimer);
+    if (!scrubbing && !root.querySelector(':focus-visible')) shell.classList.add('player-idle');
+  }
   function reveal() {
     clearTimeout(idleTimer);
     shell.classList.remove('player-idle');
-    if(video.paused || scrubbing || video.error) return;
     idleTimer = setTimeout(() => {
-      if (root.matches(':hover') || root.querySelector(':focus-visible')) return;
-      shell.classList.add('player-idle');
-    },2600);
+      if (root.matches(':hover') || root.querySelector(':focus-visible') || video.error) return;
+      hide();
+    },2050);
+  }
+  function toggleHud() {
+    if (shell.classList.contains('player-idle')) reveal();
+    else { root.querySelector(':focus-visible')?.blur(); hide(); }
   }
   function loading(value) {
     caption = value || caption;
@@ -130,6 +134,10 @@ export function mountVideoControls(shell, video, ctx, timeline) {
   back.onclick = () => skip(-5);
   forward.onclick = () => skip(5);
   fullscreen.onclick = toggleFullscreen;
+  const subButton=get('video-subtitle-menu');
+  subButton.setAttribute('aria-controls','subtitle-tuner');
+  subButton.setAttribute('aria-expanded','false');
+  subButton.onclick=()=>timeline.subtitles?.(subButton);
   seekbar.onpointerdown = () => { scrubbing = true; reveal(); };
   seekbar.oninput = () => { scrubbing = true; refresh(); reveal(); };
   seekbar.onchange = () => {
@@ -158,23 +166,29 @@ export function mountVideoControls(shell, video, ctx, timeline) {
   for(const event of ['loadedmetadata','durationchange','timeupdate','play','pause','seeking','seeked','ended']) {
     on(video,event,refresh);
   }
-  for(const event of ['play','pause','ended']) on(video,event,reveal);
+  for(const event of ['pause','ended']) on(video,event,reveal);
   on(video,'loadstart', () => loading('等待视频…'));
   on(video,'waiting', () => loading('正在缓冲…'));
   on(video,'seeking', () => loading('正在定位…'));
   for(const event of ['canplay','playing','seeked','pause','error','ended']) on(video,event,() => loading(''));
   on(shell,'pointermove',reveal);
+  on(shell,'pointerleave',() => { if (!scrubbing) hide(); });
+  on(shell,'pointerdown',reveal);
+  on(shell,'keydown', e => { if(e.key==='Tab') reveal(); });
+  on(root,'pointerenter',reveal);
   on(shell,'focusin',reveal);
   on(root,'pointerleave',reveal);
   on(root,'focusout',reveal);
   on(window,'myreader-language',refresh);
   on(document,'fullscreenchange',() => {
     if (document.fullscreenElement !== shell) fullscreenEndedAt = performance.now();
-    refresh(); reveal();
+    refresh();
+    if(document.fullscreenElement === shell && !root.querySelector(':focus-visible')) hide();
+    else reveal();
   });
-  refresh();
+  refresh(); hide();
   return {
-    refresh,reveal,togglePlayback,toggleMute,toggleFullscreen,skip,
+    refresh,reveal,toggleHud,togglePlayback,toggleMute,toggleFullscreen,skip,
     escapeHandled() {
       if(document.fullscreenElement === shell) { document.exitFullscreen().catch(()=>{}); return true; }
       return performance.now()-fullscreenEndedAt < 400;

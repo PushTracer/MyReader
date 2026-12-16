@@ -1,6 +1,87 @@
 // UI copy only. Titles, chapter text, filenames and user notes never enter this catalog.
 const en = Object.fromEntries(
   String.raw`MyReader Desktop|MyReader Desktop
+字幕设置|Subtitle settings
+字幕字体|Subtitle font
+字幕大小|Subtitle size
+显示位置|Placement
+描边与底色|Outline and background
+字幕颜色|Subtitle color
+屏幕无衬线|Screen sans-serif
+阅读衬线|Book serif
+等宽字体|Monospace
+画面下方|Bottom
+画面中部|Middle
+画面上方|Top
+细描边|Thin outline
+高对比描边|High-contrast outline
+字后小底色|Background behind text
+白色|White
+暖黄色|Warm yellow
+字幕预览|Subtitle preview
+载入字幕文件|Load subtitle file
+载入样例字幕|Load sample subtitles
+关闭字幕|Turn subtitles off
+恢复默认|Restore defaults
+未能保存字幕设置|Could not save subtitle preferences
+字幕文件不能超过 2 MB|Subtitle files must be under 2 MB
+皮肤与动效工坊|Appearance studio
+应用外观|App appearance
+书库、导航与标题栏|Library, navigation and title bar
+界面缩放|Interface scale
+界面圆角|Corner style
+动态背景|Animated background
+独立阅读背景|Separate reading background
+阅读纸色|Reading paper color
+跟随应用皮肤|Follow the app
+暖纸|Warm paper
+浅灰绿|Soft sage
+暖深灰|Warm graphite
+黑白高对比|Black and white
+柔和圆角|Soft corners
+小圆角|Tighter corners
+阅读背景不更改图片 PDF、漫画和视频的原色。|Reading colors do not recolor image PDFs, comics or videos.
+我的搭配|My combinations
+搭配名称|Combination name
+保存当前外观和阅读纸色|Keep the current app and reading colors together
+例如：深夜阅读|For example: Night reading
+保存搭配|Save combination
+移除此搭配|Remove this combination
+请填写搭配名称。|Enter a name first.
+已有同名搭配。|A combination already uses that name.
+最多保存八套搭配。|You can save up to eight combinations.
+已保存搭配。|Combination saved.
+改动即时预览。视频和阅读时暂停背景动效。|Changes preview live. Background effects pause while reading or watching.
+导出桌面皮肤|Export desktop appearance
+导入桌面皮肤|Import desktop appearance
+恢复默认外观|Reset appearance
+使用预设色|Use preset color
+应用桌面皮肤？|Apply this desktop appearance?
+无法识别此桌面皮肤，请使用 MyReader 导出的 JSON 文件。|This appearance file is invalid. Use a JSON file exported from MyReader.
+外观参数异常，请恢复默认外观后再试。|Reset the appearance before exporting again.
+亚麻白|Linen
+潮汐蓝|Tidal blue
+余烬|Ember
+纯墨高对比|High-contrast ink
+低饱和灰米与素色纸纹|Muted beige and neutral paper
+冷蓝灰底，青色强调|Cool blue-gray with a teal accent
+深茶炭灰与琥珀光|Warm charcoal and amber
+清楚的轮廓和亮白字|Clear outlines and bright text
+月白书笺|Moon paper
+墨曜暗夜|Obsidian
+宣纸暖光|Warm paper glow
+苔藓静林|Quiet moss
+霞紫星穹|Violet nebula
+复古羊皮|Vintage parchment
+典雅纸感浅色|Light paper
+低眩光深色护眼|Low-glare dark
+温润书香暖调|Warm book tones
+自然青绿护眼|Soft botanical greens
+深邃星云氛围|Deep violet tones
+古卷羊皮典藏|Aged parchment
+静谧无动效|No animation
+流光微粒|Drifting particles
+极光柔晕|Aurora
 主导航|Main navigation
 书库|Library
 本机书库|Local library

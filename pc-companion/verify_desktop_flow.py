@@ -3,6 +3,7 @@
 import base64
 from io import BytesIO
 import os
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -76,37 +77,121 @@ def check(base, index):
         open_book("河面航标")
         check_chrome()
         video = find("#vid-el")
+        stage = find("#vid-shell")
         page.wait_for_function("document.querySelector('#vid-el')?.readyState >= 2")
         assert video.evaluate("v=>!v.controls && v.duration >= 17.9")
-        if video.evaluate("v=>v.paused"):
-            find("#video-play-pause").click()
+        assert find(".player-fullscreen-title").count() == 0
+        expect(stage).to_have_class(re.compile("player-idle"))
+        assert find('.player-controls').evaluate("e=>getComputedStyle(e).backgroundImage === 'none'")
         page.wait_for_function("document.querySelector('#vid-el').currentTime > .15")
         video.evaluate("v=>v.pause()")
+        expect(find('.player-caption')).to_contain_text("The tide is going out.")
         seek = find("#video-timeline")
         seek.evaluate("el => { el.value='11'; el.dispatchEvent(new Event('input')); el.dispatchEvent(new Event('change')); }")
         page.wait_for_function("""() => {
           const v=document.querySelector('#vid-el'); return !v.seeking && v.currentTime>=10.9;
         }""")
         expect(find("#video-current")).to_have_text("0:11")
+        expect(find(".player-caption")).to_contain_text("Only the wind and water remain.")
+        initial=video.bounding_box()
+        initial_cue=find(".player-caption").bounding_box()
+        find("#video-subtitle-menu").click()
+        expect(find("#subtitle-tuner")).to_be_visible()
+        find('[data-subtitle="font"]').select_option("mono")
+        find('[data-subtitle="position"]').select_option("top")
+        find('[data-subtitle="edge"]').select_option("contrast")
+        find('[data-subtitle="color"]').select_option("warm")
+        find('[data-subtitle="size"]').evaluate('el=>{el.value="150";el.dispatchEvent(new Event("input"));}')
+        expect(find(".player-caption")).to_have_attribute("data-cap-font","mono")
+        expect(find(".player-caption")).to_have_attribute("data-cap-position","top")
+        expect(find(".player-caption")).to_have_attribute("data-cap-edge","contrast")
+        assert find(".player-caption").bounding_box()["y"] < initial_cue["y"]
+        page.wait_for_function("async () => (await (await fetch('/api/settings')).json()).videoSubtitles?.size === 150")
+        page.screenshot(path=shots / "06-字幕设置.png")
+        find('[data-sub-action="close"]').click()
         find("#video-mute").click()
         assert video.evaluate("v=>v.muted")
         find("#video-mute").click()
         assert not video.evaluate("v=>v.muted")
         find("#video-fullscreen").click()
         page.wait_for_function("document.fullscreenElement?.id === 'vid-shell'")
+        page.mouse.move(600, 380)
+        full_bounds = video.bounding_box()
+        expect(stage).to_have_class(re.compile("player-idle"), timeout=6000)
+        assert find(".player-controls").evaluate("e => getComputedStyle(e).opacity === '0'")
+        expect(find(".player-caption")).to_contain_text("Only the wind and water remain.")
         page.screenshot(path=shots / "03-视频全屏.png")
-        # Exit fullscreen without exiting playback.
-        find("#video-fullscreen").click()
+        page.keyboard.press("h")
+        expect(stage).not_to_have_class(re.compile("player-idle"))
+        assert video.bounding_box() == full_bounds
+        page.screenshot(path=shots / "04-视频播放.png")
+        find("#video-subtitle-menu").click()
+        find('[data-sub-action="off"]').click()
+        find('[data-sub-action="close"]').click()
+        page.mouse.move(600, 380)
+        expect(stage).to_have_class(re.compile("player-idle"), timeout=6000)
+        expect(find(".player-caption")).to_be_hidden()
+        page.screenshot(path=shots / "09-纯画面.png")
+        # Keyboard exit fullscreen doesn't leave the player's workspace.
+        page.keyboard.press("Escape")
         page.wait_for_function("!document.fullscreenElement")
         expect(video).to_be_visible()
+        assert video.bounding_box() == initial
         library()
         open_book("河面航标")
         page.wait_for_function("""() => {
           const v=document.querySelector('#vid-el'); return v.readyState>=2 && v.currentTime>=10;
         }""")
         video.evaluate("v=>v.pause()")
-        page.screenshot(path=shots / "04-视频播放.png")
+        expect(find(".player-caption")).to_have_attribute("data-cap-position","top")
+        expect(find(".player-caption")).to_contain_text("Only the wind and water remain.")
+        page.set_viewport_size({"width":650,"height":570})
+        page.mouse.move(310,250)
+        find("#video-subtitle-menu").click()
+        expect(find("#subtitle-tuner")).to_be_visible()
+        find('[data-sub-action="reset"]').click()
+        expect(find(".player-caption")).to_have_attribute("data-cap-position","bottom")
+        find('[data-sub-action="close"]').click()
+        find('#vid-sub-input').set_input_files({"name":"sample.srt","mimeType":"text/plain",
+          "buffer":b"1\n00:00:09,000 --> 00:00:17,500\n<b>Plain local subtitle</b>\n"})
+        expect(find(".player-caption")).to_have_text("Plain local subtitle")
+        assert find(".player-caption b").count()==0
+        expect(find("#toast-stack .toast")).to_have_count(0, timeout=12000)
+        page.mouse.move(293,240)
+        page.screenshot(path=shots / "07-窄窗视频.png")
         library()
+        page.set_viewport_size({"width":1280,"height":820})
+
+        find("#btn-open-skin-studio").click()
+        expect(find(".skin-grid [data-skin-pick]")).to_have_count(10)
+        find('[data-skin-pick="tidal"]').click()
+        find("#skin-reading").select_option("cream")
+        find("#skin-shape").select_option("precise")
+        find("#skin-custom-name").fill("夜航")
+        find("#skin-save-custom").click()
+        expect(find("#skin-custom-list")).to_have_text("夜航")
+        expect(find("html")).to_have_attribute("data-skin","tidal")
+        expect(find("html")).to_have_attribute("data-reading-surface","cream")
+        assert find(".skin-reading-preview").evaluate("e=>getComputedStyle(e).backgroundColor") == "rgb(243, 234, 216)"
+        find(".skin-workbench").evaluate("e=>e.scrollTop=0")
+        page.screenshot(path=shots / "08-皮肤工坊.png")
+        find("#skin-default").click()
+        expect(find("html")).to_have_attribute("data-skin","paper_light")
+        find("[data-skin-apply]").click()
+        expect(find("html")).to_have_attribute("data-skin","tidal")
+        expect(find("html")).to_have_attribute("data-ui-shape","precise")
+        page.wait_for_function("""async () => {
+          const s=await(await fetch('/api/settings')).json();
+          return s.skinId==='tidal' && s.skinProfiles?.[0]?.name==='夜航';
+        }""")
+        page.reload(wait_until="domcontentloaded")
+        expect(find("html")).to_have_attribute("data-reading-surface","cream")
+        open_book("沿着河流去散步")
+        expect(find("#txt-viewport")).to_have_css("background-color","rgb(243, 234, 216)")
+        library()
+        find("#btn-open-skin-studio").click()
+        find("#skin-default").click()
+        find("#modal-close-btn").click()
 
         page.get_by_role("button", name="设置", exact=True).click()
         find("#ui-language").select_option("en")
@@ -121,6 +206,7 @@ def check(base, index):
         link.click()
         expect(find('#document-tabs [aria-current="page"]')).to_have_text("沿着河流去散步（小说）")
         expect(find("#txt-toc-toggle")).to_contain_text("Contents")
+        expect(find("#txt-stage")).to_contain_text("天刚亮")
         page.screenshot(path=shots / "05-English.png")
         library()
         page.get_by_role("button", name="Settings", exact=True).click()
@@ -131,13 +217,13 @@ def check(base, index):
         assert not errors, errors
         browser.close()
 
-    print("DESKTOP_FLOW_UI_OK: samples, single chrome, novel, image PDF, seek, fullscreen, resume, language persistence")
+    print("DESKTOP_FLOW_UI_OK: samples, single chrome, novel, image PDF, floating video, fullscreen, resume, subtitles, skins, language persistence")
     if os.environ.get("GITHUB_ACTIONS") == "true":
         # Share compact, synthetic browser views without changing the asset publishing recipe.
         # No user's library or Windows session is present in this fixture.
         from PIL import Image
 
-        for name in ("01-小说阅读.png", "02-图片PDF.png", "04-视频播放.png", "05-English.png"):
+        for name in ("03-视频全屏.png","04-视频播放.png","06-字幕设置.png","07-窄窗视频.png","08-皮肤工坊.png"):
             with Image.open(shots / name) as image:
                 image.thumbnail((1040, 740))
                 output = BytesIO()

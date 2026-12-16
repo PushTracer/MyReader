@@ -1,4 +1,5 @@
 import { mountVideoControls } from './modules/video_controls.mjs';
+import { mountSubtitles } from './modules/video_subtitles.mjs';
 import { bindSelectionButton, openReaderAssistant, selectedText } from './modules/assistant.mjs';
 import { assToVtt } from './modules/media_helpers.mjs';
 import { captureVideoFrame, openNoteEditor, videoTimestamp } from './modules/notes.mjs';
@@ -298,8 +299,8 @@ export const readers = (() => {
 
     function applyPalette() {
       const p = NOVEL_PALETTES[prefs.palette] || NOVEL_PALETTES[0];
-      viewport.style.background = p.bg || 'var(--bg)';
-      viewport.style.color = p.fg || 'var(--text)';
+      viewport.style.background = p.bg || 'var(--reading-bg,var(--bg))';
+      viewport.style.color = p.fg || 'var(--reading-text,var(--text))';
     }
 
     function applyPurify(text) {
@@ -1786,14 +1787,15 @@ export const readers = (() => {
         URL.revokeObjectURL(activeSubBlobUrl);
         activeSubBlobUrl = null;
       }
+      subtitles.setTrack(null);
       video.querySelectorAll('track').forEach(t => t.remove());
       if (!srcUrl) return;
       const tr = document.createElement('track');
       tr.kind = 'subtitles';
       tr.label = label || '字幕';
-      tr.default = true;
       tr.src = srcUrl;
       video.appendChild(tr);
+      subtitles.setTrack(tr);
     }
 
     overlay.innerHTML = `
@@ -1866,8 +1868,16 @@ export const readers = (() => {
       video.src = localStreamBase + '?start=' + encodeURIComponent(transcodeStart);
       video.load();
     }
-    const controls = mountVideoControls(overlay.querySelector('#vid-shell'), video, ctx, {
-      title: item.title, read: timelineState, seek: seekAbsolute
+    const shell = overlay.querySelector('#vid-shell');
+    const isDemo = item.title === '河面航标（18 秒视频）' && item.folderTag === '测试样例';
+    const subtitles = mountSubtitles(shell, video, ctx, {
+      timeOffset: () => transcodeStart,
+      file: () => subInput.click(),
+      off: () => { embSubSel.value = ''; setTrackSource('', ''); },
+      sample: isDemo ? () => setTrackSource('/static/demo-river-subtitles.vtt','样例字幕') : null,
+    });
+    const controls = mountVideoControls(shell, video, ctx, {
+      read: timelineState, seek: seekAbsolute, subtitles: trigger => subtitles.toggle(trigger),
     });
     function persistPosition() {
       const { position, duration } = timelineState();
@@ -1927,6 +1937,7 @@ export const readers = (() => {
     video.defaultPlaybackRate = normalRate;
     video.playbackRate = normalRate;
     video.src = url;
+    if(isDemo && !overrideUrl && !ctx.remotePeer) setTrackSource('/static/demo-river-subtitles.vtt','样例字幕');
 
     if (!overrideUrl && !ctx.remotePeer && !ctx.vaultPreviewSessionId) {
       ctx.api(`/api/reader/video/${encodeURIComponent(item.id)}/probe`).then(probe => {
@@ -2016,6 +2027,7 @@ export const readers = (() => {
     subInput.onchange = async () => {
       const f = subInput.files?.[0];
       if (!f) return;
+      if(f.size > 2 * 1024 ** 2) { ctx.toast('字幕文件不能超过 2 MB'); return; }
       let text = await f.text();
       const lower = f.name.toLowerCase();
       if (lower.endsWith('.srt')) {
@@ -2034,9 +2046,10 @@ export const readers = (() => {
           e.target.closest?.('#modal-overlay, textarea, [contenteditable=true]')) return;
       if (e.key === 'Escape') {
         e.preventDefault();
-        if (!e.repeat && !controls.escapeHandled()) close();
+        if (!e.repeat && !subtitles.close() && !controls.escapeHandled()) close();
         return;
       }
+      if(e.target.closest?.('.subtitle-tuner')) return;
       if (e.target.closest?.('select,input') || (e.key === ' ' && e.target.closest?.('button'))) return;
       const key = e.key.toLowerCase();
       if (key === 'arrowright') { e.preventDefault(); controls.skip(5); }
@@ -2044,6 +2057,7 @@ export const readers = (() => {
       else if ((key === ' ' || key === 'k') && !e.repeat) { e.preventDefault(); controls.togglePlayback(); controls.reveal(); }
       else if (key === 'm' && !e.repeat) { e.preventDefault(); controls.toggleMute(); controls.reveal(); }
       else if (key === 'f' && !e.repeat) { e.preventDefault(); controls.toggleFullscreen(); }
+      else if (key === 'h' && !e.repeat) { e.preventDefault(); controls.toggleHud(); }
     }
     window.addEventListener('keydown', onKey);
 
@@ -2056,6 +2070,7 @@ export const readers = (() => {
       window.removeEventListener('keydown', onKey);
       persistPosition();
       controls.cleanup();
+      subtitles.destroy();
       if (activeSubBlobUrl) {
         URL.revokeObjectURL(activeSubBlobUrl);
         activeSubBlobUrl = null;
