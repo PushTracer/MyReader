@@ -1,0 +1,2 @@
+# The app verifies asset hashes; never apply text conversion to this pack.
+demo-pack/assets/myreader-demo/** -text
